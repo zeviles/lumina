@@ -13,12 +13,7 @@ import type { ContentType, ExtMeta, RepoResult } from '../types';
  */
 export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): RepoResult {
   if (Array.isArray(data) && data.some((x) => x && typeof x === 'object' && ('apk' in x || 'pkg' in x))) {
-    const n = data.length;
-    const kind = data.some((x) => String(x?.pkg ?? '').includes('animeextension')) ? 'Aniyomi' : 'Mihon/Tachiyomi';
-    throw new Error(
-      `This is ${/^[AEIOU]/.test(kind) ? "an" : "a"} ${kind} repository: it lists ${n} Android APK plugins, which only run inside ${kind}. ` +
-        'Lumina extensions are JavaScript files listed in a Lumina index.json, so this repository can’t be used here.',
-    );
+    return parseApkIndex(data, indexUrl, repoUrl);
   }
   if (!data || typeof data !== 'object' || !Array.isArray(data.extensions)) {
     throw new Error('Not a Lumina repository: the index has no "extensions" list.');
@@ -50,6 +45,102 @@ export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): Re
     version: data.version != null ? String(data.version) : undefined,
     extensions,
   };
+}
+
+/**
+ * Aniyomi / Mihon / Tachiyomi repository (index.min.json): an array of
+ * { name, pkg, apk, lang, code, version, nsfw: 0|1, sources: [{ name, lang, id, baseUrl }] }
+ * with APKs under apk/ and icons under icon/<pkg>.png next to the index.
+ * The plugins are Android APKs that only run inside those apps, so Lumina lists them (view only).
+ */
+function parseApkIndex(data: any[], indexUrl: string, repoUrl: string): RepoResult {
+  const kind = data.some((x) => String(x?.pkg ?? '').includes('animeextension')) ? 'Aniyomi' : 'Mihon/Tachiyomi';
+  const rel = (u: string) => {
+    try {
+      return new URL(u, indexUrl).href;
+    } catch {
+      return undefined;
+    }
+  };
+  const extensions: ExtMeta[] = data
+    .filter((x) => x && typeof x === 'object' && typeof x.pkg === 'string' && /^[\w.-]+$/.test(x.pkg) && x.apk)
+    .map((x) => {
+      const sources: any[] = Array.isArray(x.sources) ? x.sources : [];
+      const sites = [...new Set(sources.map((s) => s?.baseUrl).filter(Boolean).map((u: string) => u.replace(/^https?:\/\//, '')))];
+      return {
+        id: x.pkg,
+        name: String(x.name || x.pkg).replace(/^(Aniyomi|Tachiyomi|Mihon):\s*/i, ''),
+        version: String(x.version ?? x.code ?? '1.0.0'),
+        lang: String(x.lang || 'all'),
+        type: (String(x.pkg).includes('animeextension') ? 'anime' : 'manga') as ContentType,
+        nsfw: x.nsfw === 1 || x.nsfw === true,
+        icon: rel(`icon/${x.pkg}.png`),
+        description:
+          (kind === 'Aniyomi'
+            ? 'Aniyomi APK plugin (runs on PC through the Aniyomi bridge).'
+            : `Android APK plugin for ${kind}; it can't run inside Lumina.`) +
+(sites.length ? ` Sites: ${sites.slice(0, 4).join(', ')}${sites.length > 4 ? '…' : ''}` : ''),
+        script: rel(/^https?:/.test(x.apk) ? x.apk : `apk/${x.apk}`) ?? String(x.apk),
+        repo: repoUrl,
+        repoName: '',
+        apk: kind,
+      };
+    });
+  const name = repoNameFromUrl(indexUrl, kind);
+  for (const e of extensions) e.repoName = name;
+  return { url: repoUrl, name, apk: kind, extensions };
+}
+
+function repoNameFromUrl(indexUrl: string, kind: string): string {
+  try {
+    const u = new URL(indexUrl);
+    if (u.hostname === 'raw.githubusercontent.com') {
+      const [owner, repo] = u.pathname.split('/').filter(Boolean);
+      if (owner && repo) return `${owner}/${repo} (${kind})`;
+    }
+    if (u.protocol.startsWith('http')) return `${u.hostname} (${kind})`;
+  } catch {
+    /* fall through */
+  }
+  return `${kind} repository`;
+}
+
+/**
+ * Index URLs to try, in order. When a folder or GitHub link resolves to …/index.json, the
+ * Aniyomi/Mihon layout is tried after it: the same folder's index.min.json and, for a GitHub
+ * repo link, the `repo` branch those projects publish their index on.
+ */
+export function indexCandidates(idx: string): string[] {
+  const out = [idx];
+  const RE = /\/index\.json(?=$|[?#])/;
+  if (!RE.test(idx)) return out;
+  out.push(idx.replace(RE, '/index.min.json'));
+  const gh = /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/HEAD\/index\.json$/.exec(idx);
+  if (gh) out.push(`${gh[1]}/repo/index.min.json`);
+  return out;
+}
+
+/**
+ * Loads and parses the first candidate that is a usable repository (Lumina or Aniyomi/Mihon).
+ * If none is, the first candidate's error is reported.
+ */
+export async function loadRepo(candidates: string[], get: (url: string) => Promise<string>, repoUrl: string): Promise<RepoResult> {
+  let firstErr: unknown;
+  for (const idx of candidates) {
+    try {
+      const text = await get(idx);
+      let data: unknown;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json or index.min.json).');
+      }
+      return parseRepoIndex(data, idx, repoUrl);
+    } catch (e) {
+      firstErr ??= e;
+    }
+  }
+  throw firstErr;
 }
 
 /** GitHub repo / tree links and folder URLs → the index.json URL. */

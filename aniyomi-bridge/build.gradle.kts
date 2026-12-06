@@ -1,0 +1,97 @@
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.buildconfig) apply false
+    alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.serialization) apply false
+    alias(libs.plugins.shadow) apply false
+}
+
+buildscript {
+    dependencies {
+        classpath(libs.proguard) {
+            exclude("com.android.tools.build")
+        }
+    }
+}
+
+allprojects {
+    group = "aniyomi"
+    version = "1.0"
+}
+
+val projects = listOf(
+    project(":playwright-utils"),
+    project(":AndroidCompat"),
+    project(":AndroidCompat:Config"),
+    project(":anitester"),
+)
+
+configure(projects) {
+    apply(plugin = "org.jetbrains.kotlin.jvm")
+
+    val javaVersion = JavaVersion.VERSION_17
+
+    java {
+        sourceCompatibility = javaVersion
+        targetCompatibility = javaVersion
+    }
+
+    // Lumina: detekt and kotlinter removed; their old Kotlin compiler clashes with Kotlin 2.2.
+
+    tasks.withType<KotlinCompile> {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.fromTarget(javaVersion.toString()))
+        }
+    }
+
+    dependencies {
+        val libs = rootProject.libs
+        val androidcompat = rootProject.androidcompat
+
+        // Kotlin
+        implementation(kotlin("stdlib"))
+        implementation(kotlin("reflect"))
+
+        // :AndroidCompat:Config dependency
+        implementation(androidcompat.bundles.config)
+
+        // :AndroidCompat dependency to get application content root
+        implementation(androidcompat.appdirs)
+
+        // APK parser
+        implementation(libs.apkparser)
+
+        // CLI
+        implementation(libs.kotlinx.cli)
+
+        // Coroutines
+        implementation(libs.bundles.coroutines)
+
+        // Dependency Injection
+        implementation(libs.kodein.di)
+        implementation(libs.injekt.core)
+
+        // Dex2Jar
+        implementation(libs.bundles.dex2jar)
+
+        // JSoup
+        implementation(libs.jsoup)
+
+        // Logging
+        implementation(libs.bundles.logging)
+
+        // OkHttp3
+        implementation(libs.bundles.okhttp)
+
+        // Playwright
+        implementation(libs.playwright)
+
+        // ReactiveX
+        implementation(libs.rxjava)
+
+        // Serialization
+        implementation(libs.bundles.serialization)
+    }
+}

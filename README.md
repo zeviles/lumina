@@ -69,9 +69,17 @@ A repository is an `index.json`:
 - `type` is `anime`, `manga` or `multi`.
 - `nsfw: true` puts the extension in the 18+ group, which is hidden unless **Show 18+ content** is on.
 - If `sha256` is present, Lumina checks the downloaded script against it and refuses to install a mismatch. `node scripts/update-repo-index.mjs path/to/index.json` fills the digests in.
-- You can add a repository as a direct `index.json` link, a GitHub repo, tree or file link, or a local folder path. Lumina checks your repositories for extension updates.
+- You can add a repository as a direct link to any `.json` index, a GitHub repo, tree or file link, or a local folder path. For a folder or GitHub repo link, Lumina tries `index.json`, then `index.min.json`, then (for GitHub) the `repo` branch's `index.min.json`. Lumina checks your repositories for extension updates.
 
-**Aniyomi, Mihon and Tachiyomi repositories don't work in Lumina.** Their `index.min.json` lists Android APK plugins, which only run inside those apps. Lumina recognizes these links and tells you so instead of failing silently.
+**Aniyomi repositories work on PC.** Add an Aniyomi repository link (its `index.min.json`) and its anime extensions get an **Install** button. Lumina downloads the APK and runs it through the **Aniyomi bridge** (`aniyomi-bridge/`), a Java process based on [aniyomi-extensions-tester](https://github.com/Claudemirovsky/aniyomi-extensions-tester) (MPL-2.0):
+
+- On first load, dex2jar converts the APK's Android code to a `.jar`, cached next to it in `extensions/apk/`.
+- A small Android compatibility layer and Aniyomi's source API let the extension run unchanged.
+- Popular, Latest, Search (with the extension's filters), details, episodes and video links are translated to Lumina's extension format.
+- Extensions built for Aniyomi extension-lib 12–16 load (lib 16 "hosters" included). Sites behind a Cloudflare challenge don't work yet, and neither do Aniyomi extension settings.
+- Build it with JDK 17–21 as `JAVA_HOME`: `npm run build:bridge`. This makes the jar and a trimmed Java runtime in `build/jre`; the Windows installer ships both. In development, Java on `PATH` or `JAVA_HOME` is used if `build/jre` is missing.
+
+Mihon/Tachiyomi (manga) APKs, and APKs on Android, are still listed only, with a **Download APK** button.
 
 An extension is a JavaScript file. Every method is optional except the ones your content type needs; `ctx` is always the last argument:
 

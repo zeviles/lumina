@@ -4,9 +4,15 @@ Unicode true
 
 !define APPNAME "Lumina"
 !ifndef VERSION
-  !define VERSION "0.3.1"
+  !define VERSION "0.4.0"
 !endif
-!define SRC "release/win-unpacked"
+!ifndef SRC
+  !define SRC "release/win-unpacked"
+!endif
+; Path separator for the File wildcard: makensis.exe on Windows needs -DSEP=\ (backslash).
+!ifndef SEP
+  !define SEP "/"
+!endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
 
 Name "${APPNAME}"
@@ -43,8 +49,8 @@ Section "Install"
   nsExec::Exec 'taskkill /F /IM Lumina.exe'
   SetOutPath "$INSTDIR"
   RMDir /r "$INSTDIR\resources"
-  File /r "${SRC}/*"
-  File "/oname=icon.ico" "build/icon.ico"
+  File /r "${SRC}${SEP}*"
+  File "/oname=icon.ico" "build${SEP}icon.ico"
   WriteUninstaller "$INSTDIR\Uninstall Lumina.exe"
 
   CreateShortCut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\Lumina.exe" "" "$INSTDIR\icon.ico"

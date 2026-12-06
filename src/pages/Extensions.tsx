@@ -15,6 +15,8 @@ type TypeFilter = 'all' | 'anime' | 'manga';
 const BUILTIN = 'builtin:sample-repo';
 const repoLabel = (url: string) => (url === BUILTIN ? 'Built-in sample repository' : url);
 const TYPE_LABEL: Record<ContentType, string> = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' };
+/** Aniyomi (anime) APKs run on the desktop through the Java bridge; Mihon APKs and Android don't yet. */
+const runsApk = (e: ExtMeta) => e.apk === 'Aniyomi' && window.lumina.platform !== 'android';
 
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
@@ -97,6 +99,14 @@ export function Extensions() {
             {e.name}
             <span className={cx('chip inline type', e.type ?? 'anime')}>{TYPE_LABEL[e.type ?? 'anime']}</span>
             {e.nsfw && <span className="chip adult inline">18+</span>}
+            {e.apk && (
+              <span
+                className="chip inline"
+                title={runsApk(e) ? 'Android APK plugin, run through the Aniyomi bridge' : `Android APK plugin: it only runs inside ${e.apk}`}
+              >
+                {e.apk} APK
+              </span>
+            )}
             {off && <span className="chip inline">Disabled</span>}
           </div>
           <div className="muted small">
@@ -126,6 +136,18 @@ export function Extensions() {
                 <ITrash size={18} />
               </button>
             </>
+          ) : e.apk && runsApk(e) ? (
+            <button className="btn sm primary" title="Runs the APK through Lumina's Java bridge" onClick={() => install(e)}>
+              Install
+            </button>
+          ) : e.apk ? (
+            <button
+              className="btn sm glass"
+              title={`Lumina can't run APK plugins. Download it to install in ${e.apk}.`}
+              onClick={() => window.lumina.openExternal(e.script)}
+            >
+              <IExternal size={14} /> Download APK
+            </button>
           ) : (
             <button className="btn sm primary" onClick={() => install(e)}>
               Install
@@ -257,7 +279,7 @@ function Repos({ data }: { data: RepoResult[] | null }) {
       >
         <input
           className="input glass"
-          placeholder="Repository link: …/index.json, a GitHub repo link, or a local folder"
+          placeholder="Repository link: any .json (Lumina or Aniyomi/Mihon), a GitHub repo link, or a local folder"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
         />
@@ -280,6 +302,15 @@ function Repos({ data }: { data: RepoResult[] | null }) {
                 </div>
                 {d?.error ? (
                   <div className="small err-text">{d.error}</div>
+                ) : d?.apk ? (
+                  <div className="small muted">
+                    {d.extensions.length} Android APK plugins for {d.apk} ·{' '}
+                    {d.apk === 'Aniyomi' && window.lumina.platform !== 'android'
+                      ? 'run through the Aniyomi bridge'
+                      : 'listed for reference, they can’t run in Lumina'}{' '}
+                    ·{' '}
+                    {d.extensions.filter((e) => e.nsfw).length} marked 18+
+                  </div>
                 ) : d ? (
                   <div className="small muted">
                     {d.extensions.length} extensions · {d.extensions.filter((e) => (e.type ?? 'anime') !== 'anime').length} manga ·{' '}
@@ -309,8 +340,9 @@ function Repos({ data }: { data: RepoResult[] | null }) {
       )}
       <div className="help glass small">
         <b>What links work?</b> Lumina repositories are an <code>index.json</code> that lists JavaScript extensions (see the
-        README for the format). Repositories made for Aniyomi, Mihon or Tachiyomi list Android APK plugins and can’t be used
-        here; Lumina tells you when a link is one of those. Extensions run in a sandbox, but only add repositories you trust.
+        README for the format). You can also add Aniyomi, Mihon or Tachiyomi repositories (their <code>index.min.json</code>):
+        their plugins are listed with an APK tag and a Download APK button, but they’re Android APKs that only run inside those
+        apps, so Lumina can’t install or play from them. Extensions run in a sandbox, but only add repositories you trust.
         Lumina hosts no content.
       </div>
     </>

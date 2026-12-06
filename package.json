@@ -1,7 +1,7 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
@@ -14,7 +14,8 @@
     "dist:win": "bash scripts/build-win-installer.sh",
     "dist:linux": "npm run build && electron-builder --linux AppImage",
     "build:android": "npm run build && rm -rf dist/sample-repo && cp -r sample-repo dist/ && npx cap sync android",
-    "dist:android": "npm run build:android && cd android && ./gradlew assembleRelease"
+    "dist:android": "npm run build:android && cd android && ./gradlew assembleRelease",
+    "build:bridge": "node scripts/build-bridge.mjs --jre"
   },
   "build": {
     "appId": "app.lumina.player",
@@ -24,7 +25,8 @@
       "dist-electron/**",
       "package.json",
       "!dist/sample-repo/**",
-      "!node_modules/**"
+      "!node_modules/**",
+      "!aniyomi-bridge/**"
     ],
     "directories": {
       "output": "release",
@@ -46,6 +48,14 @@
       {
         "from": "sample-repo",
         "to": "sample-repo"
+      },
+      {
+        "from": "aniyomi-bridge/anitester/build/lumina-aniyomi-bridge.jar",
+        "to": "aniyomi-bridge.jar"
+      },
+      {
+        "from": "build/jre",
+        "to": "jre"
       }
     ],
     "linux": {

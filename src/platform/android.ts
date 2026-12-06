@@ -4,7 +4,7 @@ import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capac
 import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
-import { EXT_METHODS, parseRepoIndex, resolveRemoteRepoUrl } from '../lib/repoParse';
+import { EXT_METHODS, indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { handleBack } from '../nav';
 import { getState } from '../state';
 
@@ -101,15 +101,7 @@ function resolveRepoUrl(u: string): string {
 
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
-    const idx = resolveRepoUrl(url);
-    const text = await httpText(idx);
-    let data: unknown;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json).');
-    }
-    return parseRepoIndex(data, idx, url);
+    return await loadRepo(indexCandidates(resolveRepoUrl(url)), httpText, url);
   } catch (e: any) {
     return { url, name: url, error: String(e?.message ?? e), extensions: [] };
   }
@@ -271,6 +263,7 @@ export async function installAndroidBridge() {
     ext: {
       install: async (meta) => {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
+        if (meta.apk) throw new Error(`it's an Android APK plugin that only runs inside ${meta.apk}`);
         const code = await httpText(meta.script);
         if (meta.sha256 && (await sha256Hex(code)) !== meta.sha256.toLowerCase()) {
           throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');

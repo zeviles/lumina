@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
-import { parseRepoIndex, resolveRemoteRepoUrl } from '../src/lib/repoParse';
+import { indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
 
 protocol.registerSchemesAsPrivileged([
@@ -81,15 +81,7 @@ async function readText(url: string, headers?: Record<string, string>, signal?: 
 
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
-    const idx = resolveRepoUrl(url);
-    const text = await readText(idx);
-    let data: unknown;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json).');
-    }
-    return parseRepoIndex(data, idx, url);
+    return await loadRepo(indexCandidates(resolveRepoUrl(url)), (u) => readText(u), url);
   } catch (e: any) {
     return { url, name: url, error: String(e?.message ?? e), extensions: [] };
   }
@@ -119,9 +111,140 @@ function getHost(): UtilityProcess {
   return h;
 }
 
+// ───────────────────────── Aniyomi APK bridge ─────────────────────────
+// Aniyomi extensions are Android APKs. On PC they run in a Java process (aniyomi-bridge/): it converts
+// each APK's dex code to a jar and answers Lumina-shaped JSON, one request/reply per line on stdin/stdout.
+const apkDir = () => path.join(extDir(), 'apk');
+const apkFile = (id: string) => path.join(apkDir(), `${id}.apk`);
+const APK_METHODS = ['getPopular', 'getLatest', 'search', 'getFilters', 'getDetails', 'getEpisodes', 'getStreams'];
+
+let bridge: import('node:child_process').ChildProcessWithoutNullStreams | null = null;
+let bridgeReady: Promise<void> | null = null;
+let bridgeSeq = 0;
+const bridgePending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+function bridgeJar(): string {
+  const candidates = app.isPackaged
+    ? [path.join(process.resourcesPath, 'aniyomi-bridge.jar')]
+    : [path.join(app.getAppPath(), 'aniyomi-bridge', 'anitester', 'build', 'lumina-aniyomi-bridge.jar')];
+  const jar = candidates.find((p) => fs.existsSync(p));
+  if (!jar) throw new Error('The Aniyomi bridge is missing. Build it with "npm run build:bridge".');
+  return jar;
+}
+
+function javaExe(): string {
+  const exe = process.platform === 'win32' ? 'java.exe' : 'java';
+  const bundled = path.join(app.isPackaged ? process.resourcesPath : path.join(app.getAppPath(), 'build'), 'jre', 'bin', exe);
+  if (fs.existsSync(bundled)) return bundled;
+  if (process.env.JAVA_HOME && fs.existsSync(path.join(process.env.JAVA_HOME, 'bin', exe))) {
+    return path.join(process.env.JAVA_HOME, 'bin', exe);
+  }
+  return exe; // on PATH
+}
+
+function startBridge(): Promise<void> {
+  if (bridge && bridgeReady) return bridgeReady;
+  const cwd = path.join(userDir(), 'aniyomi');
+  fs.mkdirSync(cwd, { recursive: true });
+  // dex2jar output has no stack-map frames, so the JVM's verifier rejects it: skip verification for
+  // app classes (the JDK's own classes are still verified). Never let Playwright download a browser.
+  const args = ['-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote', '-Xmx512m', '-Dfile.encoding=UTF-8', '-jar', bridgeJar()];
+  const env = { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' };
+  const p = spawn(javaExe(), args, { cwd, env, windowsHide: true });
+  bridge = p;
+  let buf = '';
+  let errTail = '';
+  bridgeReady = new Promise<void>((resolve, reject) => {
+    p.on('error', (e) =>
+      reject(new Error(`Couldn't start Java for Aniyomi extensions (${e.message}). Install Java 17+ or use a build with the bundled runtime.`)),
+    );
+    p.stdout.setEncoding('utf8');
+    p.stdout.on('data', (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        let m: { id: number; ok: boolean; result?: unknown; error?: string };
+        try {
+          m = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (m.id === 0) {
+          resolve();
+          continue;
+        }
+        const req = bridgePending.get(m.id);
+        if (!req) continue;
+        bridgePending.delete(m.id);
+        if (m.ok) req.resolve(m.result);
+        else req.reject(new Error(m.error || 'The extension failed'));
+      }
+    });
+    p.stderr.setEncoding('utf8');
+    p.stderr.on('data', (chunk: string) => {
+      errTail = (errTail + chunk).slice(-2000);
+    });
+    p.on('exit', (code) => {
+      if (bridge === p) {
+        bridge = null;
+        bridgeReady = null;
+      }
+      const why = new Error(`The Aniyomi bridge stopped (exit ${code}). ${errTail.split('\n').filter(Boolean).slice(-2).join(' ')}`.trim());
+      reject(why);
+      for (const r of bridgePending.values()) r.reject(why);
+      bridgePending.clear();
+    });
+  });
+  bridgeReady.catch(() => {
+    if (bridge === p) {
+      bridge = null;
+      bridgeReady = null;
+    }
+  });
+  return bridgeReady;
+}
+
+async function bridgeCall(req: Record<string, unknown>, timeoutMs = 95_000): Promise<unknown> {
+  await startBridge();
+  const id = ++bridgeSeq;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (bridgePending.delete(id)) reject(new Error('The extension took too long to respond'));
+    }, timeoutMs);
+    bridgePending.set(id, {
+      resolve: (v) => (clearTimeout(timer), resolve(v)),
+      reject: (e) => (clearTimeout(timer), reject(e)),
+    });
+    bridge!.stdin.write(JSON.stringify({ ...req, id }) + '\n');
+  });
+}
+
+async function fetchToFile(url: string, dest: string) {
+  if (url.startsWith('file:')) {
+    await fsp.copyFile(fileURLToPath(url), dest);
+    return;
+  }
+  const r = await mediaFetch(url, {}, {});
+  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} for ${url}`);
+  const tmp = `${dest}.part`;
+  await pipeline(Readable.fromWeb(r.body as any), fs.createWriteStream(tmp));
+  await fsp.rename(tmp, dest);
+}
+
+function callApkExtension(meta: ExtMeta, method: string, args: unknown[]) {
+  if (method === '__methods') return Promise.resolve(APK_METHODS);
+  if (method === '__settings') return Promise.resolve([]);
+  if (!APK_METHODS.includes(method)) return Promise.reject(new Error(`Aniyomi extensions don't implement ${method}()`));
+  return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: args ?? [] });
+}
+
 function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = store.installed?.[id];
   if (!meta) return Promise.reject(new Error(`Extension "${id}" is not installed`));
+  if (meta.apk === 'Aniyomi') return callApkExtension(meta, method, args);
   const file = path.join(extDir(), `${id}.js`);
   const reqId = ++seq;
   return new Promise((resolve, reject) => {
@@ -516,6 +639,38 @@ function registerIpc() {
 
   ipcMain.handle('ext:install', async (_e, meta: ExtMeta) => {
     if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
+    if (meta.apk === 'Aniyomi') {
+      if (!/^https?:|^file:/.test(meta.script)) throw new Error('Invalid APK link');
+      await fsp.mkdir(apkDir(), { recursive: true });
+      const dest = apkFile(meta.id);
+      const tmp = path.join(apkDir(), `${meta.id}.new.apk`);
+      await fetchToFile(meta.script, tmp);
+      if (meta.sha256) {
+        const got = crypto.createHash('sha256').update(await fsp.readFile(tmp)).digest('hex');
+        if (got !== meta.sha256.toLowerCase()) {
+          await fsp.rm(tmp, { force: true });
+          throw new Error('the download does not match the checksum in the repository');
+        }
+      }
+      // Load it once in the bridge to check it really is an Aniyomi extension (and convert it now).
+      try {
+        await bridgeCall({ op: 'info', apk: tmp }, 180_000);
+      } catch (e) {
+        await fsp.rm(tmp, { force: true });
+        await fsp.rm(tmp.replace(/\.apk$/, '.jar'), { force: true });
+        throw e;
+      }
+      await bridgeCall({ op: 'unload', apk: tmp }).catch(() => {});
+      await bridgeCall({ op: 'unload', apk: dest }).catch(() => {});
+      await fsp.rename(tmp, dest);
+      await fsp.rm(path.join(apkDir(), `${meta.id}.jar`), { force: true });
+      // The jar was converted after the APK was saved, so it stays newer and the bridge reuses it.
+      await fsp.rename(tmp.replace(/\.apk$/, '.jar'), path.join(apkDir(), `${meta.id}.jar`)).catch(() => {});
+      store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
+      saveStore();
+      return store.installed;
+    }
+    if (meta.apk) throw new Error(`it's an Android APK plugin that only runs inside ${meta.apk}`);
     const code = await readText(meta.script);
     if (meta.sha256) {
       const got = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
@@ -532,6 +687,11 @@ function registerIpc() {
   ipcMain.handle('ext:uninstall', async (_e, id: string) => {
     if (!/^[\w.-]+$/.test(id)) throw new Error('Invalid extension id');
     await fsp.rm(path.join(extDir(), `${id}.js`), { force: true });
+    if (store.installed?.[id]?.apk) {
+      await bridgeCall({ op: 'unload', apk: apkFile(id) }).catch(() => {});
+      await fsp.rm(apkFile(id), { force: true });
+      await fsp.rm(path.join(apkDir(), `${id}.jar`), { force: true });
+    }
     const next = { ...(store.installed ?? {}) };
     delete next[id];
     store.installed = next;
@@ -750,6 +910,7 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', flushStore);
+app.on('will-quit', () => bridge?.kill());
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

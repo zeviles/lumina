@@ -24,6 +24,8 @@ export interface ExtMeta {
   repo: string;
   repoName?: string;
   installedAt?: number;
+  /** Set for entries from an Aniyomi/Mihon/Tachiyomi repository: `script` is an Android APK that Lumina can list but not run. */
+  apk?: 'Aniyomi' | 'Mihon/Tachiyomi';
 }
 
 export interface RepoResult {
@@ -34,6 +36,8 @@ export interface RepoResult {
   icon?: string;
   version?: string;
   error?: string;
+  /** Set when this is an Aniyomi/Mihon/Tachiyomi repository of Android APK plugins. */
+  apk?: 'Aniyomi' | 'Mihon/Tachiyomi';
   extensions: ExtMeta[];
 }
 

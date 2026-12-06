@@ -1,0 +1,479 @@
+package anitester.bridge
+
+/*
+ * Lumina bridge: runs Aniyomi extension APKs for the Lumina desktop app.
+ *
+ * Protocol: one JSON object per line.
+ *   stdin  {"id":1,"op":"info","apk":"C:/…/x.apk"}
+ *          {"id":2,"op":"call","apk":"…","lang":"en","method":"search","args":["naruto",1,{}]}
+ *   stdout {"id":1,"ok":true,"result":…}  or  {"id":1,"ok":false,"error":"…"}
+ * Everything else the JVM prints (logs, extension output) goes to stderr, so stdout stays clean.
+ *
+ * Results use Lumina's extension shapes (see src/types.ts): ExtPage, ExtDetails, ExtEpisode, ExtStream, ExtFilter.
+ *
+ * This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ */
+
+import anitester.initApplication
+import anitester.util.PackageTools
+import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.animesource.AnimeSourceFactory
+import eu.kanade.tachiyomi.animesource.model.AnimeFilter
+import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SEpisode
+import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import java.io.File
+import java.io.PrintStream
+import java.net.URI
+import java.nio.file.FileSystems
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
+
+private lateinit var out: PrintStream
+private val outLock = Any()
+
+private class Loaded(val stamp: Long, val pkg: String, val sources: List<AnimeHttpSource>)
+
+private val loaded = ConcurrentHashMap<String, Loaded>()
+private val loadLock = Mutex()
+
+/** Titles and episode names seen so far, so ids can stay plain URLs. */
+private val animeTitles = ConcurrentHashMap<String, String>()
+private val episodeNames = ConcurrentHashMap<String, String>()
+
+fun main() {
+    // Keep stdout for protocol replies only.
+    out = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
+    System.setOut(System.err)
+    initApplication()
+    reply(
+        buildJsonObject {
+            put("id", 0)
+            put("ok", true)
+            put("result", "ready")
+        },
+    )
+
+    val reader = System.`in`.bufferedReader(Charsets.UTF_8)
+    runBlocking(Dispatchers.IO) {
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isBlank()) continue
+            launch { handle(line) }
+        }
+    }
+    System.exit(0)
+}
+
+private fun reply(obj: JsonObject) {
+    synchronized(outLock) { out.println(obj.toString()) }
+}
+
+private suspend fun handle(line: String) {
+    var id: JsonElement = JsonNull
+    try {
+        val req = Json.parseToJsonElement(line).jsonObject
+        id = req["id"] ?: JsonNull
+        val apk = req.str("apk") ?: error("Missing apk path")
+        val result: JsonElement = withTimeout(90_000) {
+            when (req.str("op")) {
+                "info" -> info(apk)
+                "call" -> call(apk, req.str("lang"), req.str("method") ?: "", req["args"]?.jsonArray ?: JsonArray(emptyList()))
+                "unload" -> {
+                    loaded.remove(apk)
+                    JsonNull
+                }
+                else -> error("Unknown op ${req.str("op")}")
+            }
+        }
+        reply(
+            buildJsonObject {
+                put("id", id)
+                put("ok", true)
+                put("result", result)
+            },
+        )
+    } catch (t: Throwable) {
+        val cause = generateSequence(t) { it.cause }.last()
+        val msg = (cause.message ?: cause.javaClass.simpleName).take(500)
+        reply(
+            buildJsonObject {
+                put("id", id)
+                put("ok", false)
+                put("error", msg)
+            },
+        )
+    }
+}
+
+private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull
+
+// ───────────────────────── Loading ─────────────────────────
+
+private suspend fun load(apkPath: String): Loaded {
+    val apk = File(apkPath)
+    if (!apk.isFile) error("APK not found: $apkPath")
+    loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return it }
+    return loadLock.withLock {
+        loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return@withLock it }
+        val info = PackageTools.getPackageInfo(apk.absolutePath)
+        if (info.reqFeatures.orEmpty().none { it.name == PackageTools.EXTENSION_FEATURE }) {
+            error("This APK is not an Aniyomi anime extension")
+        }
+        val className = info.packageName + info.applicationInfo.metaData.getString(PackageTools.METADATA_SOURCE_CLASS)
+        // Converted jars are cached next to the APK and rebuilt when the APK changes.
+        val jar = File(apk.parentFile, "${apk.nameWithoutExtension}.jar")
+        if (!jar.isFile || jar.lastModified() < apk.lastModified()) {
+            val tmp = File(apk.parentFile, "${apk.nameWithoutExtension}.jar.tmp").also { it.delete() }
+            PackageTools.dex2jar(apk, tmp)
+            copyAssets(apk, tmp)
+            Files.move(tmp.toPath(), jar.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+        val sources = when (val inst = PackageTools.loadExtensionSources(jar, className)) {
+            is AnimeSourceFactory -> inst.createSources()
+            is AnimeSource -> listOf(inst)
+            else -> error("Unknown source class ${inst.javaClass.name}")
+        }.filterIsInstance<AnimeHttpSource>()
+        if (sources.isEmpty()) error("The extension has no online sources")
+        Loaded(apk.lastModified(), info.packageName, sources).also { loaded[apkPath] = it }
+    }
+}
+
+private fun copyAssets(apk: File, jar: File) {
+    runCatching {
+        FileSystems.newFileSystem(URI("jar:${apk.toURI()}!/"), emptyMap<String, String>()).use { apkFs ->
+            val assets = apkFs.getPath("assets")
+            if (!Files.exists(assets)) return
+            FileSystems.newFileSystem(URI("jar:${jar.toURI()}!/"), emptyMap<String, String>()).use { jarFs ->
+                Files.walk(assets).forEach { f ->
+                    runCatching {
+                        val dest = jarFs.getPath("/").resolve(f.toString())
+                        if (Files.isDirectory(f)) Files.createDirectories(dest) else Files.copy(f, dest, StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Picks the source for a language: exact match, then "all", then English, then the first. */
+private fun pick(l: Loaded, lang: String?): AnimeHttpSource =
+    l.sources.firstOrNull { it.lang == lang }
+        ?: l.sources.firstOrNull { it.lang == "all" }
+        ?: l.sources.firstOrNull { it.lang == "en" }
+        ?: l.sources.first()
+
+private suspend fun info(apk: String): JsonElement {
+    val l = load(apk)
+    return buildJsonObject {
+        put("pkg", l.pkg)
+        put(
+            "sources",
+            buildJsonArray {
+                l.sources.forEach { s ->
+                    add(
+                        buildJsonObject {
+                            put("id", s.id.toString())
+                            put("name", s.name)
+                            put("lang", s.lang)
+                            put("baseUrl", s.baseUrl)
+                        },
+                    )
+                }
+            },
+        )
+    }
+}
+
+// ───────────────────────── Calls ─────────────────────────
+
+private suspend fun call(apk: String, lang: String?, method: String, args: JsonArray): JsonElement {
+    val src = pick(load(apk), lang)
+    fun arg(i: Int) = args.getOrNull(i)
+    fun argStr(i: Int) = (arg(i) as? JsonPrimitive)?.contentOrNull ?: ""
+    fun argInt(i: Int) = (arg(i) as? JsonPrimitive)?.intOrNull ?: 1
+    return when (method) {
+        "getPopular" -> page(src.getPopularAnime(argInt(0)))
+        "getLatest" -> {
+            if (!src.supportsLatest) error("${src.name} has no Latest list")
+            page(src.getLatestUpdates(argInt(0)))
+        }
+        "search" -> {
+            val filters = src.getFilterList()
+            applyFilters(filters, arg(2) as? JsonObject)
+            page(src.getSearchAnime(argInt(1), argStr(0), filters))
+        }
+        "getFilters" -> describeFilters(src.getFilterList())
+        "getDetails" -> details(argStr(0), src.getAnimeDetails(anime(argStr(0))))
+        "getEpisodes" -> episodes(src.getEpisodeList(anime(argStr(0))))
+        "getStreams" -> streams(src, argStr(0))
+        else -> error("Aniyomi extensions don't implement $method()")
+    }
+}
+
+private fun anime(url: String) = SAnime.create().apply {
+    this.url = url
+    title = animeTitles[url] ?: ""
+}
+
+private fun page(p: AnimesPage) = buildJsonObject {
+    put(
+        "items",
+        buildJsonArray {
+            p.animes.forEach { a ->
+                animeTitles[a.url] = a.title
+                add(
+                    buildJsonObject {
+                        put("id", a.url)
+                        put("title", a.title)
+                        a.thumbnail_url?.let { put("cover", it) }
+                    },
+                )
+            }
+        },
+    )
+    put("hasNextPage", p.hasNextPage)
+}
+
+private val STATUS = mapOf(
+    SAnime.ONGOING to "RELEASING",
+    SAnime.COMPLETED to "FINISHED",
+    SAnime.PUBLISHING_FINISHED to "FINISHED",
+    SAnime.CANCELLED to "CANCELLED",
+    SAnime.ON_HIATUS to "HIATUS",
+)
+
+private fun details(id: String, a: SAnime): JsonObject {
+    val title = runCatching { a.title }.getOrNull()?.takeIf { it.isNotBlank() } ?: animeTitles[id] ?: ""
+    if (title.isNotBlank()) animeTitles[id] = title
+    return buildJsonObject {
+        put("id", id)
+        put("title", title)
+        runCatching { a.thumbnail_url }.getOrNull()?.let { put("cover", it) }
+        a.description?.let { put("description", it) }
+        val people = listOfNotNull(a.author, a.artist).flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (people.isNotEmpty()) put("studios", JsonArray(people.map(::JsonPrimitive)))
+        a.genre?.let { g -> put("genres", JsonArray(g.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map(::JsonPrimitive))) }
+        STATUS[a.status]?.let { put("status", it) }
+    }
+}
+
+private fun episodes(list: List<SEpisode>) = buildJsonArray {
+    // Aniyomi lists newest first; Lumina expects ascending order.
+    list.reversed().forEachIndexed { i, e ->
+        episodeNames[e.url] = e.name
+        add(
+            buildJsonObject {
+                put("id", e.url)
+                put("number", if (e.episode_number > 0f) e.episode_number.toDouble() else (i + 1).toDouble())
+                put("title", e.name)
+                if (e.date_upload > 0) put("date", e.date_upload)
+            },
+        )
+    }
+}
+
+private fun isUnsupported(t: Throwable) = generateSequence(t) { it.cause }.any { it is UnsupportedOperationException }
+
+/**
+ * lib 16 extensions list hosters (servers) and resolve videos per hoster; older ones return videos
+ * directly. Try hosters first and fall back. Hosters that fail are skipped so one dead server
+ * doesn't hide the others.
+ */
+private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
+    val hosters = try {
+        src.getHosterList(ep)
+    } catch (t: Throwable) {
+        if (!isUnsupported(t)) throw t
+        return src.getVideoList(ep)
+    }
+    val errors = mutableListOf<Throwable>()
+    val videos = hosters.flatMap { h ->
+        try {
+            (h.videoList ?: src.getVideoList(h)).mapNotNull { v ->
+                if (v.initialized || !v.videoUrl.isNullOrBlank()) v else runCatching { src.resolveVideo(v) }.getOrNull()
+            }
+        } catch (t: Throwable) {
+            errors += t
+            emptyList()
+        }
+    }
+    if (videos.isEmpty() && errors.isNotEmpty()) throw errors.first()
+    return videos
+}
+
+private val HLS_URL = Regex("""m3u8|/hls/|playlist""", RegexOption.IGNORE_CASE)
+private val FILE_URL = Regex("""\.(mp4|mkv|webm|mov|avi)(\?|#|$)""", RegexOption.IGNORE_CASE)
+
+/** "hls" or "mp4". The URL usually says; otherwise peek at the first bytes for an HLS playlist header. */
+private fun streamType(src: AnimeHttpSource, url: String, headers: okhttp3.Headers): String {
+    if (HLS_URL.containsMatchIn(url)) return "hls"
+    if (FILE_URL.containsMatchIn(url) || !url.startsWith("http")) return "mp4"
+    return runCatching {
+        val req = okhttp3.Request.Builder().url(url).headers(headers).header("Range", "bytes=0-31").build()
+        src.client.newBuilder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+            .newCall(req).execute().use { r ->
+                val ct = r.header("Content-Type").orEmpty().lowercase()
+                val head = r.body.source().let { s -> if (s.request(7)) s.peek().readUtf8(7) else "" }
+                if (head.startsWith("#EXTM3U") || "mpegurl" in ct) "hls" else "mp4"
+            }
+    }.getOrDefault("mp4")
+}
+
+private suspend fun streams(src: AnimeHttpSource, episodeUrl: String): JsonArray {
+    val ep = SEpisode.create().apply {
+        url = episodeUrl
+        name = episodeNames[episodeUrl] ?: ""
+    }
+    val resolved = videosOf(src, ep).mapNotNull { v ->
+        val url = v.videoUrl?.takeIf { it.isNotBlank() }
+            ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
+        url?.let { v to it }
+    }
+    val types = resolved.map { (v, url) -> streamType(src, url, v.headers ?: src.headers) }
+    return buildJsonArray {
+        for ((i, pair) in resolved.withIndex()) {
+            val (v, url) = pair
+            val headers = v.headers ?: src.headers
+            add(
+                buildJsonObject {
+                    put("url", url)
+                    put("type", types[i])
+                    put("quality", v.quality)
+                    val q = v.quality.lowercase()
+                    when {
+                        Regex("""\bdub""").containsMatchIn(q) -> put("audio", "dub")
+                        Regex("""\bsub""").containsMatchIn(q) -> put("audio", "sub")
+                    }
+                    put("headers", buildJsonObject { headers.forEach { (k, value) -> put(k, value) } })
+                    put(
+                        "subtitles",
+                        buildJsonArray {
+                            v.subtitleTracks.forEach { t ->
+                                add(
+                                    buildJsonObject {
+                                        put("url", t.url)
+                                        put("label", t.lang)
+                                        put("lang", t.lang)
+                                    },
+                                )
+                            }
+                        },
+                    )
+                },
+            )
+        }
+    }
+}
+
+// ───────────────────────── Filters ─────────────────────────
+// Lumina filters are flat: select / toggle / text, keyed by string. Aniyomi filters are a tree,
+// so each one gets a key from its position: "3" for a top-level filter, "3.5" for a group item.
+
+private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
+    fun opt(value: String, label: String) = buildJsonObject {
+        put("value", value)
+        put("label", label)
+    }
+    fun one(key: String, f: AnimeFilter<*>, prefix: String) {
+        val label = if (prefix.isEmpty()) f.name else "$prefix: ${f.name}"
+        when (f) {
+            is AnimeFilter.Select<*> -> add(
+                buildJsonObject {
+                    put("key", key)
+                    put("label", label)
+                    put("type", "select")
+                    put("options", JsonArray(f.values.mapIndexed { i, v -> opt("$i", v.toString()) }))
+                },
+            )
+            is AnimeFilter.Text -> add(
+                buildJsonObject {
+                    put("key", key)
+                    put("label", label)
+                    put("type", "text")
+                },
+            )
+            is AnimeFilter.CheckBox -> add(
+                buildJsonObject {
+                    put("key", key)
+                    put("label", label)
+                    put("type", "toggle")
+                },
+            )
+            is AnimeFilter.TriState -> add(
+                buildJsonObject {
+                    put("key", key)
+                    put("label", label)
+                    put("type", "select")
+                    put("options", JsonArray(listOf(opt("", "Any"), opt("1", "Include"), opt("2", "Exclude"))))
+                },
+            )
+            is AnimeFilter.Sort -> add(
+                buildJsonObject {
+                    put("key", key)
+                    put("label", label)
+                    put("type", "select")
+                    put(
+                        "options",
+                        JsonArray(
+                            listOf(opt("", "Default")) + f.values.flatMapIndexed { i, v -> listOf(opt("$i:d", "$v ↓"), opt("$i:a", "$v ↑")) },
+                        ),
+                    )
+                },
+            )
+            is AnimeFilter.Group<*> -> f.state.forEachIndexed { j, child ->
+                if (child is AnimeFilter<*>) one("$key.$j", child, f.name)
+            }
+            else -> Unit // Header, Separator
+        }
+    }
+    list.forEachIndexed { i, f -> one("$i", f, "") }
+}
+
+@Suppress("UNCHECKED_CAST")
+private fun applyFilters(list: AnimeFilterList, values: JsonObject?) {
+    if (values == null) return
+    for ((key, raw) in values) {
+        val v = raw as? JsonPrimitive ?: continue
+        val path = key.split('.').map { it.toIntOrNull() ?: -1 }
+        var f: Any? = list.getOrNull(path[0])
+        for (idx in path.drop(1)) f = ((f as? AnimeFilter.Group<*>)?.state)?.getOrNull(idx)
+        when (f) {
+            is AnimeFilter.Select<*> -> v.contentOrNull?.toIntOrNull()?.let { (f as AnimeFilter<Int>).state = it }
+            is AnimeFilter.TriState -> f.state = v.contentOrNull?.toIntOrNull() ?: 0
+            is AnimeFilter.Text -> f.state = v.contentOrNull ?: ""
+            is AnimeFilter.CheckBox -> f.state = v.booleanOrNull ?: (v.contentOrNull == "true")
+            is AnimeFilter.Sort -> {
+                val s = v.contentOrNull.orEmpty()
+                val i = s.substringBefore(':').toIntOrNull()
+                f.state = if (i == null) null else AnimeFilter.Sort.Selection(i, s.endsWith(":a"))
+            }
+        }
+    }
+}
