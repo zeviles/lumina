@@ -1,0 +1,62 @@
+{
+  "name": "lumina",
+  "productName": "Lumina",
+  "version": "0.1.0",
+  "description": "Anime player with AniList sync and extension repositories",
+  "main": "dist-electron/main.js",
+  "author": "Lumina",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build:main": "esbuild electron/main.ts electron/preload.ts electron/extHost.ts --bundle --platform=node --format=cjs --outdir=dist-electron --external:electron",
+    "build": "tsc --noEmit && vite build && npm run build:main",
+    "start": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win portable nsis --x64",
+    "dist:linux": "npm run build && electron-builder --linux AppImage"
+  },
+  "build": {
+    "appId": "app.lumina.player",
+    "productName": "Lumina",
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "signAndEditExecutable": false
+    },
+    "portable": {
+      "artifactName": "Lumina-${version}-portable.exe"
+    },
+    "nsis": {
+      "artifactName": "Lumina-${version}-setup.exe",
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "extraResources": [
+      {
+        "from": "sample-repo",
+        "to": "sample-repo"
+      }
+    ]
+  },
+  "dependencies": {
+    "hls.js": "^1.7.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^33.4.11",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

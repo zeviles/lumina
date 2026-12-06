@@ -1,0 +1,23 @@
+{
+  "name": "Lumina sample repository",
+  "extensions": [
+    {
+      "id": "jellyfin",
+      "name": "Jellyfin",
+      "version": "1.0.0",
+      "lang": "all",
+      "nsfw": false,
+      "description": "Stream and download from your own Jellyfin server. Set the server URL and API key in the extension settings. Picks the Japanese audio track for SUB and English for DUB.",
+      "script": "jellyfin.js"
+    },
+    {
+      "id": "internet-archive",
+      "name": "Internet Archive (public domain)",
+      "version": "1.0.0",
+      "lang": "en",
+      "nsfw": false,
+      "description": "Public-domain animation and classic cartoons from archive.org.",
+      "script": "internet-archive.js"
+    }
+  ]
+}
