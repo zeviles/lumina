@@ -1,0 +1,194 @@
+// Checks for new Lumina versions and installs them after the user agrees.
+//
+// The update source ("feed") is either
+//   • a GitHub repository ("owner/repo" or its github.com link): the latest release is used, and its
+//     assets are matched by name (…setup.exe, …portable.exe, …apk); or
+//   • a link to a latest.json file:
+//     { "version": "0.3.0", "notes": "…", "page": "https://…",
+//       "platforms": { "windows": { "url": "Lumina-0.3.0-setup.exe", "sha256": "…" },
+//                      "windows-portable": { … }, "android": { … } } }
+//     Relative URLs are resolved against the latest.json link.
+import { useSyncExternalStore } from 'react';
+import { getState, setState } from '../state';
+
+export const APP_VERSION = __APP_VERSION__;
+
+export interface AppUpdate {
+  version: string;
+  notes: string;
+  /** Release page, opened where the app can't install itself. */
+  page?: string;
+  url?: string;
+  sha256?: string;
+  size?: number;
+}
+
+/** -1 if a < b, 0 if equal, 1 if a > b. Accepts "v1.2.3", "1.2", "1.2.3-beta" (pre-releases sort before the release). */
+export function compareVersions(a: string, b: string): number {
+  const parse = (v: string) => {
+    const [main, pre] = v.trim().replace(/^v/i, '').split('-', 2);
+    return { nums: main.split('.').map((x) => parseInt(x, 10) || 0), pre: pre ?? '' };
+  };
+  const x = parse(a);
+  const y = parse(b);
+  for (let i = 0; i < Math.max(x.nums.length, y.nums.length); i++) {
+    const d = (x.nums[i] ?? 0) - (y.nums[i] ?? 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  if (x.pre === y.pre) return 0;
+  if (!x.pre) return 1;
+  if (!y.pre) return -1;
+  return x.pre < y.pre ? -1 : 1;
+}
+
+/** "owner/repo" for GitHub feeds, otherwise null. */
+export function githubRepo(feed: string): string | null {
+  const f = feed.trim().replace(/\.git$/, '').replace(/\/+$/, '');
+  const m = f.match(/^(?:https?:\/\/)?(?:www\.)?github\.com\/([\w.-]+)\/([\w.-]+)/i) ?? f.match(/^([\w.-]+)\/([\w.-]+)$/);
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+const ASSET_PATTERNS: Record<string, RegExp> = {
+  windows: /setup.*\.exe$/i,
+  'windows-portable': /portable.*\.exe$/i,
+  android: /\.apk$/i,
+  mac: /\.dmg$/i,
+  linux: /\.AppImage$/i,
+};
+
+/** Reads the feed. Returns the newest release for this device (whether or not it's newer than this version). */
+export async function fetchLatest(feed: string, target = window.lumina.update.target): Promise<AppUpdate> {
+  const repo = githubRepo(feed);
+  if (repo) {
+    const rel = await window.lumina.update.fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
+    if (!rel?.tag_name) throw new Error(rel?.message === 'Not Found' ? `No published release found in ${repo}.` : 'Unexpected answer from GitHub.');
+    const assets: any[] = rel.assets ?? [];
+    // A latest.json attached to the release wins (it carries checksums for every platform).
+    const manifest = assets.find((a) => a.name === 'latest.json');
+    if (manifest) {
+      try {
+        return await fetchManifest(manifest.browser_download_url, target, rel.html_url);
+      } catch {
+        /* fall back to matching asset names */
+      }
+    }
+    const pat = ASSET_PATTERNS[target];
+    const asset = pat ? assets.find((a) => pat.test(a.name)) : undefined;
+    const digest = typeof asset?.digest === 'string' && asset.digest.startsWith('sha256:') ? asset.digest.slice(7) : undefined;
+    return {
+      version: String(rel.tag_name).replace(/^v/i, ''),
+      notes: String(rel.body ?? '').trim(),
+      page: rel.html_url,
+      url: asset?.browser_download_url,
+      sha256: digest,
+      size: asset?.size,
+    };
+  }
+  return fetchManifest(feed.trim(), target);
+}
+
+async function fetchManifest(url: string, target: string, page?: string): Promise<AppUpdate> {
+  const m = await window.lumina.update.fetchJson(url);
+  if (!m?.version) throw new Error('The update file has no "version".');
+  const p = m.platforms?.[target];
+  const abs = (u?: string) => (u ? new URL(u, url).toString() : undefined);
+  return {
+    version: String(m.version).replace(/^v/i, ''),
+    notes: String(m.notes ?? '').trim(),
+    page: abs(m.page) ?? page,
+    url: abs(p?.url),
+    sha256: p?.sha256 ? String(p.sha256).toLowerCase() : undefined,
+    size: p?.size,
+  };
+}
+
+// ───────────── Prompt state (shared by the popup and Settings) ─────────────
+export type UpdatePhase = 'idle' | 'available' | 'downloading' | 'installing' | 'error';
+interface UpdateState {
+  phase: UpdatePhase;
+  update?: AppUpdate;
+  received?: number;
+  total?: number;
+  error?: string;
+  /** Popup visible. */
+  open: boolean;
+}
+let state: UpdateState = { phase: 'idle', open: false };
+const listeners = new Set<() => void>();
+const set = (patch: Partial<UpdateState>) => {
+  state = { ...state, ...patch };
+  listeners.forEach((l) => l());
+};
+export const useAppUpdate = () =>
+  useSyncExternalStore(
+    (l) => (listeners.add(l), () => listeners.delete(l)),
+    () => state,
+  );
+
+/**
+ * Looks for a newer version. With manual=false (background check) a skipped version stays quiet.
+ * Returns the update if one is newer than this version, else null. Throws on network/feed errors.
+ */
+export async function checkForAppUpdate(manual = false): Promise<AppUpdate | null> {
+  const feed = getState().settings.updateFeed;
+  if (!feed?.trim()) {
+    if (manual) throw new Error('No update source is set.');
+    return null;
+  }
+  if (state.phase === 'downloading' || state.phase === 'installing') return state.update ?? null;
+  const latest = await fetchLatest(feed);
+  if (compareVersions(latest.version, APP_VERSION) <= 0) return null;
+  if (!manual && getState().skippedAppVersion === latest.version) return null;
+  set({ phase: 'available', update: latest, open: true, error: undefined });
+  return latest;
+}
+
+/** Later: close the popup but keep the update on offer in Settings (asked again at the next check). Skip: forget this version. */
+export function dismissUpdate(skip: boolean) {
+  if (skip && state.update) {
+    setState('skippedAppVersion', state.update.version);
+    set({ open: false, phase: 'idle', update: undefined });
+  } else set({ open: false, phase: state.phase === 'error' ? 'available' : state.phase });
+}
+
+export const reopenUpdate = () => set({ open: true });
+
+export async function installUpdate() {
+  const u = state.update;
+  if (!u) return;
+  const api = window.lumina.update;
+  if (!api.canInstall || !u.url) {
+    if (u.page || u.url) void window.lumina.openExternal(u.page ?? u.url!);
+    set({ open: false, phase: 'idle' });
+    return;
+  }
+  set({ phase: 'downloading', received: 0, total: u.size ?? 0, error: undefined });
+  const off = api.onProgress((p) => set({ received: p.received, total: p.total || state.total }));
+  try {
+    const file = await api.download(u.url, u.sha256);
+    set({ phase: 'installing' });
+    await api.install(file);
+    // Android: the system installer is now on screen. If the user backs out, let them try again.
+    if (window.lumina.platform === 'android') set({ phase: 'available' });
+  } catch (e: any) {
+    set({ phase: 'error', error: String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') });
+  } finally {
+    off();
+  }
+}
+
+/** Startup check after a short delay, then every 6 hours. Returns a cleanup function. */
+export function startAppUpdateChecks(): () => void {
+  const run = () => {
+    if (!getState().settings.appUpdateCheck) return;
+    checkForAppUpdate(false).catch(() => {
+      /* offline or feed unreachable: try again later */
+    });
+  };
+  const first = setTimeout(run, 4000);
+  const every = setInterval(run, 6 * 3600_000);
+  return () => {
+    clearTimeout(first);
+    clearInterval(every);
+  };
+}

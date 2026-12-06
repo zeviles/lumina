@@ -5,6 +5,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { parseRepoIndex, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
@@ -583,6 +586,87 @@ function registerIpc() {
   ipcMain.handle('dl:openFolder', async () => {
     await fsp.mkdir(dlDir(), { recursive: true });
     await shell.openPath(dlDir());
+  });
+
+  // ───────────── App updates ─────────────
+  // LUMINA_UPDATE_TEST=1 (tests only): pretend to be the Windows installer build and record the install instead of running it.
+  const updateTest = process.env.LUMINA_UPDATE_TEST === '1';
+  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
+  const updateTarget = updateTest
+    ? 'windows'
+    : process.platform === 'win32'
+      ? portableDir
+        ? 'windows-portable'
+        : 'windows'
+      : process.platform === 'darwin'
+        ? 'mac'
+        : 'linux';
+  ipcMain.on('update:info', (e) => {
+    e.returnValue = { target: updateTarget, canInstall: updateTest || (process.platform === 'win32' && app.isPackaged) };
+  });
+  ipcMain.handle('update:fetchJson', async (_e, url: string) => {
+    if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
+    const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
+    const text = await r.text();
+    let json: any;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error(r.ok ? 'The update source did not return JSON.' : `Update source answered ${r.status}.`);
+    }
+    if (!r.ok && !json?.message) throw new Error(`Update source answered ${r.status}.`);
+    return json;
+  });
+  ipcMain.handle('update:download', async (e, url: string, sha256?: string) => {
+    if (!/^https?:\/\//.test(url)) throw new Error('Bad download link.');
+    const dir = path.join(app.getPath('temp'), 'lumina-update');
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.mkdir(dir, { recursive: true });
+    const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'Lumina-update.exe').replace(/[^\w.-]/g, '_');
+    const file = path.join(dir, name);
+    const r = await net.fetch(url, { headers: { 'User-Agent': `Lumina/${app.getVersion()}` } });
+    if (!r.ok || !r.body) throw new Error(`Download failed (${r.status}).`);
+    const total = Number(r.headers.get('content-length')) || 0;
+    const hash = crypto.createHash('sha256');
+    let received = 0;
+    let last = 0;
+    const body = Readable.fromWeb(r.body as any);
+    body.on('data', (chunk: Buffer) => {
+      hash.update(chunk);
+      received += chunk.length;
+      if (Date.now() - last > 150) {
+        last = Date.now();
+        e.sender.send('update:progress', { received, total });
+      }
+    });
+    await pipeline(body, fs.createWriteStream(file));
+    e.sender.send('update:progress', { received, total: total || received });
+    const digest = hash.digest('hex');
+    if (sha256 && digest !== sha256.toLowerCase()) {
+      await fsp.rm(file, { force: true });
+      throw new Error('The downloaded update is damaged or was changed (checksum mismatch). Nothing was installed.');
+    }
+    return file;
+  });
+  ipcMain.handle('update:install', async (_e, file: string) => {
+    const dir = path.join(app.getPath('temp'), 'lumina-update');
+    if (path.dirname(path.resolve(file)) !== dir || !fs.existsSync(file)) throw new Error('Update file not found.');
+    if (updateTest) {
+      await fsp.writeFile(path.join(dir, 'installed.txt'), path.basename(file));
+      return;
+    }
+    if (updateTarget === 'windows-portable' && portableDir) {
+      // Put the new portable build next to the old one and start it.
+      const dest = path.join(portableDir, path.basename(file));
+      await fsp.copyFile(file, dest);
+      spawn(dest, [], { detached: true, stdio: 'ignore' }).unref();
+    } else if (updateTarget === 'windows') {
+      // Silent install over the current copy; the installer starts Lumina again when it's done.
+      spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      throw new Error('Automatic install is not supported on this system.');
+    }
+    setTimeout(() => app.quit(), 300);
   });
 
   ipcMain.handle('shell:open', (_e, url: string) => {

@@ -25,6 +25,9 @@ interface NativePlugin {
   dlRemove(o: { id: string }): Promise<void>;
   dlList(): Promise<{ tasks: string }>;
   addListener(event: 'dlUpdate', cb: (e: { task: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
+  updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
+  updateInstall(o: { path: string }): Promise<void>;
 }
 
 const Native = registerPlugin<NativePlugin>('LuminaNative');
@@ -296,6 +299,26 @@ export async function installAndroidBridge() {
       },
     },
     openExternal: (url) => Native.openExternal({ url }),
+    update: {
+      target: 'android',
+      canInstall: true,
+      fetchJson: async (url) => {
+        if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
+        const r = await CapacitorHttp.get({ url, headers: { Accept: 'application/vnd.github+json, application/json' }, responseType: 'text' });
+        const text = typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+        try {
+          return JSON.parse(text);
+        } catch {
+          throw new Error(r.status >= 400 ? `Update source answered ${r.status}.` : 'The update source did not return JSON.');
+        }
+      },
+      download: async (url, sha256) => (await Native.updateDownload({ url, sha256 })).path,
+      install: (file) => Native.updateInstall({ path: file }),
+      onProgress: (cb) => {
+        const h = Native.addListener('updateProgress', (e) => cb(e));
+        return () => void h.then((x) => x.remove());
+      },
+    },
   };
 
   void App.addListener('backButton', () => {

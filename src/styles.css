@@ -650,3 +650,18 @@ html.window-effect .grain { display: none; }
   .rail-toggle { display: none; }
   .activity { padding: 8px; }
 }
+
+/* ───────────── App update popup ───────────── */
+.update-backdrop { z-index: 120; }
+.update-modal { width: min(480px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 14px; padding: 22px; }
+.update-head { display: flex; gap: 14px; align-items: center; }
+.update-head h3 { margin: 0 0 2px; font-size: 18px; }
+.update-icon { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center; flex: none; color: #fff;
+  background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 62%), hsl(calc(var(--hue) + 18) var(--acc-sat) 42%)); box-shadow: 0 8px 22px hsl(var(--hue) 70% 40% / 0.45); }
+.update-notes { max-height: 220px; overflow: auto; padding: 12px 14px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--glass-border); }
+.update-notes pre { margin: 6px 0 0; white-space: pre-wrap; font: inherit; color: var(--muted); }
+.update-progress { display: flex; flex-direction: column; gap: 6px; }
+.update-progress.row-center { flex-direction: row; align-items: center; gap: 10px; }
+.update-modal .form-actions { display: flex; gap: 8px; align-items: center; margin: 0; }
+.update-modal .form-actions .spacer { flex: 1; }
+.update-feed { min-width: 260px; }

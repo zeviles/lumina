@@ -3,6 +3,7 @@ import { clearAniCache, fetchViewer, flushPendingSync } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
+import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
 import { setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { IExternal, IX } from '../components/icons';
@@ -121,7 +122,9 @@ export function Settings() {
 
       <Backup />
 
-      <p className="muted small center">Lumina 0.2.0 · Data from AniList. Lumina hosts no content; sources come from the repositories you add.</p>
+      <AppUpdates />
+
+      <p className="muted small center">Lumina {APP_VERSION} · Data from AniList. Lumina hosts no content; sources come from the repositories you add.</p>
     </div>
   );
 }
@@ -402,6 +405,78 @@ function Appearance() {
           />
         </SettingRow>
       )}
+    </section>
+  );
+}
+
+function AppUpdates() {
+  const s = useAppState((st) => st.settings);
+  const skipped = useAppState((st) => st.skippedAppVersion);
+  const upd = useAppUpdate();
+  const [feed, setFeed] = useState(s.updateFeed);
+  const [checking, setChecking] = useState(false);
+  const check = async () => {
+    setChecking(true);
+    try {
+      const u = await checkForAppUpdate(true);
+      if (!u) toast(`You have the latest version (${APP_VERSION})`, 'success');
+    } catch (e: any) {
+      toast(`Couldn't check for updates: ${e.message}`, 'error');
+    } finally {
+      setChecking(false);
+    }
+  };
+  const saveFeed = () => {
+    const v = feed.trim();
+    updateSettings({ updateFeed: githubRepo(v) ?? v });
+    setFeed(githubRepo(v) ?? v);
+    toast(v ? 'Update source saved' : 'Update source cleared');
+  };
+  const busy = upd.phase === 'downloading' || upd.phase === 'installing';
+  return (
+    <section className="glass card-section">
+      <h2>App updates</h2>
+      <SettingRow
+        title={`Lumina ${APP_VERSION}`}
+        desc={
+          upd.update && upd.phase !== 'idle'
+            ? `Version ${upd.update.version} is available.`
+            : s.updateFeed
+              ? `Updates come from ${s.updateFeed}.`
+              : 'No update source set, so Lumina can’t look for new versions yet.'
+        }
+      >
+        <div className="row-actions">
+          {upd.update && upd.phase !== 'idle' && (
+            <button className="btn primary" onClick={reopenUpdate}>
+              {busy ? 'Show progress' : 'Update…'}
+            </button>
+          )}
+          <button className="btn glass" disabled={checking || !s.updateFeed} onClick={check}>
+            {checking ? 'Checking…' : 'Check for updates'}
+          </button>
+        </div>
+      </SettingRow>
+      <SettingRow title="Ask me when an update is available" desc="Checks when Lumina starts and every 6 hours. Nothing is installed until you say yes.">
+        <Toggle checked={s.appUpdateCheck} onChange={(v) => updateSettings({ appUpdateCheck: v })} />
+      </SettingRow>
+      {skipped && (
+        <SettingRow title={`Skipped version ${skipped}`} desc="You won’t be reminded about this version.">
+          <button className="btn glass" onClick={() => setState('skippedAppVersion', '')}>Remind me again</button>
+        </SettingRow>
+      )}
+      <SettingRow title="Update source" desc="A GitHub repository (owner/repo) whose releases hold the installers, or a link to a latest.json file.">
+        <form
+          className="inline-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveFeed();
+          }}
+        >
+          <input className="input glass update-feed" placeholder="owner/lumina" value={feed} onChange={(e) => setFeed(e.target.value)} />
+          <button className="btn glass" disabled={feed.trim() === s.updateFeed}>Save</button>
+        </form>
+      </SettingRow>
     </section>
   );
 }

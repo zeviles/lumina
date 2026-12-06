@@ -36,4 +36,15 @@ contextBridge.exposeInMainWorld('lumina', {
     },
   },
   openExternal: (url: string) => invoke('shell:open', url),
+  update: {
+    ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean }),
+    fetchJson: (url: string) => invoke('update:fetchJson', url),
+    download: (url: string, sha256?: string) => invoke('update:download', url, sha256),
+    install: (file: string) => invoke('update:install', file),
+    onProgress: (cb: (p: { received: number; total: number }) => void) => {
+      const listener = (_e: unknown, p: { received: number; total: number }) => cb(p);
+      ipcRenderer.on('update:progress', listener);
+      return () => ipcRenderer.removeListener('update:progress', listener);
+    },
+  },
 });

@@ -24,6 +24,8 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import android.content.ContentValues;
+import android.provider.Settings;
+import androidx.core.content.FileProvider;
 import android.content.SharedPreferences;
 import android.provider.MediaStore;
 import android.security.keystore.KeyGenParameterSpec;
@@ -337,5 +339,51 @@ public class LuminaNativePlugin extends Plugin {
         JSObject r = new JSObject();
         r.put("tasks", downloader.list().toString());
         call.resolve(r);
+    }
+
+    // ───────────── App updates ─────────────
+    @PluginMethod
+    public void updateDownload(PluginCall call) {
+        String url = call.getString("url", "");
+        String sha = call.getString("sha256", "");
+        File dest = new File(new File(getContext().getCacheDir(), "updates"), "Lumina-update.apk");
+        new Thread(() -> {
+            try {
+                AppUpdater.download(url, sha, dest, (received, total) -> {
+                    JSObject p = new JSObject();
+                    p.put("received", received);
+                    p.put("total", total);
+                    notifyListeners("updateProgress", p);
+                });
+                JSObject r = new JSObject();
+                r.put("path", dest.getAbsolutePath());
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject(e.getMessage() != null ? e.getMessage() : "Download failed.");
+            }
+        }, "lumina-update").start();
+    }
+
+    @PluginMethod
+    public void updateInstall(PluginCall call) {
+        File f = new File(call.getString("path", ""));
+        File dir = new File(getContext().getCacheDir(), "updates");
+        if (!f.exists() || !dir.getAbsolutePath().equals(f.getParentFile().getAbsolutePath())) {
+            call.reject("Update file not found.");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getContext().getPackageManager().canRequestPackageInstalls()) {
+            Intent s = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getContext().getPackageName()))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(s);
+            call.reject("Allow Lumina to install updates in the screen that just opened, then come back and tap Update now again.");
+            return;
+        }
+        Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+        Intent i = new Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(i);
+        call.resolve();
     }
 }

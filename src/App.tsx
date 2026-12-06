@@ -7,6 +7,8 @@ import { flushPendingSync } from './lib/anilist';
 import { checkLibraryUpdates } from './lib/library';
 import { extUpdates, refreshRepos, useRepoData } from './lib/repos';
 import { PinPromptHost } from './lib/pin';
+import { startAppUpdateChecks } from './lib/appUpdate';
+import { UpdatePrompt } from './components/UpdatePrompt';
 import { Home } from './pages/Home';
 import { Search } from './pages/Search';
 import { Library } from './pages/Library';
@@ -76,7 +78,9 @@ function useBackgroundJobs() {
     };
     const first = setTimeout(check, 8000);
     const upd = setInterval(check, 30 * 60_000);
+    const stopAppUpdates = startAppUpdateChecks();
     return () => {
+      stopAppUpdates();
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);
       clearTimeout(first);
@@ -278,6 +282,7 @@ export function App() {
       {player && <Player key={playerKey} {...player} />}
       {reader && <Reader key={readerKey} {...reader} />}
       <PinPromptHost />
+      <UpdatePrompt />
       <Toasts />
     </div>
   );

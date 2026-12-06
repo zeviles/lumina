@@ -4,7 +4,7 @@ Unicode true
 
 !define APPNAME "Lumina"
 !ifndef VERSION
-  !define VERSION "0.2.0"
+  !define VERSION "0.3.0"
 !endif
 !define SRC "release/win-unpacked"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
@@ -61,6 +61,12 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINST_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 300000
 SectionEnd
+
+; After a silent update (started from inside Lumina), open Lumina again.
+Function .onInstSuccess
+  IfSilent 0 +2
+    Exec '"$INSTDIR\Lumina.exe"'
+FunctionEnd
 
 Section "Uninstall"
   nsExec::Exec 'taskkill /F /IM Lumina.exe'

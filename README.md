@@ -13,6 +13,7 @@ Your progress syncs between devices through your AniList account.
 - **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters.
 - **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
 - **Appearance.** Pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
+- **Update prompts.** When a new version is published, Lumina asks whether to update now, later, or skip that version. Updates are checksum-verified before they install.
 - **Encrypted backups** of your library, history, categories, repositories and settings.
 - **Keyboard shortcuts:** Ctrl+K search, Alt+1…9 sections, Alt+← back, Ctrl+B collapse the sidebar. In the player: Space, ←/→, [ / ] speed, , / . frame step, Z / X subtitle delay, A aspect, N next.
 
@@ -112,6 +113,27 @@ The app includes a sample repository:
 
 Lumina doesn't host or provide any content. What you can watch or read depends on the repositories you add.
 
+## App updates
+
+Installed copies check an **update source** when they start and every 6 hours, and show a popup when there's a newer version: **Update now**, **Later** or **Skip this version**. Nothing installs without a yes.
+
+- **Windows (installer):** downloads the new setup, checks its sha256, installs silently and reopens Lumina.
+- **Windows (portable):** downloads the new portable .exe next to the old one and starts it.
+- **Android:** downloads the APK, checks it, and opens Android's install screen. The first time, Android asks you to allow Lumina to install apps. The new APK must be signed with the same key, or Android refuses it.
+- **macOS / Linux:** opens the release page.
+
+The update source is set in **Settings → App updates**, or baked in at build time with `"lumina": { "updateFeed": "owner/repo" }` in `package.json` (or the `LUMINA_UPDATE_FEED` environment variable). It can be:
+
+- a **GitHub repository**, `owner/repo`: Lumina reads the latest release and picks the asset whose name ends in `setup.exe`, `portable.exe` or `.apk`. GitHub's asset checksums are used when available. Attach a `latest.json` to the release and it's used instead.
+- a **link to a `latest.json`** hosted anywhere.
+
+To publish a version:
+
+1. Bump `version` in `package.json` and `versionCode`/`versionName` in `android/app/build.gradle`.
+2. Build the installers (`bash scripts/build-win-installer.sh`, `npm run dist:android`) and copy the APK to `release/Lumina-<version>.apk`.
+3. Write the release notes in `release/NOTES.md`, then run `node scripts/make-update-manifest.mjs` to create `release/latest.json` with checksums.
+4. Create a GitHub release tagged `v<version>` and attach the setup .exe, the portable .exe, the APK and `latest.json`.
+
 ## Project layout
 
 ```
@@ -135,3 +157,4 @@ installer.nsi         Windows installer script
 - The lock uses a PIN; fingerprint/face unlock isn't supported.
 - HLS streams with a separate audio playlist download only the video playlist. An interrupted download has to be restarted.
 - The apps aren't code-signed, so Windows SmartScreen and Android ask you to confirm the install.
+- Versions before 0.3.0 have no updater; install 0.3.0 by hand once.

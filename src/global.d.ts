@@ -1,6 +1,8 @@
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from './types';
 
 declare global {
+  const __APP_VERSION__: string;
+  const __UPDATE_FEED__: string;
   interface Window {
     lumina: {
       platform: string;
@@ -42,6 +44,18 @@ declare global {
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */
       saveFile(name: string, text: string): Promise<string>;
       openExternal(url: string): Promise<void>;
+      update: {
+        /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
+        target: string;
+        /** False where Lumina can't replace itself (macOS, Linux): the release page opens instead. */
+        canInstall: boolean;
+        fetchJson(url: string): Promise<any>;
+        /** Downloads the update and checks its sha256. Resolves to the local file. */
+        download(url: string, sha256?: string): Promise<string>;
+        onProgress(cb: (p: { received: number; total: number }) => void): () => void;
+        /** Starts the installer. Desktop quits and reopens; Android shows the system's install prompt. */
+        install(file: string): Promise<void>;
+      };
     };
   }
 }

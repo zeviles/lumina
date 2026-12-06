@@ -52,6 +52,12 @@ export interface Settings {
 
   // Library updates
   autoCheckUpdates: boolean;
+
+  // App updates
+  /** Where new Lumina versions are published: a GitHub repo ("owner/repo") or a latest.json link. */
+  updateFeed: string;
+  /** Check for a new Lumina version on startup and every few hours. */
+  appUpdateCheck: boolean;
 }
 
 export const defaultSettings: Settings = {
@@ -85,6 +91,8 @@ export const defaultSettings: Settings = {
   readerPrefetch: 4,
   readerSync: true,
   autoCheckUpdates: true,
+  updateFeed: __UPDATE_FEED__,
+  appUpdateCheck: true,
 };
 
 export interface AniUser {
@@ -191,6 +199,8 @@ export interface AppState {
   knownCounts: Record<string, number>;
   updates: UpdateItem[];
   lastUpdateCheck: number;
+  /** A Lumina version the user chose to skip. */
+  skippedAppVersion: string;
 }
 
 const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
@@ -211,10 +221,11 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   knownCounts: {},
   updates: [],
   lastUpdateCheck: 0,
+  skippedAppVersion: '',
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();
