@@ -53,13 +53,54 @@ export const useExtLog = (id: string) =>
   );
 const EMPTY: ExtLogEntry[] = [];
 
+// ───────────── Health (last 10 call results per extension) ─────────────
+export type ExtHealth = 'unknown' | 'ok' | 'unstable' | 'down';
+const HEALTH_KEY = 'lumina.exthealth';
+let outcomes: Record<string, boolean[]> = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(HEALTH_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+})();
+const healthListeners = new Set<() => void>();
+function recordOutcome(id: string, ok: boolean) {
+  const prev = outcomes[id] ?? [];
+  // Avoid re-rendering on every successful call of a healthy source.
+  if (ok && prev.length >= 10 && prev.every(Boolean)) return;
+  outcomes = { ...outcomes, [id]: [ok, ...prev].slice(0, 10) };
+  try {
+    localStorage.setItem(HEALTH_KEY, JSON.stringify(outcomes));
+  } catch {
+    /* storage full: ignore */
+  }
+  healthListeners.forEach((l) => l());
+}
+/** down: the last 3 calls failed. unstable: 3+ of the last 10 failed. */
+export function healthOf(id: string): ExtHealth {
+  const o = outcomes[id] ?? [];
+  if (!o.length) return 'unknown';
+  if (o.length >= 3 && o.slice(0, 3).every((x) => !x)) return 'down';
+  if (o.filter((x) => !x).length >= 3) return 'unstable';
+  return 'ok';
+}
+export const useExtHealth = (id: string) =>
+  useSyncExternalStore(
+    (l) => (healthListeners.add(l), () => healthListeners.delete(l)),
+    () => healthOf(id),
+  );
+
 // ───────────── Calls ─────────────
 export async function callExt<T>(id: string, method: string, args: unknown[], audio?: Audio): Promise<T> {
+  const tracked = !method.startsWith('__');
   try {
-    return await window.lumina.ext.call(id, method, args, { audio: audio ?? getState().settings.audio });
+    const r = await window.lumina.ext.call(id, method, args, { audio: audio ?? getState().settings.audio });
+    if (tracked) recordOutcome(id, true);
+    return r;
   } catch (e: any) {
     const msg = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
     logError(id, method, args, msg);
+    if (tracked) recordOutcome(id, false);
     throw new Error(msg);
   }
 }

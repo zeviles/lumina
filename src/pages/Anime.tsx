@@ -1,3 +1,4 @@
+import { SourcePicker } from '../components/SourcePicker';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   cleanDescription,
@@ -15,7 +16,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, searchSource, usableExtensions } from '../lib/extensions';
+import { autoMatch, healthOf, searchSource, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cap, cx, timeUntil } from '../lib/util';
@@ -374,7 +375,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
 
   const [extId, setExtId] = useState(() => {
     const pref = getState().preferredSource[media.id];
-    return sources.find((s) => s.id === pref)?.id ?? sources[0]?.id ?? '';
+    // Your choice for this title, else the first source that isn't failing.
+    return sources.find((s) => s.id === pref)?.id ?? (sources.find((s) => healthOf(s.id) !== 'down') ?? sources[0])?.id ?? '';
   });
   useEffect(() => {
     if (!sources.find((s) => s.id === extId)) setExtId(sources[0]?.id ?? '');
@@ -445,23 +447,16 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       <div className="episodes-head">
         <h2>{kind === 'manga' ? 'Chapters' : 'Episodes'}</h2>
         <div className="spacer" />
-        <label className="source-select">
-          Source
-          <select
-            value={extId}
-            onChange={(e) => {
-              setExtId(e.target.value);
-              setState('preferredSource', { ...getState().preferredSource, [media.id]: e.target.value });
-            }}
-          >
-            {sources.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-                {s.nsfw ? ' (18+)' : ''}
-              </option>
-            ))}
-          </select>
-        </label>
+        <SourcePicker
+          sources={sources}
+          value={extId}
+          mediaId={media.id}
+          kind={kind}
+          onChange={(id) => {
+            setExtId(id);
+            setState('preferredSource', { ...getState().preferredSource, [media.id]: id });
+          }}
+        />
         {kind === 'anime' && <AudioToggle size="sm" />}
       </div>
 
