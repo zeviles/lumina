@@ -23,7 +23,21 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import android.content.ContentValues;
+import android.content.SharedPreferences;
+import android.provider.MediaStore;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
@@ -116,6 +130,142 @@ public class LuminaNativePlugin extends Plugin {
             });
             dialog.show();
             wv.loadUrl("https://anilist.co/api/v2/oauth/authorize?client_id=" + Uri.encode(clientId) + "&response_type=token");
+        });
+    }
+
+    private final LoopbackAuth loopback = new LoopbackAuth();
+
+    /** System-browser login: AniList redirects to http://127.0.0.1:47561/callback, served by LoopbackAuth. */
+    @PluginMethod
+    public void anilistBrowserLogin(PluginCall call) {
+        String clientId = call.getString("clientId", "");
+        call.setKeepAlive(true);
+        try {
+            loopback.start((token, error) -> {
+                if (token != null) {
+                    JSObject r = new JSObject();
+                    r.put("token", token);
+                    call.resolve(r);
+                } else {
+                    call.reject(error);
+                }
+                call.setKeepAlive(false);
+                getBridge().releaseCall(call);
+                loopback.stop();
+            });
+        } catch (Exception e) {
+            call.setKeepAlive(false);
+            call.reject("Couldn't start the login listener on port " + LoopbackAuth.PORT + ": " + e.getMessage());
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_VIEW,
+            Uri.parse("https://anilist.co/api/v2/oauth/authorize?client_id=" + Uri.encode(clientId) + "&response_type=token"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        getContext().startActivity(i);
+    }
+
+    // ───────────── Keystore-backed secure storage (AniList login) ─────────────
+    private static final String KEY_ALIAS = "lumina_secure";
+
+    private static SecretKey secretKey() throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (!ks.containsAlias(KEY_ALIAS)) {
+            KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            kg.init(new KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build());
+            kg.generateKey();
+        }
+        return ((KeyStore.SecretKeyEntry) ks.getEntry(KEY_ALIAS, null)).getSecretKey();
+    }
+
+    private SharedPreferences securePrefs() {
+        return getContext().getSharedPreferences("lumina_secure", android.content.Context.MODE_PRIVATE);
+    }
+
+    @PluginMethod
+    public void secureSet(PluginCall call) {
+        String key = call.getString("key", "");
+        String value = call.getString("value", "");
+        try {
+            if (value.isEmpty()) {
+                securePrefs().edit().remove(key).apply();
+            } else {
+                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(Cipher.ENCRYPT_MODE, secretKey());
+                byte[] ct = c.doFinal(value.getBytes(StandardCharsets.UTF_8));
+                String packed = Base64.encodeToString(c.getIV(), Base64.NO_WRAP) + ":" + Base64.encodeToString(ct, Base64.NO_WRAP);
+                securePrefs().edit().putString(key, packed).apply();
+            }
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Couldn't save securely: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void secureGet(PluginCall call) {
+        String packed = securePrefs().getString(call.getString("key", ""), null);
+        JSObject r = new JSObject();
+        if (packed != null) {
+            try {
+                String[] parts = packed.split(":");
+                Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                c.init(Cipher.DECRYPT_MODE, secretKey(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+                r.put("value", new String(c.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), StandardCharsets.UTF_8));
+            } catch (Exception ignored) { /* key lost (e.g. restored to a new phone): treat as logged out */ }
+        }
+        call.resolve(r);
+    }
+
+    /** Saves a backup into Downloads/Lumina (Android 10+) or the app's external files folder. */
+    @PluginMethod
+    public void saveFile(PluginCall call) {
+        String name = call.getString("name", "lumina-backup.json").replaceAll("[\\\\/:*?\"<>|]", "_");
+        byte[] data = call.getString("text", "").getBytes(StandardCharsets.UTF_8);
+        try {
+            String where;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                v.put(MediaStore.Downloads.MIME_TYPE, "application/json");
+                v.put(MediaStore.Downloads.RELATIVE_PATH, "Download/Lumina");
+                Uri uri = getContext().getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) throw new Exception("could not create the file");
+                try (OutputStream out = getContext().getContentResolver().openOutputStream(uri)) { out.write(data); }
+                where = "Download/Lumina/" + name;
+            } else {
+                File dir = new File(getContext().getExternalFilesDir(null), "backups");
+                dir.mkdirs();
+                File f = new File(dir, name);
+                try (OutputStream out = new FileOutputStream(f)) { out.write(data); }
+                where = f.getAbsolutePath();
+            }
+            JSObject r = new JSObject();
+            r.put("path", where);
+            call.resolve(r);
+        } catch (Exception e) {
+            call.reject("Couldn't save the file: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void setImmersive(PluginCall call) {
+        boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
+        Activity act = getActivity();
+        act.runOnUiThread(() -> {
+            WindowInsetsControllerCompat c = WindowCompat.getInsetsController(act.getWindow(), act.getWindow().getDecorView());
+            if (on) {
+                c.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                c.hide(WindowInsetsCompat.Type.systemBars());
+                act.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                c.show(WindowInsetsCompat.Type.systemBars());
+                act.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+            call.resolve();
         });
     }
 

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { cleanDescription, FORMAT_LABEL, STATUS_LABEL, titleOf, type Media } from '../lib/anilist';
+import { cleanDescription, formatLabel, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
 import { navigate } from '../nav';
 import { useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
+import { playableUrl } from '../lib/extensions';
+import type { ExtSearchItem } from '../types';
 
 const HOVER_DELAY = 450;
 const TRAILER_DELAY = 1100;
@@ -17,6 +19,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
   const pressTimer = useRef<number | undefined>(undefined);
   const longPressed = useRef(false);
   useAppState((s) => s.settings.titleLang); // re-render on title language change
+  const blur = useAppState((s) => s.settings.blurAdult) && media.isAdult;
 
   const enter = () => {
     clearTimeout(timer.current);
@@ -43,7 +46,8 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
   };
   const pressEnd = () => clearTimeout(pressTimer.current);
 
-  const total = media.episodes;
+  const total = unitCount(media);
+  const unit = isManga(media) ? 'ch' : 'eps';
   const accent = media.coverImage.color ?? '#8b7bff';
 
   return (
@@ -66,7 +70,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
         navigate({ name: 'anime', id: media.id });
       }}
     >
-      <div className="card-img">
+      <div className={blur ? 'card-img blur-adult' : 'card-img'}>
         <img src={media.coverImage.extraLarge ?? media.coverImage.large ?? ''} alt="" loading="lazy" draggable={false} />
         <div className="card-shine" />
         {media.averageScore ? (
@@ -84,7 +88,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
       </div>
       <div className="card-title">{titleOf(media)}</div>
       <div className="card-sub">
-        {[FORMAT_LABEL[media.format ?? ''] ?? media.format, media.seasonYear, progress !== undefined ? `${progress}/${total ?? '?'}` : total ? `${total} eps` : null]
+        {[formatLabel(media.format), media.seasonYear, progress !== undefined ? `${progress}/${total ?? '?'}` : total ? `${total} ${unit}` : null]
           .filter(Boolean)
           .join(' · ')}
       </div>
@@ -150,8 +154,8 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
               <IStar size={12} /> {media.averageScore}%
             </span>
           ) : null}
-          <span>{FORMAT_LABEL[media.format ?? ''] ?? media.format}</span>
-          {media.episodes ? <span>{media.episodes} eps</span> : null}
+          <span>{formatLabel(media.format)}</span>
+          {unitCount(media) ? <span>{unitCount(media)} {isManga(media) ? 'chapters' : 'eps'}</span> : null}
           {media.season && <span>{cap(media.season)} {media.seasonYear}</span>}
           {media.isAdult && <span className="chip adult inline">18+</span>}
         </div>
@@ -162,7 +166,7 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
         )}
         {entry && (
           <div className="hp-entry">
-            {STATUS_LABEL[entry.status]} · {entry.progress}/{media.episodes ?? '?'}
+            {statusLabel(entry.status, isManga(media) ? 'manga' : 'anime')} · {entry.progress}/{unitCount(media) ?? '?'}
           </div>
         )}
         <p className="hp-desc">{desc || 'No description available.'}</p>
@@ -180,6 +184,40 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
           </button>
         )}
       </div>
+    </div>
+  );
+}
+
+/** A cover from a source; goes through the proxy when the source needs headers (e.g. auth). */
+export function SourceImg({ src, headers, className, alt = '' }: { src?: string; headers?: Record<string, string>; className?: string; alt?: string }) {
+  const [url, setUrl] = useState<string | undefined>(headers && Object.keys(headers).length ? undefined : src);
+  useEffect(() => {
+    if (!src) return setUrl(undefined);
+    if (!headers || !Object.keys(headers).length) return setUrl(src);
+    let alive = true;
+    void playableUrl(src, headers).then((u) => alive && setUrl(u));
+    return () => {
+      alive = false;
+    };
+  }, [src, JSON.stringify(headers ?? {})]); // eslint-disable-line react-hooks/exhaustive-deps
+  return url ? <img className={className} src={url} alt={alt} loading="lazy" draggable={false} /> : <div className={`${className ?? ''} img-ph`} />;
+}
+
+/** A title from a source (Browse → source catalog). */
+export function SourceCard({ item, extId, subtitle }: { item: ExtSearchItem; extId: string; subtitle?: string }) {
+  const blur = useAppState((s) => s.settings.blurAdult) && !!item.nsfw;
+  return (
+    <div
+      className="card"
+      onClick={() => navigate({ name: 'sourceItem', extId, itemId: item.id, title: item.title, cover: item.cover })}
+    >
+      <div className={blur ? 'card-img blur-adult' : 'card-img'}>
+        <SourceImg src={item.cover} headers={item.coverHeaders} />
+        <div className="card-shine" />
+        {item.nsfw && <span className="chip adult">18+</span>}
+      </div>
+      <div className="card-title">{item.title}</div>
+      <div className="card-sub">{[item.year, subtitle].filter(Boolean).join(' · ')}</div>
     </div>
   );
 }

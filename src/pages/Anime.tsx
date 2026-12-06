@@ -3,25 +3,32 @@ import {
   cleanDescription,
   deleteEntry,
   fetchMedia,
-  FORMAT_LABEL,
+  formatLabel,
+  isManga,
   saveEntry,
-  STATUS_LABEL,
+  statusLabel,
   titleOf,
+  unitCount,
   visible,
+  type FuzzyDate,
   type ListEntry,
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions } from '../lib/extensions';
+import { autoMatch, searchSource, usableExtensions } from '../lib/extensions';
+import { addToLibrary, alKey, createCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cap, cx, timeUntil } from '../lib/util';
-import { navigate, openPlayer } from '../nav';
-import { getState, setState, useAppState } from '../state';
-import type { ExtEpisode, ExtSearchItem } from '../types';
+import { navigate } from '../nav';
+import { getState, setState, useAppState, type MediaKind } from '../state';
+import type { ExtSearchItem } from '../types';
 import { AnimeCard } from '../components/AnimeCard';
 import { Row } from '../components/Row';
+import { ChapterList, EpisodeList } from '../components/Units';
 import { AudioToggle, ErrorBox, Modal, Spinner } from '../components/ui';
-import { ICheck, IDownload, IFilm, IPlay, IPuzzle, ISearch, IStar } from '../components/icons';
+import { IFilm, ILibrary, IPuzzle, ISearch, IStar, ITag } from '../components/icons';
+
+const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
 
 export function AnimePage({ id }: { id: number }) {
   const [media, setMedia] = useState<MediaDetail | null>(null);
@@ -29,9 +36,14 @@ export function AnimePage({ id }: { id: number }) {
   const [entry, setEntry] = useState<ListEntry | null>(null);
   const [showTrailer, setShowTrailer] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [catOpen, setCatOpen] = useState(false);
   const auth = useAppState((s) => s.auth);
+  const lib = useAppState((s) => s.localLibrary);
+  const cats = useAppState((s) => s.entryCategories[alKey(id)]);
+  const readLocal = useAppState((s) => s.readLocal[id]);
   useAppState((s) => s.settings.titleLang);
   useAppState((s) => s.settings.showAdult);
+  useAppState((s) => s.settings.blockedTags);
 
   const load = useCallback(
     (fresh = false) => {
@@ -55,16 +67,26 @@ export function AnimePage({ id }: { id: number }) {
   if (!media) return <div className="center-fill"><Spinner /></div>;
   if (!visible(media))
     return (
-      <ErrorBox error="This title is 18+. Turn on “Show 18+ content” in Settings to view it." onRetry={() => navigate({ name: 'settings' })} />
+      <ErrorBox
+        error="This title is hidden by your content filters (18+ or blocked tags). Change them in Settings to view it."
+        onRetry={() => navigate({ name: 'settings' })}
+      />
     );
 
+  const manga = isManga(media);
+  const kind: MediaKind = manga ? 'manga' : 'anime';
+  const total = unitCount(media);
   const desc = cleanDescription(media.description);
-  const relations = media.relations.edges.filter((e) => e.node.type === 'ANIME' && visible(e.node));
+  const relations = media.relations.edges.filter((e) => visible(e.node));
   const recs = media.recommendations.nodes.map((n) => n.mediaRecommendation).filter((m): m is NonNullable<typeof m> => !!m && visible(m));
   const yt = media.trailer?.site === 'youtube' ? media.trailer.id : null;
+  const key = alKey(media.id);
+  const inLib = !!lib[key];
+  const authors = (media.staff?.edges ?? []).filter((e) => /story|art|original/i.test(e.role)).map((e) => e.node.name.full);
+  const progress = Math.max(entry?.progress ?? 0, manga ? readLocal ?? 0 : 0);
 
   return (
-    <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? '#8b7bff' }}>
+    <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? undefined }}>
       <div className="anime-banner">
         {media.bannerImage ? <img src={media.bannerImage} alt="" /> : <img className="blur" src={media.coverImage.extraLarge ?? ''} alt="" />}
         <div className="hero-fade" />
@@ -81,12 +103,14 @@ export function AnimePage({ id }: { id: number }) {
                 <IStar size={13} /> {media.averageScore}%
               </span>
             ) : null}
-            <span>{FORMAT_LABEL[media.format ?? ''] ?? media.format}</span>
-            {media.episodes ? <span>{media.episodes} episodes</span> : null}
+            <span>{formatLabel(media.format)}</span>
+            {total ? <span>{total} {manga ? 'chapters' : 'episodes'}</span> : null}
+            {manga && media.volumes ? <span>{media.volumes} volumes</span> : null}
             {media.duration ? <span>{media.duration} min</span> : null}
             {media.season && <span>{cap(media.season)} {media.seasonYear}</span>}
             <span>{cap(media.status)}</span>
-            {media.studios?.nodes?.[0] && <span>{media.studios.nodes[0].name}</span>}
+            {!manga && media.studios?.nodes?.[0] && <span>{media.studios.nodes[0].name}</span>}
+            {manga && authors.length > 0 && <span>{[...new Set(authors)].slice(0, 2).join(', ')}</span>}
             {media.isAdult && <span className="chip adult inline">18+</span>}
           </div>
           {media.nextAiringEpisode && (
@@ -110,12 +134,30 @@ export function AnimePage({ id }: { id: number }) {
                 <IFilm size={16} /> Trailer
               </button>
             )}
-            {auth && <ListControls media={media} entry={entry} onChange={setEntry} />}
+            <button
+              className={cx('btn glass', inLib && 'on')}
+              onClick={() => {
+                if (inLib) {
+                  removeFromLibrary(key);
+                  toast('Removed from library');
+                } else {
+                  addToLibrary({ key, kind, title: titleOf(media), cover: media.coverImage.large ?? undefined, mediaId: media.id, status: media.status ?? undefined, nsfw: media.isAdult });
+                  toast('Added to library', 'success');
+                }
+              }}
+            >
+              <ILibrary size={16} /> {inLib ? 'In library' : 'Add to library'}
+            </button>
+            <button className="btn glass" onClick={() => setCatOpen(true)}>
+              <ITag size={16} /> Categories{cats?.length ? ` (${cats.length})` : ''}
+            </button>
           </div>
         </div>
       </div>
 
-      <Episodes media={media} progress={entry?.progress ?? 0} />
+      {auth && <Tracker media={media} entry={entry} onChange={setEntry} kind={kind} />}
+
+      <SourcesPanel media={media} kind={kind} progress={progress} />
 
       {relations.length > 0 && (
         <Row title="Related">
@@ -144,64 +186,191 @@ export function AnimePage({ id }: { id: number }) {
           </div>
         </Modal>
       )}
+      {catOpen && (
+        <CategoryPicker
+          entryKey={key}
+          onClose={() => setCatOpen(false)}
+          ensure={() =>
+            !getState().localLibrary[key] &&
+            addToLibrary({ key, kind, title: titleOf(media), cover: media.coverImage.large ?? undefined, mediaId: media.id, status: media.status ?? undefined, nsfw: media.isAdult })
+          }
+        />
+      )}
     </div>
   );
 }
 
-function ListControls({ media, entry, onChange }: { media: MediaDetail; entry: ListEntry | null; onChange: (e: ListEntry | null) => void }) {
+// ───────────── AniList tracker ─────────────
+const toInput = (d?: FuzzyDate | null) =>
+  d?.year ? `${d.year}-${String(d.month ?? 1).padStart(2, '0')}-${String(d.day ?? 1).padStart(2, '0')}` : '';
+const fromInput = (s: string): FuzzyDate | null => {
+  if (!s) return null;
+  const [y, m, d] = s.split('-').map(Number);
+  return { year: y, month: m, day: d };
+};
+
+function Tracker({ media, entry, onChange, kind }: { media: MediaDetail; entry: ListEntry | null; onChange: (e: ListEntry | null) => void; kind: MediaKind }) {
   const [busy, setBusy] = useState(false);
+  const total = unitCount(media);
+  const unit = kind === 'manga' ? 'Ch' : 'Ep';
   const run = async (fn: () => Promise<ListEntry | null>) => {
     setBusy(true);
     try {
-      onChange(await fn());
+      const r = await fn();
+      onChange(r);
+      if (r?.pending) toast('Offline: saved, will sync to AniList when you’re back online');
     } catch (e: any) {
       toast(e.message, 'error');
     } finally {
       setBusy(false);
     }
   };
+  const save = (patch: Parameters<typeof saveEntry>[1]) => run(() => saveEntry(media.id, patch, entry));
   const setStatus = (v: string) => {
     if (v === 'NONE') {
-      if (entry) void run(async () => (await deleteEntry(entry.id), null));
+      if (entry?.id) void run(async () => (await deleteEntry(entry.id), null));
       return;
     }
-    void run(() => saveEntry(media.id, { status: v as ListStatus }));
+    const patch: Parameters<typeof saveEntry>[1] = { status: v as ListStatus };
+    if (v === 'COMPLETED' && total) patch.progress = total;
+    if (v === 'REPEATING') patch.progress = 0;
+    void save(patch);
   };
   const setProgress = (p: number) => {
-    const max = media.episodes ?? Infinity;
-    const progress = Math.max(0, Math.min(max, p));
-    const status: ListStatus | undefined = media.episodes && progress >= media.episodes ? 'COMPLETED' : !entry || entry.status === 'PLANNING' ? 'CURRENT' : undefined;
-    void run(() => saveEntry(media.id, { progress, status }));
+    const progress = Math.max(0, Math.min(total ?? Infinity, p));
+    const status: ListStatus | undefined =
+      total && progress >= total ? 'COMPLETED' : !entry || entry.status === 'PLANNING' ? 'CURRENT' : undefined;
+    void save({ progress, status });
   };
+
   return (
-    <div className={cx('list-controls glass', busy && 'busy')}>
-      <select value={entry?.status ?? 'NONE'} onChange={(e) => setStatus(e.target.value)} disabled={busy}>
-        <option value="NONE">Not in list</option>
-        {(Object.keys(STATUS_LABEL) as ListStatus[]).map((s) => (
-          <option key={s} value={s}>
-            {STATUS_LABEL[s]}
-          </option>
-        ))}
-      </select>
-      <div className="stepper">
-        <button onClick={() => setProgress((entry?.progress ?? 0) - 1)} disabled={busy || !entry?.progress}>−</button>
-        <span>
-          Ep {entry?.progress ?? 0}
-          {media.episodes ? ` / ${media.episodes}` : ''}
-        </span>
-        <button onClick={() => setProgress((entry?.progress ?? 0) + 1)} disabled={busy}>+</button>
+    <section className={cx('tracker glass', busy && 'busy')}>
+      <div className="tracker-head">
+        <h2>AniList</h2>
+        {entry?.pending && <span className="chip inline">Waiting to sync</span>}
+        <div className="spacer" />
+        <button className="btn sm glass" onClick={() => window.lumina.openExternal(`https://anilist.co/${kind}/${media.id}`)}>
+          Open on AniList
+        </button>
       </div>
-    </div>
+      <div className="tracker-grid">
+        <label>
+          Status
+          <select value={entry?.status ?? 'NONE'} onChange={(e) => setStatus(e.target.value)} disabled={busy}>
+            <option value="NONE">Not in list</option>
+            {STATUSES.map((s) => (
+              <option key={s} value={s}>
+                {statusLabel(s, kind)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Progress
+          <div className="stepper">
+            <button onClick={() => setProgress((entry?.progress ?? 0) - 1)} disabled={busy || !entry?.progress}>−</button>
+            <input
+              type="number"
+              min={0}
+              max={total ?? undefined}
+              value={entry?.progress ?? 0}
+              onChange={(e) => onChange(entry ? { ...entry, progress: Number(e.target.value) } : entry)}
+              onBlur={(e) => setProgress(Number(e.target.value))}
+            />
+            <span className="muted">
+              {unit}
+              {total ? ` / ${total}` : ''}
+            </span>
+            <button onClick={() => setProgress((entry?.progress ?? 0) + 1)} disabled={busy}>+</button>
+          </div>
+        </label>
+        <label>
+          Score
+          <div className="score-input">
+            <input
+              type="range"
+              min={0}
+              max={10}
+              step={0.5}
+              value={entry?.score ?? 0}
+              disabled={busy}
+              onChange={(e) => onChange({ ...(entry ?? { id: 0, progress: 0, status: 'PLANNING' }), score: Number(e.target.value) })}
+              onPointerUp={(e) => void save({ score: Number((e.target as HTMLInputElement).value) })}
+              onKeyUp={(e) => void save({ score: Number((e.target as HTMLInputElement).value) })}
+            />
+            <b>{entry?.score ? entry.score.toFixed(1) : '–'}</b>
+            <span className="muted">/ 10</span>
+          </div>
+        </label>
+        <label>
+          Started
+          <input type="date" value={toInput(entry?.startedAt)} disabled={busy} onChange={(e) => void save({ startedAt: fromInput(e.target.value) })} />
+        </label>
+        <label>
+          Finished
+          <input type="date" value={toInput(entry?.completedAt)} disabled={busy} onChange={(e) => void save({ completedAt: fromInput(e.target.value) })} />
+        </label>
+        <label>
+          {kind === 'manga' ? 'Rereads' : 'Rewatches'}
+          <input
+            type="number"
+            min={0}
+            value={entry?.repeat ?? 0}
+            disabled={busy}
+            onChange={(e) => void save({ repeat: Math.max(0, Number(e.target.value)) })}
+          />
+        </label>
+      </div>
+    </section>
   );
 }
 
-function Episodes({ media, progress }: { media: MediaDetail; progress: number }) {
+// ───────────── Categories ─────────────
+export function CategoryPicker({ entryKey, onClose, ensure }: { entryKey: string; onClose: () => void; ensure?: () => void }) {
+  const categories = useAppState((s) => s.categories);
+  const current = useAppState((s) => s.entryCategories[entryKey]) ?? [];
+  const [name, setName] = useState('');
+  const toggle = (id: string) => {
+    if (!current.includes(id)) ensure?.();
+    setEntryCategories(entryKey, current.includes(id) ? current.filter((x) => x !== id) : [...current, id]);
+  };
+  return (
+    <Modal title="Categories" onClose={onClose}>
+      <div className="cat-pick">
+        {categories.map((c) => (
+          <label key={c.id} className="cat-row glass">
+            <input type="checkbox" checked={current.includes(c.id)} onChange={() => toggle(c.id)} />
+            <span>{c.name}</span>
+            {c.hidden && <span className="chip inline">Hidden</span>}
+          </label>
+        ))}
+        {!categories.length && <div className="muted small">No categories yet. Create one below.</div>}
+      </div>
+      <form
+        className="inline-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!name.trim()) return;
+          const c = createCategory(name);
+          ensure?.();
+          setEntryCategories(entryKey, [...current, c.id]);
+          setName('');
+        }}
+      >
+        <input className="input glass" placeholder="New category name" value={name} onChange={(e) => setName(e.target.value)} />
+        <button className="btn primary">Create</button>
+      </form>
+    </Modal>
+  );
+}
+
+// ───────────── Sources ─────────────
+function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: MediaKind; progress: number }) {
   const installed = useAppState((s) => s.installed);
   const showAdult = useAppState((s) => s.settings.showAdult);
-  const audio = useAppState((s) => s.settings.audio);
   const mappings = useAppState((s) => s.mappings);
-  const watch = useAppState((s) => s.watch);
-  const sources = useMemo(() => usableExtensions(installed, showAdult), [installed, showAdult]);
+  useAppState((s) => s.disabledExts);
+  const sources = useMemo(() => usableExtensions(installed, showAdult, kind), [installed, showAdult, kind]);
 
   const [extId, setExtId] = useState(() => {
     const pref = getState().preferredSource[media.id];
@@ -214,9 +383,7 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
   const mapping = extId ? mappings[`${media.id}:${extId}`] : undefined;
   const [matcher, setMatcher] = useState(false);
   const [autoState, setAutoState] = useState<'idle' | 'searching' | 'failed'>('idle');
-  const [episodes, setEpisodes] = useState<ExtEpisode[] | null>(null);
-  const [epError, setEpError] = useState('');
-  const [reload, setReload] = useState(0);
+  const [autoError, setAutoError] = useState('');
 
   const saveMapping = useCallback(
     (item: ExtSearchItem) => {
@@ -228,12 +395,12 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
     [extId, media.id],
   );
 
-  // Find this anime on the chosen source automatically.
+  // Find this title on the chosen source automatically.
   useEffect(() => {
     if (!extId || mapping) return;
     let alive = true;
     setAutoState('searching');
-    setEpisodes(null);
+    setAutoError('');
     const query = media.title.english || media.title.romaji || '';
     searchSource(extId, query)
       .then((results) => {
@@ -247,67 +414,12 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
       .catch((e) => {
         if (!alive) return;
         setAutoState('failed');
-        setEpError(e.message);
+        setAutoError(e.message);
       });
     return () => {
       alive = false;
     };
   }, [extId, mapping, media, saveMapping]);
-
-  // Load episodes for the mapped item (again whenever Sub/Dub changes).
-  useEffect(() => {
-    if (!extId || !mapping) return;
-    let alive = true;
-    setEpisodes(null);
-    setEpError('');
-    sourceEpisodes(extId, mapping.itemId, audio)
-      .then((eps) => alive && setEpisodes([...(eps ?? [])].sort((a, b) => a.number - b.number)))
-      .catch((e) => alive && setEpError(e.message));
-    return () => {
-      alive = false;
-    };
-  }, [extId, mapping, audio, reload]);
-
-  const play = (index: number) => {
-    if (!episodes) return;
-    openPlayer({
-      kind: 'online',
-      mediaId: media.id,
-      title: titleOf(media),
-      cover: media.coverImage.large ?? undefined,
-      totalEpisodes: media.episodes,
-      extId,
-      episodes,
-      index,
-    });
-  };
-
-  const download = async (ep: ExtEpisode, quiet = false) => {
-    try {
-      const streams = sortStreams((await sourceStreams(extId, ep.id, audio)) ?? [], audio);
-      if (!streams.length) throw new Error('No streams found');
-      await window.lumina.dl.start({
-        mediaId: media.id,
-        title: titleOf(media),
-        episode: ep.number,
-        episodeTitle: ep.title,
-        cover: media.coverImage.large ?? undefined,
-        audio: streams[0].audio ?? audio,
-        totalEpisodes: media.episodes,
-        stream: streams[0],
-      });
-      if (!quiet) toast(`Downloading episode ${ep.number}`, 'success');
-    } catch (e: any) {
-      toast(`Episode ${ep.number}: ${e.message}`, 'error');
-    }
-  };
-
-  const downloadUnwatched = async () => {
-    const todo = (episodes ?? []).filter((e) => e.number > progress);
-    if (!todo.length) return toast('No unwatched episodes to download');
-    toast(`Queued ${todo.length} episodes`, 'success');
-    for (const ep of todo) await download(ep, true);
-  };
 
   if (!sources.length) {
     return (
@@ -315,8 +427,10 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
         <div className="no-sources">
           <IPuzzle size={30} />
           <div>
-            <h3>No sources installed</h3>
-            <div className="muted">Install an extension from a repository to watch and download episodes.</div>
+            <h3>No {kind} sources installed</h3>
+            <div className="muted">
+              Install a {kind === 'manga' ? 'manga' : 'video'} extension from a repository to {kind === 'manga' ? 'read and download chapters' : 'watch and download episodes'}.
+            </div>
           </div>
           <button className="btn primary" onClick={() => navigate({ name: 'extensions' })}>
             Browse extensions
@@ -326,16 +440,20 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
     );
   }
 
-  const nextIdx = episodes ? episodes.findIndex((e) => e.number > progress) : -1;
-
   return (
     <section className="episodes glass">
       <div className="episodes-head">
-        <h2>Episodes</h2>
+        <h2>{kind === 'manga' ? 'Chapters' : 'Episodes'}</h2>
         <div className="spacer" />
         <label className="source-select">
           Source
-          <select value={extId} onChange={(e) => setExtId(e.target.value)}>
+          <select
+            value={extId}
+            onChange={(e) => {
+              setExtId(e.target.value);
+              setState('preferredSource', { ...getState().preferredSource, [media.id]: e.target.value });
+            }}
+          >
             {sources.map((s) => (
               <option key={s.id} value={s.id}>
                 {s.name}
@@ -344,7 +462,7 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
             ))}
           </select>
         </label>
-        <AudioToggle size="sm" />
+        {kind === 'anime' && <AudioToggle size="sm" />}
       </div>
 
       <div className="match-line">
@@ -355,72 +473,34 @@ function Episodes({ media, progress }: { media: MediaDetail; progress: number })
         ) : autoState === 'searching' ? (
           <span className="muted">Searching {installed[extId]?.name}…</span>
         ) : (
-          <span className="muted">Couldn't match this title automatically.</span>
+          <span className="muted">Couldn't match this title automatically.{autoError ? ` (${autoError})` : ''}</span>
         )}
         <button className="btn sm glass" onClick={() => setMatcher(true)}>
           <ISearch size={14} /> {mapping ? 'Wrong match?' : 'Search manually'}
         </button>
-        {episodes && episodes.length > 0 && (
-          <>
-            {nextIdx >= 0 && (
-              <button className="btn sm primary" onClick={() => play(nextIdx)}>
-                <IPlay size={14} /> {progress ? `Continue: Ep ${episodes[nextIdx].number}` : 'Start watching'}
-              </button>
-            )}
-            <button className="btn sm glass" onClick={downloadUnwatched}>
-              <IDownload size={14} /> Download unwatched
-            </button>
-          </>
-        )}
       </div>
 
-      {epError && <ErrorBox error={epError} onRetry={() => setReload((x) => x + 1)} />}
-      {mapping && !episodes && !epError && <div className="center-pad"><Spinner /></div>}
-      {episodes && !episodes.length && <div className="center-pad muted">This source has no episodes for this title.</div>}
-
-      {episodes && episodes.length > 0 && (
-        <div className="ep-grid">
-          {episodes.map((ep, i) => {
-            const w = watch[`${media.id}:${ep.number}`];
-            const watched = ep.number <= progress;
-            const missingAudio = ep.audio && !ep.audio.includes(audio);
-            return (
-              <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)}>
-                <div className="ep-num">{ep.number}</div>
-                <div className="ep-body">
-                  <div className="ep-title">{ep.title || `Episode ${ep.number}`}</div>
-                  <div className="ep-tags">
-                    {(ep.audio ?? []).map((a) => (
-                      <span key={a} className={cx('tag', a === audio && 'on')}>
-                        {a.toUpperCase()}
-                      </span>
-                    ))}
-                    {watched && (
-                      <span className="tag ok">
-                        <ICheck size={11} /> Watched
-                      </span>
-                    )}
-                  </div>
-                  {w && w.d > 0 && !watched && (
-                    <div className="ep-progress">
-                      <span style={{ width: `${Math.min(100, (w.t / w.d) * 100)}%` }} />
-                    </div>
-                  )}
-                </div>
-                <button
-                  className="icon-btn"
-                  title="Download for offline"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void download(ep);
-                  }}
-                >
-                  <IDownload size={17} />
-                </button>
-              </div>
-            );
-          })}
-        </div>
+      {mapping && (
+        <>
+          {kind === 'manga' ? (
+            <ChapterList
+              t={{ extId, itemId: mapping.itemId, mediaId: media.id, title: titleOf(media), cover: media.coverImage.large ?? undefined, total: media.chapters, progress }}
+            />
+          ) : (
+            <EpisodeList
+              t={{
+                extId,
+                itemId: mapping.itemId,
+                mediaId: media.id,
+                malId: media.idMal,
+                title: titleOf(media),
+                cover: media.coverImage.large ?? undefined,
+                total: media.episodes,
+                progress,
+              }}
+            />
+          )}
+        </>
       )}
 
       {matcher && (

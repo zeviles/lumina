@@ -86,8 +86,12 @@ final class Downloader {
         if (req.has("cover")) task.put("cover", req.optString("cover"));
         if (req.has("audio")) task.put("audio", req.optString("audio"));
         if (req.has("totalEpisodes") && !req.isNull("totalEpisodes")) task.put("totalEpisodes", req.optInt("totalEpisodes"));
-        JSONObject stream = req.getJSONObject("stream");
-        task.put("kind", stream.optString("type", "mp4"));
+        JSONArray pages = req.optJSONArray("pages");
+        JSONObject stream = req.optJSONObject("stream");
+        if (stream == null) stream = new JSONObject();
+        if (pages != null) stream.put("__pages", pages);
+        task.put("mediaType", req.optString("mediaType", pages != null ? "manga" : "anime"));
+        task.put("kind", pages != null ? "images" : stream.optString("type", "mp4"));
         task.put("status", "queued");
         task.put("progress", 0);
         task.put("bytes", 0);
@@ -99,7 +103,8 @@ final class Downloader {
         active.incrementAndGet();
         DownloadService.update(ctx, active.get());
         push(task, true);
-        taskPool.execute(() -> run(task, stream, cancel));
+        final JSONObject st = stream;
+        taskPool.execute(() -> run(task, st, cancel));
         return task;
     }
 
@@ -165,6 +170,12 @@ final class Downloader {
             dir.mkdirs();
             synchronized (task) { task.put("status", "downloading"); }
             push(task, true);
+            JSONArray pages = stream.optJSONArray("__pages");
+            if (pages != null) {
+                downloadPages(task, pages, dir, cancel);
+                synchronized (task) { task.put("status", "done"); task.put("progress", 1); }
+                return;
+            }
             String url = stream.getString("url");
             if (!stream.optString("type").equals("hls")) {
                 String ext = "mp4";
@@ -212,6 +223,49 @@ final class Downloader {
             push(task, true);
             DownloadService.update(ctx, active.decrementAndGet());
         }
+    }
+
+    /** Chapter download: page images in order, files p0001.jpg … */
+    private void downloadPages(JSONObject task, JSONArray pages, File dir, AtomicBoolean cancel) throws Exception {
+        if (pages.length() == 0) throw new IOException("This chapter has no pages");
+        final String[] files = new String[pages.length()];
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        AtomicInteger done = new AtomicInteger();
+        List<Future<?>> futures = new ArrayList<>();
+        for (int i = 0; i < pages.length(); i++) {
+            final int idx = i;
+            final JSONObject pg = pages.getJSONObject(i);
+            futures.add(pool.submit(() -> {
+                String url = pg.getString("url");
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)\\.(jpe?g|png|webp|gif|avif)(\\?|$)").matcher(url);
+                String ext = m.find() ? m.group(1).toLowerCase(Locale.ROOT) : "jpg";
+                String file = String.format(Locale.ROOT, "p%04d.%s", idx + 1, ext);
+                for (int attempt = 0; ; attempt++) {
+                    try {
+                        long b = downloadFile(url, new File(dir, file), headersOf(pg), cancel, null);
+                        files[idx] = file;
+                        synchronized (task) { task.put("bytes", task.optLong("bytes") + b); task.put("progress", (double) done.incrementAndGet() / files.length); }
+                        push(task, false);
+                        return null;
+                    } catch (Exception e) {
+                        if (cancel.get() || attempt >= 3) throw e;
+                        Thread.sleep(800L * (attempt + 1));
+                    }
+                }
+            }));
+        }
+        try {
+            for (Future<?> f : futures) {
+                try { f.get(); } catch (ExecutionException e) {
+                    throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+                }
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+        JSONArray list = new JSONArray();
+        for (String f : files) list.put(f);
+        synchronized (task) { task.put("pages", list); }
     }
 
     private void downloadHls(JSONObject task, String url, Map<String, String> headers, File dir, AtomicBoolean cancel) throws Exception {

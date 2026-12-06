@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, visible, type Media } from '../lib/anilist';
+import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, visible, type Media } from '../lib/anilist';
 import { AnimeCard } from '../components/AnimeCard';
 import { ErrorBox, Segmented, Spinner } from '../components/ui';
 import { ISearch } from '../components/icons';
-import { useAppState } from '../state';
+import { updateSettings, useAppState, type MediaKind } from '../state';
 
 const SORTS: [string, string][] = [
   ['POPULARITY_DESC', 'Popularity'],
@@ -15,6 +15,8 @@ const SORTS: [string, string][] = [
 
 export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?: string; initialGenre?: string }) {
   const showAdult = useAppState((s) => s.settings.showAdult);
+  const kind = useAppState((s) => s.settings.kind);
+  useAppState((s) => s.settings.blockedTags);
   const [q, setQ] = useState(initialQuery);
   const [genre, setGenre] = useState(initialGenre);
   const [format, setFormat] = useState('');
@@ -40,6 +42,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     setLoading(true);
     setError('');
     browse({
+      kind,
       search: q.trim(),
       genre,
       format,
@@ -64,7 +67,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     const t = setTimeout(() => run(1), q ? 400 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, genre, format, season, year, status, sort, adult, showAdult]);
+  }, [q, genre, format, season, year, status, sort, adult, showAdult, kind]);
 
   const years = Array.from({ length: 40 }, (_, i) => currentSeason().year + 1 - i);
   const genres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
@@ -74,7 +77,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     <div className="page">
       <div className="search-bar glass strong">
         <ISearch size={20} />
-        <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search anime…" />
+        <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={kind === 'manga' ? 'Search manga…' : 'Search anime…'} />
         {q && (
           <button className="icon-btn" onClick={() => setQ('')} aria-label="Clear">
             ✕
@@ -83,6 +86,23 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       </div>
 
       <div className="filters glass">
+        <label>
+          Type
+          <Segmented<MediaKind>
+            size="sm"
+            value={kind}
+            onChange={(k) => {
+              setFormat('');
+              setSeason('');
+              setYear('');
+              updateSettings({ kind: k });
+            }}
+            options={[
+              { value: 'anime', label: 'Anime' },
+              { value: 'manga', label: 'Manga' },
+            ]}
+          />
+        </label>
         <label>
           Genre
           <select value={genre} onChange={(e) => setGenre(e.target.value)}>
@@ -94,28 +114,28 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
           Format
           <select value={format} onChange={(e) => setFormat(e.target.value)}>
             <option value="">Any</option>
-            {Object.entries(FORMAT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+            {Object.entries(kind === 'manga' ? MANGA_FORMAT_LABEL : FORMAT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
           </select>
         </label>
-        <label>
+        {kind === 'anime' && <label>
           Season
           <select value={season} onChange={(e) => setSeason(e.target.value)}>
             <option value="">Any</option>
             {['WINTER', 'SPRING', 'SUMMER', 'FALL'].map((s) => <option key={s} value={s}>{s[0] + s.slice(1).toLowerCase()}</option>)}
           </select>
-        </label>
-        <label>
+        </label>}
+        {kind === 'anime' && <label>
           Year
           <select value={year} onChange={(e) => setYear(e.target.value)}>
             <option value="">Any</option>
             {years.map((y) => <option key={y}>{y}</option>)}
           </select>
-        </label>
+        </label>}
         <label>
           Status
           <select value={status} onChange={(e) => setStatus(e.target.value)}>
             <option value="">Any</option>
-            <option value="RELEASING">Airing</option>
+            <option value="RELEASING">{kind === 'manga' ? 'Publishing' : 'Airing'}</option>
             <option value="FINISHED">Finished</option>
             <option value="NOT_YET_RELEASED">Upcoming</option>
           </select>

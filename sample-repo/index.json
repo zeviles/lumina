@@ -1,23 +1,51 @@
 {
   "name": "Lumina sample repository",
+  "maintainer": "Lumina",
+  "version": "2",
   "extensions": [
     {
       "id": "jellyfin",
       "name": "Jellyfin",
-      "version": "1.0.0",
+      "version": "1.1.0",
+      "type": "anime",
       "lang": "all",
       "nsfw": false,
       "description": "Stream and download from your own Jellyfin server. Set the server URL and API key in the extension settings. Picks the Japanese audio track for SUB and English for DUB.",
-      "script": "jellyfin.js"
+      "script": "jellyfin.js",
+      "sha256": "c9fa90b4c8203e6e0ffc7e2a6e861e615a5ac991cde3806e89c0307adabdd024"
     },
     {
       "id": "internet-archive",
       "name": "Internet Archive (public domain)",
-      "version": "1.0.0",
+      "version": "1.1.0",
+      "type": "anime",
       "lang": "en",
       "nsfw": false,
       "description": "Public-domain animation and classic cartoons from archive.org.",
-      "script": "internet-archive.js"
+      "script": "internet-archive.js",
+      "sha256": "4406f1b180ec89fa3ed0df34ec6d90f446d02d5614b61357e8ea6e43726c541a"
+    },
+    {
+      "id": "komga",
+      "name": "Komga",
+      "version": "1.0.0",
+      "type": "manga",
+      "lang": "all",
+      "nsfw": false,
+      "description": "Read manga and comics from your own Komga server. Set the server URL and an API key (or username and password) in the extension settings.",
+      "script": "komga.js",
+      "sha256": "01ecc9743ede5980d362f7491fbbdfd7a2108003118618c6f49b426cf51f9292"
+    },
+    {
+      "id": "internet-archive-comics",
+      "name": "Internet Archive comics (free licenses)",
+      "version": "1.0.0",
+      "type": "manga",
+      "lang": "en",
+      "nsfw": false,
+      "description": "Public-domain and Creative Commons comics from archive.org.",
+      "script": "internet-archive-comics.js",
+      "sha256": "f83bf637ffd70505bffa56dc7ed52541776887f3e5d4986c8ffde1a3a2affeb0"
     }
   ]
 }

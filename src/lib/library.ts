@@ -1,0 +1,234 @@
+// Local library, categories, update checks and backups.
+import { useSyncExternalStore } from 'react';
+import { BACKUP_KEYS, getState, setState, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
+import { sourceChapters, sourceEpisodes, supports } from './extensions';
+import { toast } from './toast';
+
+export const alKey = (mediaId: number) => `al:${mediaId}`;
+export const srcKey = (extId: string, itemId: string) => `src:${extId}:${itemId}`;
+
+// ───────────── Library ─────────────
+export function addToLibrary(e: Omit<LocalEntry, 'addedAt'>) {
+  setState('localLibrary', { ...getState().localLibrary, [e.key]: { ...e, addedAt: Date.now() } });
+}
+export function removeFromLibrary(key: string) {
+  const next = { ...getState().localLibrary };
+  delete next[key];
+  setState('localLibrary', next);
+}
+
+// ───────────── Categories ─────────────
+export function createCategory(name: string): Category {
+  const c: Category = { id: Math.random().toString(36).slice(2, 10), name: name.trim() };
+  setState('categories', [...getState().categories, c]);
+  return c;
+}
+export function updateCategory(id: string, patch: Partial<Category>) {
+  setState('categories', getState().categories.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+}
+export function deleteCategory(id: string) {
+  const s = getState();
+  setState('categories', s.categories.filter((c) => c.id !== id));
+  const ec: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(s.entryCategories)) {
+    const rest = v.filter((x) => x !== id);
+    if (rest.length) ec[k] = rest;
+  }
+  setState('entryCategories', ec);
+}
+export function moveCategory(id: string, dir: -1 | 1) {
+  const list = [...getState().categories];
+  const i = list.findIndex((c) => c.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  setState('categories', list);
+}
+export function setEntryCategories(key: string, ids: string[]) {
+  const ec = { ...getState().entryCategories };
+  if (ids.length) ec[key] = ids;
+  else delete ec[key];
+  setState('entryCategories', ec);
+}
+
+// ───────────── Update checks ─────────────
+interface Tracked {
+  key: string;
+  mediaId: number;
+  kind: MediaKind;
+  title: string;
+  cover?: string;
+  extId: string;
+  itemId: string;
+}
+
+function trackedTitles(): Tracked[] {
+  const s = getState();
+  const out = new Map<string, Tracked>();
+  const coverOf = (mediaId: number) => s.history.find((h) => h.mediaId === mediaId)?.cover;
+  for (const e of Object.values(s.localLibrary)) {
+    let extId = e.extId;
+    let itemId = e.itemId;
+    if (!extId && e.mediaId > 0) {
+      extId = s.preferredSource[e.mediaId];
+      itemId = extId ? s.mappings[`${e.mediaId}:${extId}`]?.itemId : undefined;
+    }
+    if (!extId || !itemId || !s.installed[extId]) continue;
+    out.set(`${e.mediaId}:${extId}`, { key: e.key, mediaId: e.mediaId, kind: e.kind, title: e.title, cover: e.cover, extId, itemId });
+  }
+  // Titles you are watching / reading from a source (picked a source on the title page).
+  for (const [mediaId, extId] of Object.entries(s.preferredSource)) {
+    const m = s.mappings[`${mediaId}:${extId}`];
+    const meta = s.installed[extId];
+    const k = `${mediaId}:${extId}`;
+    if (!m || !meta || out.has(k)) continue;
+    const hist = s.history.find((h) => h.mediaId === Number(mediaId));
+    if (!hist) continue; // only titles you've actually started
+    out.set(k, {
+      key: alKey(Number(mediaId)),
+      mediaId: Number(mediaId),
+      kind: supports(meta, 'manga') && !supports(meta, 'anime') ? 'manga' : hist.kind,
+      title: hist.title ?? m.title,
+      cover: coverOf(Number(mediaId)),
+      extId,
+      itemId: m.itemId,
+    });
+  }
+  return [...out.values()];
+}
+
+let checking = false;
+const updListeners = new Set<() => void>();
+export const useCheckingUpdates = () =>
+  useSyncExternalStore(
+    (l) => (updListeners.add(l), () => updListeners.delete(l)),
+    () => checking,
+  );
+
+/** Looks for new episodes / chapters on the sources of library titles. Returns the number of titles with new items. */
+export async function checkLibraryUpdates(notify = true): Promise<number> {
+  if (checking) return 0;
+  checking = true;
+  updListeners.forEach((l) => l());
+  const found: UpdateItem[] = [];
+  try {
+    const list = trackedTitles();
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const t = list[next++];
+        try {
+          const items =
+            t.kind === 'manga' ? await sourceChapters(t.extId, t.itemId) : await sourceEpisodes(t.extId, t.itemId);
+          const count = items?.length ?? 0;
+          const latest = Math.max(0, ...(items ?? []).map((x) => x.number));
+          const ck = `${t.mediaId}:${t.extId}`;
+          const prev = getState().knownCounts[ck];
+          if (prev !== undefined && count > prev) {
+            found.push({ key: t.key, mediaId: t.mediaId, kind: t.kind, title: t.title, cover: t.cover, count: count - prev, latest, extId: t.extId, at: Date.now() });
+          }
+          setState('knownCounts', { ...getState().knownCounts, [ck]: count });
+        } catch {
+          /* source failed: logged in the extension log */
+        }
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (found.length) {
+      const keys = new Set(found.map((f) => `${f.mediaId}:${f.extId}`));
+      setState('updates', [...found, ...getState().updates.filter((u) => !keys.has(`${u.mediaId}:${u.extId}`))].slice(0, 200));
+      if (notify) {
+        const text = found.length === 1 ? `${found[0].title}: ${found[0].count} new` : `${found.length} titles have new episodes or chapters`;
+        toast(text, 'success');
+        try {
+          if ('Notification' in window && Notification.permission === 'granted') new Notification('Lumina', { body: text });
+        } catch {
+          /* notifications not available */
+        }
+      }
+    }
+    setState('lastUpdateCheck', Date.now());
+  } finally {
+    checking = false;
+    updListeners.forEach((l) => l());
+  }
+  return found.length;
+}
+
+// ───────────── Backup / restore ─────────────
+const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
+const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+
+async function deriveKey(password: string, salt: Uint8Array) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: salt as BufferSource, iterations: 250_000, hash: "SHA-256" },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+/** Library, history, categories, repositories, extensions list, tracker links and settings. Never the AniList login. */
+export async function createBackup(password?: string): Promise<string> {
+  const s = getState();
+  const data: Record<string, unknown> = {};
+  for (const k of BACKUP_KEYS) data[k] = s[k];
+  data.settings = { ...s.settings, pinHash: '' }; // a restored device sets its own PIN
+  const payload = JSON.stringify(data);
+  const head = { app: 'lumina', format: 2, createdAt: new Date().toISOString() };
+  if (!password) return JSON.stringify({ ...head, encrypted: false, data }, null, 1);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveKey(password, salt);
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(payload)));
+  return JSON.stringify({ ...head, encrypted: true, kdf: 'PBKDF2-SHA256-250000', salt: b64(salt), iv: b64(iv), data: b64(ct) });
+}
+
+export function backupIsEncrypted(text: string) {
+  try {
+    return !!JSON.parse(text).encrypted;
+  } catch {
+    return false;
+  }
+}
+
+export async function restoreBackup(text: string, password?: string): Promise<{ extensions: number }> {
+  let file: any;
+  try {
+    file = JSON.parse(text);
+  } catch {
+    throw new Error('That file is not a Lumina backup.');
+  }
+  if (file?.app !== 'lumina' || !file.data) throw new Error('That file is not a Lumina backup.');
+  let data: Record<string, any>;
+  if (file.encrypted) {
+    if (!password) throw new Error('This backup is encrypted. Enter its password.');
+    try {
+      const key = await deriveKey(password, unb64(file.salt));
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(file.iv) as BufferSource }, key, unb64(file.data) as BufferSource);
+      data = JSON.parse(new TextDecoder().decode(plain));
+    } catch {
+      throw new Error('Wrong password, or the backup is damaged.');
+    }
+  } else data = file.data;
+
+  const keep = getState();
+  for (const k of BACKUP_KEYS) {
+    if (!(k in data) || k === 'installed') continue;
+    if (k === 'settings') setState('settings', { ...keep.settings, ...data.settings, pinHash: keep.settings.pinHash });
+    else setState(k, data[k] as AppState[typeof k]);
+  }
+  // Reinstall the extensions (their code isn't in the backup).
+  let n = 0;
+  for (const meta of Object.values((data.installed ?? {}) as AppState['installed'])) {
+    try {
+      setState('installed', await window.lumina.ext.install(meta), false);
+      n++;
+    } catch (e: any) {
+      toast(`Couldn't reinstall ${meta.name}: ${e.message}`, 'error');
+    }
+  }
+  return { extensions: n };
+}

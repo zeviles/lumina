@@ -1,0 +1,499 @@
+// Mihon-style source browsing: pick a source, browse its Popular / Latest / Search, open a title.
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  extMethods,
+  latestPage,
+  popularPage,
+  searchSourcePage,
+  sourceDetails,
+  sourceFilters,
+  supports,
+  usableExtensions,
+} from '../lib/extensions';
+import { searchMedia, titleOf, visible, formatLabel, type Media } from '../lib/anilist';
+import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
+import { toast } from '../lib/toast';
+import { cx } from '../lib/util';
+import { navigate } from '../nav';
+import { getState, setState, sourceMediaId, useAppState } from '../state';
+import type { ExtDetails, ExtFilter, ExtMeta, ExtSearchItem } from '../types';
+import { SourceCard, SourceImg } from '../components/AnimeCard';
+import { ChapterList, EpisodeList } from '../components/Units';
+import { Empty, ErrorBox, Modal, Segmented, Spinner, Toggle } from '../components/ui';
+import { ICompass, ILibrary, ILink, IPuzzle, ISearch } from '../components/icons';
+
+const TYPE_LABEL = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' } as const;
+
+export function Browse() {
+  const installed = useAppState((s) => s.installed);
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  useAppState((s) => s.disabledExts);
+  const [q, setQ] = useState('');
+  const sources = usableExtensions(installed, showAdult);
+  const groups: [string, ExtMeta[]][] = [
+    ['Anime', sources.filter((s) => supports(s, 'anime'))],
+    ['Manga', sources.filter((s) => supports(s, 'manga'))],
+  ];
+
+  if (!sources.length)
+    return (
+      <Empty title="No sources yet" icon={<ICompass size={34} />}>
+        Install extensions from a repository to browse their catalogs.
+        <div style={{ marginTop: 16 }}>
+          <button className="btn primary" onClick={() => navigate({ name: 'extensions' })}>
+            Open Extensions
+          </button>
+        </div>
+      </Empty>
+    );
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1>Sources</h1>
+      </div>
+      <form
+        className="search-bar glass strong"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (q.trim()) navigate({ name: 'source', extId: '*', q: q.trim() });
+        }}
+      >
+        <ISearch size={20} />
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all sources…" />
+      </form>
+      {groups.map(([label, list]) =>
+        list.length ? (
+          <section key={label}>
+            <h3 className="group-head">
+              {label} <span className="count">{list.length}</span>
+            </h3>
+            <div className="ext-list">
+              {list.map((s) => (
+                <button key={s.id} className="ext-item glass source-row" onClick={() => navigate({ name: 'source', extId: s.id })}>
+                  {s.icon ? <img className="ext-icon" src={s.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
+                  <div className="ext-body">
+                    <div className="ext-name">
+                      {s.name}
+                      {s.nsfw && <span className="chip adult inline">18+</span>}
+                    </div>
+                    <div className="muted small">
+                      {TYPE_LABEL[s.type ?? 'anime']} · {s.lang.toUpperCase()}
+                    </div>
+                  </div>
+                  <span className="btn sm glass">Browse</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : null,
+      )}
+    </div>
+  );
+}
+
+type Mode = 'popular' | 'latest' | 'search';
+
+/** One source's catalog, or a search across all sources when extId is '*'. */
+export function SourceCatalog({ extId, initialQuery = '' }: { extId: string; initialQuery?: string }) {
+  const installed = useAppState((s) => s.installed);
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  if (extId === '*') return <GlobalSearch query={initialQuery} sources={usableExtensions(installed, showAdult)} />;
+  const meta = installed[extId];
+  if (!meta) return <ErrorBox error="That source isn't installed anymore." />;
+  return <Catalog key={extId} meta={meta} initialQuery={initialQuery} />;
+}
+
+function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }) {
+  const [methods, setMethods] = useState<string[] | null>(null);
+  const [mode, setMode] = useState<Mode>(initialQuery ? 'search' : 'popular');
+  const [q, setQ] = useState(initialQuery);
+  const [submitted, setSubmitted] = useState(initialQuery);
+  const [filters, setFilters] = useState<ExtFilter[]>([]);
+  const [fv, setFv] = useState<Record<string, unknown>>({});
+  const [items, setItems] = useState<ExtSearchItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasNext, setHasNext] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const req = useRef(0);
+  const showAdult = useAppState((s) => s.settings.showAdult);
+
+  useEffect(() => {
+    void extMethods(meta).then((m) => {
+      setMethods(m);
+      if (!initialQuery && !m.includes('getPopular')) setMode(m.includes('getLatest') ? 'latest' : 'search');
+    });
+    void sourceFilters(meta.id).then((f) => setFilters(Array.isArray(f) ? f : []));
+  }, [meta, initialQuery]);
+
+  const load = (p: number) => {
+    const id = ++req.current;
+    setLoading(true);
+    setError('');
+    const call =
+      mode === 'popular' ? popularPage(meta.id, p) : mode === 'latest' ? latestPage(meta.id, p) : searchSourcePage(meta.id, submitted, p, fv);
+    call
+      .then((r) => {
+        if (id !== req.current) return;
+        setItems((prev) => (p === 1 ? r.items : [...prev, ...r.items]));
+        setHasNext(r.hasNextPage);
+        setPage(p);
+      })
+      .catch((e) => id === req.current && setError(e.message))
+      .finally(() => id === req.current && setLoading(false));
+  };
+
+  useEffect(() => {
+    if (!methods) return;
+    if (mode === 'search' && !submitted && !Object.keys(fv).length) {
+      setItems([]);
+      setHasNext(false);
+      return;
+    }
+    load(1);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [methods, mode, submitted, fv]);
+
+  // Infinite scroll
+  const sentinel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el) return;
+    const io = new IntersectionObserver((es) => {
+      if (es[0].isIntersecting && hasNext && !loading) load(page + 1);
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  });
+
+  const opts = [
+    methods?.includes('getPopular') && { value: 'popular' as Mode, label: 'Popular' },
+    methods?.includes('getLatest') && { value: 'latest' as Mode, label: 'Latest' },
+    { value: 'search' as Mode, label: 'Search' },
+  ].filter(Boolean) as { value: Mode; label: string }[];
+  const shown = items.filter((i) => showAdult || !i.nsfw);
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1>{meta.name}</h1>
+        <span className="muted small">
+          {TYPE_LABEL[meta.type ?? 'anime']} · {meta.lang.toUpperCase()}
+        </span>
+      </div>
+      <div className="ext-toolbar">
+        <Segmented<Mode> value={mode} onChange={setMode} options={opts} />
+        <form
+          className="inline-form grow"
+          onSubmit={(e) => {
+            e.preventDefault();
+            setMode('search');
+            setSubmitted(q.trim());
+          }}
+        >
+          <input className="input glass" placeholder={`Search ${meta.name}…`} value={q} onChange={(e) => setQ(e.target.value)} />
+          <button className="btn primary">Search</button>
+        </form>
+      </div>
+      {mode === 'search' && filters.length > 0 && (
+        <div className="filters glass">
+          {filters.map((f) => (
+            <label key={f.key}>
+              {f.label}
+              {f.type === 'select' ? (
+                <select value={String(fv[f.key] ?? '')} onChange={(e) => setFv({ ...fv, [f.key]: e.target.value || undefined })}>
+                  {(f.options ?? []).map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              ) : f.type === 'toggle' ? (
+                <Toggle checked={!!fv[f.key]} onChange={(v) => setFv({ ...fv, [f.key]: v || undefined })} />
+              ) : (
+                <input className="input glass" value={String(fv[f.key] ?? '')} onChange={(e) => setFv({ ...fv, [f.key]: e.target.value || undefined })} />
+              )}
+            </label>
+          ))}
+        </div>
+      )}
+      {error && <ErrorBox error={error} onRetry={() => load(page)} />}
+      <div className="grid">
+        {shown.map((it) => (
+          <SourceCard key={it.id} item={it} extId={meta.id} />
+        ))}
+      </div>
+      <div ref={sentinel} />
+      {loading && <div className="center-pad"><Spinner /></div>}
+      {!loading && !shown.length && !error && (
+        <div className="center-pad muted">{mode === 'search' && !submitted ? 'Type something to search this source.' : 'Nothing found.'}</div>
+      )}
+    </div>
+  );
+}
+
+function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] }) {
+  const [q, setQ] = useState(query);
+  const [submitted, setSubmitted] = useState(query);
+  const [results, setResults] = useState<Record<string, { items?: ExtSearchItem[]; error?: string }>>({});
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  useEffect(() => {
+    if (!submitted) return;
+    setResults({});
+    let alive = true;
+    for (const s of sources) {
+      searchSourcePage(s.id, submitted, 1).then(
+        (r) => alive && setResults((prev) => ({ ...prev, [s.id]: { items: r.items } })),
+        (e) => alive && setResults((prev) => ({ ...prev, [s.id]: { error: e.message } })),
+      );
+    }
+    return () => {
+      alive = false;
+    };
+  }, [submitted, sources]);
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1>Search all sources</h1>
+      </div>
+      <form
+        className="search-bar glass strong"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setSubmitted(q.trim());
+        }}
+      >
+        <ISearch size={20} />
+        <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all sources…" autoFocus />
+      </form>
+      {sources.map((s) => {
+        const r = results[s.id];
+        const items = (r?.items ?? []).filter((i) => showAdult || !i.nsfw);
+        return (
+          <section key={s.id} className="row">
+            <div className="row-head">
+              <h2>
+                {s.name} <span className="muted small">{TYPE_LABEL[s.type ?? 'anime']}</span>
+              </h2>
+              <button className="btn sm glass" onClick={() => navigate({ name: 'source', extId: s.id, q: submitted })}>
+                More
+              </button>
+            </div>
+            {!r ? (
+              <div className="pad"><Spinner size={20} /></div>
+            ) : r.error ? (
+              <div className="small err-text pad">{r.error}</div>
+            ) : items.length ? (
+              <div className="row-scroll">
+                {items.map((it) => (
+                  <SourceCard key={it.id} item={it} extId={s.id} />
+                ))}
+              </div>
+            ) : (
+              <div className="muted small pad">No results.</div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/** AniList id this source title is linked to, if any. */
+export function linkedMediaId(extId: string, itemId: string): number | null {
+  for (const [k, m] of Object.entries(getState().mappings)) {
+    if (m.extId === extId && m.itemId === itemId) return Number(k.split(':')[0]);
+  }
+  return null;
+}
+
+export function SourceItemPage({ extId, itemId, title, cover }: { extId: string; itemId: string; title?: string; cover?: string }) {
+  const meta = useAppState((s) => s.installed[extId]);
+  const lib = useAppState((s) => s.localLibrary);
+  const readLocal = useAppState((s) => s.readLocal);
+  const kindPref = useAppState((s) => s.settings.kind);
+  useAppState((s) => s.mappings);
+  const [details, setDetails] = useState<ExtDetails | null>(null);
+  const [error, setError] = useState('');
+  const [linking, setLinking] = useState(false);
+  const linked = linkedMediaId(extId, itemId);
+
+  useEffect(() => {
+    if (!meta) return;
+    let alive = true;
+    extMethods(meta).then((m) => {
+      if (!m.includes('getDetails')) {
+        if (alive) setDetails({ id: itemId, title: title ?? itemId, cover });
+        return;
+      }
+      sourceDetails(extId, itemId).then(
+        (d) => alive && setDetails({ ...d, title: d?.title || title || itemId, cover: d?.cover || cover }),
+        (e) => {
+          if (!alive) return;
+          setError(e.message);
+          setDetails({ id: itemId, title: title ?? itemId, cover });
+        },
+      );
+    });
+    return () => {
+      alive = false;
+    };
+  }, [meta, extId, itemId, title, cover]);
+
+  if (!meta) return <ErrorBox error="That source isn't installed anymore." />;
+  if (!details) return <div className="center-fill"><Spinner /></div>;
+
+  const kind: 'anime' | 'manga' = meta.type === 'manga' ? 'manga' : meta.type === 'multi' ? kindPref : 'anime';
+  const mediaId = sourceMediaId(extId, itemId);
+  const key = srcKey(extId, itemId);
+  const inLib = !!lib[key];
+  const t = {
+    extId,
+    itemId,
+    mediaId,
+    title: details.title,
+    cover: details.cover,
+    total: null,
+    progress: kind === 'manga' ? readLocal[mediaId] ?? 0 : maxWatched(mediaId),
+  };
+
+  return (
+    <div className="page anime">
+      <div className="anime-banner">
+        {details.banner ? <img src={details.banner} alt="" /> : details.cover ? <SourceImg className="blur" src={details.cover} headers={details.coverHeaders} /> : null}
+        <div className="hero-fade" />
+      </div>
+      <div className="anime-head glass strong">
+        <SourceImg className="anime-cover" src={details.cover} headers={details.coverHeaders} />
+        <div className="anime-info">
+          <h1>{details.title}</h1>
+          <div className="hero-meta">
+            <span>{meta.name}</span>
+            {details.status && <span>{details.status}</span>}
+            {details.authors?.length ? <span>{details.authors.join(', ')}</span> : null}
+            {details.studios?.length ? <span>{details.studios.join(', ')}</span> : null}
+            {details.nsfw && <span className="chip adult inline">18+</span>}
+          </div>
+          {details.genres?.length ? (
+            <div className="genres">
+              {details.genres.map((g) => (
+                <span key={g} className="pill">
+                  {g}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {details.description && <p className="desc open">{details.description}</p>}
+          {error && <div className="small err-text">Details: {error}</div>}
+          <div className="anime-actions">
+            {linked ? (
+              <button className="btn primary" onClick={() => navigate({ name: 'anime', id: linked })}>
+                <ILink size={16} /> Open AniList page (tracking)
+              </button>
+            ) : (
+              <button className="btn primary" onClick={() => setLinking(true)}>
+                <ILink size={16} /> Track on AniList
+              </button>
+            )}
+            <button
+              className={cx('btn glass', inLib && 'on')}
+              onClick={() => {
+                if (inLib) {
+                  removeFromLibrary(key);
+                  toast('Removed from library');
+                } else {
+                  addToLibrary({ key, kind, title: details.title, cover: details.cover, mediaId, extId, itemId, nsfw: details.nsfw || meta.nsfw });
+                  toast('Added to library', 'success');
+                }
+              }}
+            >
+              <ILibrary size={16} /> {inLib ? 'In library' : 'Add to library'}
+            </button>
+          </div>
+        </div>
+      </div>
+      <section className="episodes glass">
+        <div className="episodes-head">
+          <h2>{kind === 'manga' ? 'Chapters' : 'Episodes'}</h2>
+          <div className="spacer" />
+          {linked && <span className="muted small">Progress syncs through the AniList page</span>}
+        </div>
+        {kind === 'manga' ? <ChapterList t={t} /> : <EpisodeList t={t} />}
+      </section>
+      {linking && (
+        <LinkModal
+          kind={kind}
+          initial={details.title}
+          onClose={() => setLinking(false)}
+          onPick={(m) => {
+            const s = getState();
+            setState('mappings', { ...s.mappings, [`${m.id}:${extId}`]: { extId, itemId, title: details.title } });
+            setState('preferredSource', { ...s.preferredSource, [m.id]: extId });
+            if (inLib) {
+              removeFromLibrary(key);
+              addToLibrary({ key: `al:${m.id}`, kind, title: titleOf(m), cover: m.coverImage.large ?? undefined, mediaId: m.id, status: m.status ?? undefined, nsfw: m.isAdult });
+            }
+            setLinking(false);
+            toast(`Linked to ${titleOf(m)} on AniList`, 'success');
+            navigate({ name: 'anime', id: m.id }, true);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function maxWatched(mediaId: number) {
+  let max = 0;
+  for (const [k, w] of Object.entries(getState().watch)) {
+    const [id, ep] = k.split(':');
+    if (Number(id) === mediaId && w.d > 0 && w.t / w.d >= getState().settings.syncThreshold) max = Math.max(max, Number(ep));
+  }
+  return max;
+}
+
+/** Search AniList and pick the matching title. */
+export function LinkModal({ kind, initial, onPick, onClose }: { kind: 'anime' | 'manga'; initial: string; onPick: (m: Media) => void; onClose: () => void }) {
+  const [q, setQ] = useState(initial);
+  const [results, setResults] = useState<Media[] | null>(null);
+  const [error, setError] = useState('');
+  const run = (query: string) => {
+    setResults(null);
+    setError('');
+    searchMedia(query, kind).then(setResults, (e) => setError(e.message));
+  };
+  useEffect(() => run(initial), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const shown = useMemo(() => (results ?? []).filter(visible), [results]);
+  return (
+    <Modal title="Link to AniList" onClose={onClose}>
+      <form
+        className="inline-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          run(q);
+        }}
+      >
+        <input className="input glass" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
+        <button className="btn primary">Search</button>
+      </form>
+      {error && <ErrorBox error={error} />}
+      {!results && !error && <div className="center-pad"><Spinner /></div>}
+      {results && !shown.length && <div className="center-pad muted">No matches on AniList.</div>}
+      <div className="match-results">
+        {shown.map((m) => (
+          <button key={m.id} className="match-item glass" onClick={() => onPick(m)}>
+            <img src={m.coverImage.large ?? ''} alt="" />
+            <span>
+              {titleOf(m)}
+              <span className="muted">
+                {' '}
+                · {[formatLabel(m.format), m.seasonYear].filter(Boolean).join(' · ')}
+              </span>
+            </span>
+          </button>
+        ))}
+      </div>
+    </Modal>
+  );
+}

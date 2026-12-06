@@ -2,10 +2,10 @@
 // Extensions only get a small set of globals (fetch, URL, timers...): no fs, no require.
 import vm from 'node:vm';
 import fs from 'node:fs';
+import { EXT_METHODS } from '../src/lib/repoParse';
 
 type Mod = Record<string, any>;
 const cache = new Map<string, { mtime: number; mod: Mod }>();
-const ALLOWED = new Set(['search', 'getEpisodes', 'getStreams']);
 
 function load(file: string): Mod {
   const st = fs.statSync(file);
@@ -49,11 +49,15 @@ process.parentPort.on('message', async (e) => {
     let result: unknown;
     if (method === '__settings') {
       result = mod.settings ?? [];
+    } else if (method === '__methods') {
+      result = Object.keys(EXT_METHODS).filter((k) => typeof mod[k] === 'function');
     } else {
-      if (!ALLOWED.has(method) || typeof mod[method] !== 'function') {
+      if (!(method in EXT_METHODS) || typeof mod[method] !== 'function') {
         throw new Error(`Extension does not implement ${method}()`);
       }
-      result = await mod[method](...(args ?? []), ctx ?? {});
+      // Pad to the method's arity so the context is always the last argument.
+      const a = Array.from({ length: EXT_METHODS[method] }, (_, i) => (args ?? [])[i]);
+      result = await mod[method](...a, ctx ?? {});
     }
     // Round-trip through JSON so nothing from the vm realm leaks out.
     process.parentPort.postMessage({ reqId, ok: true, result: JSON.parse(JSON.stringify(result ?? null)) });

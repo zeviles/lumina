@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { DownloadTask } from '../types';
-import { openPlayer } from '../nav';
+import { openPlayer, openReader } from '../nav';
 import { formatBytes, cx } from '../lib/util';
 import { Empty } from '../components/ui';
-import { IDownload, IFolder, IPlay, ITrash, IX } from '../components/icons';
+import { IBook, IDownload, IFolder, IPlay, ITrash, IX } from '../components/icons';
 
 export function useDownloads() {
   const [tasks, setTasks] = useState<DownloadTask[]>([]);
@@ -51,7 +51,7 @@ export function Downloads() {
       </div>
       {!tasks.length && (
         <Empty title="No downloads yet" icon={<IDownload size={34} />}>
-          Use the download button next to an episode to save it for offline viewing.
+          Use the download button next to an episode or chapter to save it for offline viewing.
         </Empty>
       )}
       {groups.map((list) => {
@@ -73,14 +73,18 @@ export function Downloads() {
                 <button
                   className="icon-btn"
                   disabled={t.status !== 'done'}
-                  title="Play offline"
-                  onClick={() => openPlayer({ kind: 'offline', task: t, queue: ready })}
+                  title={t.kind === 'images' ? 'Read offline' : 'Play offline'}
+                  onClick={() =>
+                    t.kind === 'images'
+                      ? openReader({ kind: 'offline', task: t, queue: ready })
+                      : openPlayer({ kind: 'offline', task: t, queue: ready })
+                  }
                 >
-                  <IPlay size={18} />
+                  {t.kind === 'images' ? <IBook size={18} /> : <IPlay size={18} />}
                 </button>
                 <div className="dl-body">
                   <div>
-                    <b>Episode {t.episode}</b>
+                    <b>{t.kind === 'images' ? 'Chapter' : 'Episode'} {t.episode}</b>
                     {t.episodeTitle && <span className="muted"> · {t.episodeTitle}</span>}
                     {t.audio && <span className="tag on">{t.audio.toUpperCase()}</span>}
                   </div>

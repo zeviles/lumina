@@ -1,6 +1,8 @@
-// Types shared by the Electron main process and the renderer.
+// Types shared by the Electron main process, the Android bridge and the renderer.
 
 export type Audio = 'sub' | 'dub';
+/** What a source provides. "multi" extensions can do both. */
+export type ContentType = 'anime' | 'manga' | 'multi';
 
 /** One extension as listed in a repository's index.json. */
 export interface ExtMeta {
@@ -8,12 +10,16 @@ export interface ExtMeta {
   name: string;
   version: string;
   lang: string;
+  /** anime (episodes + video streams), manga (chapters + page images) or multi. */
+  type: ContentType;
   /** true = 18+ extension. Hidden unless "Show 18+ content" is on. */
   nsfw: boolean;
   icon?: string;
   description?: string;
   /** Absolute URL of the extension's script. */
   script: string;
+  /** Hex SHA-256 of the script. When present, the download must match it. */
+  sha256?: string;
   /** The repository URL this extension came from. */
   repo: string;
   repoName?: string;
@@ -23,15 +29,50 @@ export interface ExtMeta {
 export interface RepoResult {
   url: string;
   name: string;
+  maintainer?: string;
+  website?: string;
+  icon?: string;
+  version?: string;
   error?: string;
   extensions: ExtMeta[];
 }
 
+/** A title on a source. */
 export interface ExtSearchItem {
   id: string;
   title: string;
   cover?: string;
+  /** Headers needed to load the cover (e.g. auth for self-hosted servers). */
+  coverHeaders?: Record<string, string>;
   year?: number;
+  nsfw?: boolean;
+}
+
+/** Paged list result. Extensions may also return a plain array (= one page, no more). */
+export interface ExtPage {
+  items: ExtSearchItem[];
+  hasNextPage: boolean;
+}
+
+export interface ExtDetails {
+  id: string;
+  title: string;
+  cover?: string;
+  coverHeaders?: Record<string, string>;
+  banner?: string;
+  description?: string;
+  authors?: string[];
+  studios?: string[];
+  genres?: string[];
+  status?: string;
+  nsfw?: boolean;
+}
+
+export interface ExtFilter {
+  key: string;
+  label: string;
+  type: 'select' | 'toggle' | 'text';
+  options?: { value: string; label: string }[];
 }
 
 export interface ExtEpisode {
@@ -41,6 +82,24 @@ export interface ExtEpisode {
   thumbnail?: string;
   /** Which audio versions this episode has. Omitted = unknown / both. */
   audio?: Audio[];
+  season?: number;
+  date?: number;
+}
+
+export interface ExtChapter {
+  id: string;
+  number: number;
+  title?: string;
+  volume?: number;
+  /** Release / scanlation group. */
+  group?: string;
+  /** Upload date, ms since epoch. */
+  date?: number;
+}
+
+export interface ExtPageImage {
+  url: string;
+  headers?: Record<string, string>;
 }
 
 export interface ExtSubtitle {
@@ -71,30 +130,39 @@ export type DownloadStatus = 'queued' | 'downloading' | 'done' | 'error' | 'canc
 export interface DownloadTask {
   id: string;
   mediaId: number;
+  /** 'manga' for chapter downloads. Missing = anime (older downloads). */
+  mediaType?: 'anime' | 'manga';
   title: string;
+  /** Episode or chapter number. */
   episode: number;
   episodeTitle?: string;
   cover?: string;
   audio?: Audio;
   totalEpisodes?: number | null;
-  kind: 'hls' | 'mp4';
+  kind: 'hls' | 'mp4' | 'images';
   status: DownloadStatus;
   progress: number;
   bytes: number;
   error?: string;
   /** File inside the task folder to play (index.m3u8 or video.mp4). */
   entry?: string;
+  /** Chapter downloads: the page files in reading order. */
+  pages?: string[];
   subtitles: { file: string; label?: string; lang?: string }[];
   createdAt: number;
 }
 
 export interface DownloadRequest {
   mediaId: number;
+  mediaType?: 'anime' | 'manga';
   title: string;
   episode: number;
   episodeTitle?: string;
   cover?: string;
   audio?: Audio;
   totalEpisodes?: number | null;
-  stream: ExtStream;
+  /** Video download. */
+  stream?: ExtStream;
+  /** Chapter download. */
+  pages?: ExtPageImage[];
 }

@@ -49,3 +49,15 @@ export const IExternal = base(<><path d="M14 4h6v6" /><path d="M20 4 11 13" /><p
 export const IFilm = base(<><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" /></>);
 export const IChevronL = base(<path d="m15 5-7 7 7 7" />);
 export const IChevronR = base(<path d="m9 5 7 7-7 7" />);
+export const IWarn = base(<><path d="M12 4 2.8 19.5h18.4z" /><path d="M12 10v4.5M12 17v.5" /></>);
+export const IBook = base(<><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z" /><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5" /></>);
+export const IClock = base(<><circle cx="12" cy="12" r="8.5" /><path d="M12 7.5V12l3 2" /></>);
+export const IBell = base(<><path d="M6 16V11a6 6 0 1 1 12 0v5l1.5 2h-15z" /><path d="M10 20.5a2 2 0 0 0 4 0" /></>);
+export const ICompass = base(<><circle cx="12" cy="12" r="8.5" /><path d="m15.5 8.5-2 5-5 2 2-5z" /></>);
+export const ILock = base(<><rect x="5" y="10.5" width="14" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></>);
+export const IMenu = base(<path d="M4 7h16M4 12h16M4 17h16" />);
+export const ITag = base(<><path d="M3.5 12.5V4h8.5l8.5 8.5-8.5 8.5z" /><circle cx="8" cy="8.5" r="1.3" /></>);
+export const IPlusCircle = base(<><circle cx="12" cy="12" r="8.5" /><path d="M12 8.5v7M8.5 12h7" /></>);
+export const ILink = base(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" /><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" /></>);
+export const IFrame = base(<><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 9v6M17 9v6" /></>);
+export const IEye = base(<><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.8" /></>);

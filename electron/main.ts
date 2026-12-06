@@ -1,10 +1,12 @@
-import { app, BrowserWindow, ipcMain, protocol, net, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, net, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import crypto from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import type { DownloadRequest, DownloadTask, ExtMeta, ExtStream, RepoResult } from '../src/types';
+import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
+import { parseRepoIndex, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
 
 protocol.registerSchemesAsPrivileged([
@@ -64,13 +66,7 @@ function resolveRepoUrl(u: string): string {
     const p = u.endsWith('.json') ? u : path.join(u, 'index.json');
     return pathToFileURL(p).href;
   }
-  const gh = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)(?:\/tree\/([^/]+)(\/.*)?)?\/?$/.exec(u);
-  if (gh) {
-    const [, owner, repo, branch = 'HEAD', sub = ''] = gh;
-    return `https://raw.githubusercontent.com/${owner}/${repo.replace(/\.git$/, '')}/${branch}${sub.replace(/\/$/, '')}/index.json`;
-  }
-  if (u.endsWith('/')) return u + 'index.json';
-  return u;
+  return resolveRemoteRepoUrl(u);
 }
 
 async function readText(url: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<string> {
@@ -83,23 +79,14 @@ async function readText(url: string, headers?: Record<string, string>, signal?: 
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
     const idx = resolveRepoUrl(url);
-    const data = JSON.parse(await readText(idx));
-    const name = String(data.name || url);
-    const extensions: ExtMeta[] = (Array.isArray(data.extensions) ? data.extensions : [])
-      .filter((x: any) => x && x.id && x.script)
-      .map((x: any) => ({
-        id: String(x.id),
-        name: String(x.name || x.id),
-        version: String(x.version || '1.0.0'),
-        lang: String(x.lang || 'all'),
-        nsfw: Boolean(x.nsfw),
-        icon: x.icon ? new URL(x.icon, idx).href : undefined,
-        description: x.description ? String(x.description) : undefined,
-        script: new URL(x.script, idx).href,
-        repo: url,
-        repoName: name,
-      }));
-    return { url, name, extensions };
+    const text = await readText(idx);
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json).');
+    }
+    return parseRepoIndex(data, idx, url);
   } catch (e: any) {
     return { url, name: url, error: String(e?.message ?? e), extensions: [] };
   }
@@ -302,10 +289,41 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
   await fsp.writeFile(path.join(dir, 'index.m3u8'), playlist);
 }
 
-async function runDownload(task: DownloadTask, stream: ExtStream) {
+async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: string, signal: AbortSignal) {
+  if (!pages.length) throw new Error('This chapter has no pages');
+  const files: string[] = new Array(pages.length);
+  let next = 0;
+  let done = 0;
+  const worker = async () => {
+    while (next < pages.length) {
+      const i = next++;
+      const pg = pages[i];
+      const ext = (/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.exec(pg.url)?.[1] ?? 'jpg').toLowerCase();
+      const file = `p${String(i + 1).padStart(4, '0')}.${ext}`;
+      for (let attempt = 0; ; attempt++) {
+        try {
+          task.bytes += await downloadFile(pg.url, path.join(dir, file), pg.headers ?? {}, signal);
+          break;
+        } catch (e) {
+          if (signal.aborted || attempt >= 3) throw e;
+          await sleep(800 * (attempt + 1));
+        }
+      }
+      files[i] = file;
+      done++;
+      task.progress = done / pages.length;
+      pushTask(task);
+    }
+  };
+  await Promise.all(Array.from({ length: 4 }, worker));
+  task.pages = files;
+}
+
+async function runDownload(task: DownloadTask, req: DownloadRequest) {
   const ac = new AbortController();
   active.set(task.id, ac);
   const dir = path.join(dlDir(), task.id);
+  const stream = req.stream ?? ({ url: '', type: 'mp4' } as ExtStream);
   const headers = stream.headers ?? {};
   await acquireSlot();
   try {
@@ -313,7 +331,9 @@ async function runDownload(task: DownloadTask, stream: ExtStream) {
     await fsp.mkdir(dir, { recursive: true });
     task.status = 'downloading';
     pushTask(task, true);
-    if (stream.type === 'mp4') {
+    if (req.pages) {
+      await downloadPages(task, req.pages, dir, ac.signal);
+    } else if (stream.type === 'mp4') {
       const ext = (/\.(mkv|webm|mp4|m4v)(\?|$)/i.exec(stream.url)?.[1] ?? 'mp4').toLowerCase();
       const file = `video.${ext}`;
       await downloadFile(stream.url, path.join(dir, file), headers, ac.signal, (rec, total) => {
@@ -326,6 +346,7 @@ async function runDownload(task: DownloadTask, stream: ExtStream) {
       await downloadHls(task, stream.url, headers, dir, ac.signal);
       task.entry = 'index.m3u8';
     }
+    if (!req.pages) {
     for (const [i, sub] of (stream.subtitles ?? []).entries()) {
       try {
         let text = await readText(sub.url, headers, ac.signal);
@@ -336,6 +357,7 @@ async function runDownload(task: DownloadTask, stream: ExtStream) {
       } catch {
         /* a missing subtitle should not fail the download */
       }
+    }
     }
     task.status = 'done';
     task.progress = 1;
@@ -350,7 +372,7 @@ async function runDownload(task: DownloadTask, stream: ExtStream) {
 }
 
 // ───────────────────────── AniList login ─────────────────────────
-function anilistLogin(clientId: string): Promise<string> {
+function anilistWindowLogin(clientId: string): Promise<string> {
   return new Promise((resolve, reject) => {
     let finished = false;
     const loginWin = new BrowserWindow({
@@ -381,15 +403,108 @@ function anilistLogin(clientId: string): Promise<string> {
   });
 }
 
+/** Fixed loopback port: register http://127.0.0.1:47561/callback as the AniList client's redirect URL. */
+const AUTH_PORT = 47561;
+const AUTH_REDIRECT = `http://127.0.0.1:${AUTH_PORT}/callback`;
+const authPage = (title: string, body: string, script = '') =>
+  `<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{background:#09080f;color:#f3effa;font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0}div{text-align:center;max-width:420px}h1{color:#bb86fc;font-size:22px}</style><div><h1>${title}</h1><p>${body}</p></div><script>${script}</script>`;
+
+/** Logs in through the system browser; the token comes back to a temporary server on 127.0.0.1. */
+function anilistBrowserLogin(clientId: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const server = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', AUTH_REDIRECT);
+      res.setHeader('content-type', 'text/html; charset=utf-8');
+      res.setHeader('cache-control', 'no-store');
+      if (u.pathname === '/callback') {
+        // The token is in the URL fragment, which browsers never send to servers: hand it over from the page.
+        res.end(
+          authPage(
+            'Finishing login…',
+            'One moment.',
+            "var p=new URLSearchParams(location.hash.slice(1));new URLSearchParams(location.search).forEach(function(v,k){p.set(k,v)});history.replaceState(null,'','/callback');location.replace('/token?'+p.toString());",
+          ),
+        );
+        return;
+      }
+      if (u.pathname === '/token') {
+        const token = u.searchParams.get('access_token');
+        if (token) {
+          res.end(authPage('Logged in to Lumina', 'You can close this tab and go back to the app.'));
+          finish(null, token);
+        } else {
+          const err = u.searchParams.get('error_description') || u.searchParams.get('error') || 'AniList did not return a token';
+          res.end(authPage('Login failed', err.replace(/[<>&]/g, '')));
+          finish(err);
+        }
+        return;
+      }
+      res.statusCode = 404;
+      res.end('Not found');
+    });
+    const timer = setTimeout(() => finish('Login timed out. Try again.'), 5 * 60_000);
+    function finish(err: string | null, token?: string) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setTimeout(() => server.close(), 1000);
+      if (win) {
+        if (win.isMinimized()) win.restore();
+        win.focus();
+      }
+      if (err) reject(new Error(err));
+      else resolve(token!);
+    }
+    server.on('error', (e: any) =>
+      finish(e?.code === 'EADDRINUSE' ? `Port ${AUTH_PORT} is busy. Close other Lumina windows and try again.` : String(e?.message ?? e)),
+    );
+    server.listen(AUTH_PORT, '127.0.0.1', () => {
+      void shell.openExternal(
+        `https://anilist.co/api/v2/oauth/authorize?client_id=${encodeURIComponent(clientId)}&response_type=token`,
+      );
+    });
+  });
+}
+
+// ───────────────────────── Token encryption at rest ─────────────────────────
+// The AniList token is stored encrypted with the OS keystore (DPAPI on Windows, Keychain on macOS,
+// Secret Service / kwallet on Linux) when available.
+function sealAuth(value: any) {
+  if (!value?.token || !safeStorage.isEncryptionAvailable()) return value;
+  const { token, ...rest } = value;
+  return { ...rest, tokenEnc: safeStorage.encryptString(token).toString('base64') };
+}
+function openAuth(value: any) {
+  if (!value?.tokenEnc) return value;
+  try {
+    const { tokenEnc, ...rest } = value;
+    return { ...rest, token: safeStorage.decryptString(Buffer.from(tokenEnc, 'base64')) };
+  } catch {
+    return null;
+  }
+}
+
 // ───────────────────────── IPC ─────────────────────────
 function registerIpc() {
-  ipcMain.handle('store:getAll', () => store);
+  ipcMain.handle('store:getAll', () => ({ ...store, auth: openAuth(store.auth) }));
   ipcMain.handle('store:set', (_e, key: string, value: unknown) => {
-    store[key] = value;
+    store[key] = key === 'auth' ? sealAuth(value) : value;
     saveStore();
   });
 
-  ipcMain.handle('anilist:login', (_e, clientId: string) => anilistLogin(String(clientId).trim()));
+  ipcMain.handle('anilist:login', (_e, clientId: string, mode?: string) =>
+    mode === 'window' ? anilistWindowLogin(String(clientId).trim()) : anilistBrowserLogin(String(clientId).trim()),
+  );
+  ipcMain.handle('file:save', async (_e, name: string, text: string) => {
+    const r = await dialog.showSaveDialog(win!, {
+      defaultPath: path.join(app.getPath('documents'), String(name).replace(/[\\/:*?"<>|]/g, '_')),
+      filters: [{ name: 'Lumina backup', extensions: ['json'] }],
+    });
+    if (r.canceled || !r.filePath) return '';
+    await fsp.writeFile(r.filePath, String(text));
+    return r.filePath;
+  });
   ipcMain.handle('anilist:logout', async () => {
     await session.fromPartition('persist:anilist').clearStorageData();
   });
@@ -399,6 +514,12 @@ function registerIpc() {
   ipcMain.handle('ext:install', async (_e, meta: ExtMeta) => {
     if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
     const code = await readText(meta.script);
+    if (meta.sha256) {
+      const got = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+      if (got !== meta.sha256.toLowerCase()) {
+        throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
+      }
+    }
     await fsp.mkdir(extDir(), { recursive: true });
     await fsp.writeFile(path.join(extDir(), `${meta.id}.js`), code);
     store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
@@ -431,13 +552,14 @@ function registerIpc() {
     const task: DownloadTask = {
       id: crypto.randomUUID(),
       mediaId: req.mediaId,
+      mediaType: req.mediaType ?? (req.pages ? 'manga' : 'anime'),
       title: req.title,
       episode: req.episode,
       episodeTitle: req.episodeTitle,
       cover: req.cover,
       audio: req.audio,
       totalEpisodes: req.totalEpisodes,
-      kind: req.stream.type,
+      kind: req.pages ? 'images' : (req.stream?.type ?? 'mp4'),
       status: 'queued',
       progress: 0,
       bytes: 0,
@@ -446,7 +568,7 @@ function registerIpc() {
     };
     store.downloads = [task, ...downloads()];
     saveStore();
-    void runDownload(task, req.stream);
+    void runDownload(task, req);
     return task;
   });
   ipcMain.handle('dl:cancel', (_e, id: string) => {
@@ -469,13 +591,22 @@ function registerIpc() {
 }
 
 // ───────────────────────── Window ─────────────────────────
+type WindowEffect = 'none' | 'acrylic' | 'mica';
+function windowEffectOptions(effect: WindowEffect): Electron.BrowserWindowConstructorOptions {
+  if (effect === 'none') return {};
+  if (process.platform === 'win32') return { backgroundMaterial: effect, backgroundColor: '#00000000' };
+  if (process.platform === 'darwin') return { vibrancy: 'under-window', visualEffectState: 'active', backgroundColor: '#00000000' };
+  return { transparent: true, backgroundColor: '#00000000' };
+}
+
 function createWindow() {
+  const effect: WindowEffect = ['acrylic', 'mica'].includes(store.settings?.windowEffect) ? store.settings.windowEffect : 'none';
   win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1000,
     minHeight: 640,
-    backgroundColor: '#07060f',
+    backgroundColor: '#09080f',
     title: 'Lumina',
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: '#00000000', symbolColor: '#f4f2ff', height: 44 },
@@ -485,7 +616,9 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      additionalArguments: [`--lumina-effect=${effect}`],
     },
+    ...windowEffectOptions(effect),
   });
   win.once('ready-to-show', () => win?.show());
   win.webContents.setWindowOpenHandler(({ url }) => {

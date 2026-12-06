@@ -1,5 +1,6 @@
 // Lumina extension: Jellyfin (your own media server).
-// Extensions export search / getEpisodes / getStreams. ctx = { audio: 'sub' | 'dub', settings }.
+// API: getPopular(page) / getLatest(page) / search(query, page, filters) / getDetails(id) / getEpisodes(id) / getStreams(id).
+// The host always passes ctx = { audio: 'sub' | 'dub', settings } as the last argument.
 
 module.exports = {
   settings: [
@@ -7,16 +8,32 @@ module.exports = {
     { key: 'apiKey', label: 'API key (Dashboard → API Keys)', type: 'password' },
   ],
 
-  async search(query, ctx) {
+  async search(query, page, filters, ctx) {
+    return list(ctx, page, `searchTerm=${encodeURIComponent(query)}&SortBy=SortName`);
+  },
+
+  async getPopular(page, ctx) {
+    return list(ctx, page, 'SortBy=PlayCount,SortName&SortOrder=Descending');
+  },
+
+  async getLatest(page, ctx) {
+    return list(ctx, page, 'SortBy=DateLastContentAdded,DateCreated&SortOrder=Descending');
+  },
+
+  async getDetails(id, ctx) {
     const { base, key } = cfg(ctx);
     const userId = await getUserId(ctx);
-    const r = await jf(ctx, `/Users/${userId}/Items?searchTerm=${encodeURIComponent(query)}&IncludeItemTypes=Series,Movie&Recursive=true&Limit=40&Fields=ProductionYear`);
-    return r.Items.map((i) => ({
+    const i = await jf(ctx, `/Users/${userId}/Items/${id}`);
+    return {
       id: i.Id,
       title: i.Name,
-      year: i.ProductionYear,
-      cover: `${base}/Items/${i.Id}/Images/Primary?maxHeight=300&api_key=${key}`,
-    }));
+      cover: `${base}/Items/${i.Id}/Images/Primary?maxHeight=600&api_key=${key}`,
+      banner: (i.BackdropImageTags || []).length ? `${base}/Items/${i.Id}/Images/Backdrop?maxWidth=1600&api_key=${key}` : undefined,
+      description: i.Overview,
+      genres: i.Genres,
+      studios: (i.Studios || []).map((s) => s.Name),
+      status: i.Status,
+    };
   },
 
   async getEpisodes(id, ctx) {
@@ -66,6 +83,23 @@ module.exports = {
     ];
   },
 };
+
+const PAGE = 40;
+async function list(ctx, page, query) {
+  const { base, key } = cfg(ctx);
+  const userId = await getUserId(ctx);
+  const start = ((page || 1) - 1) * PAGE;
+  const r = await jf(ctx, `/Users/${userId}/Items?${query}&IncludeItemTypes=Series,Movie&Recursive=true&StartIndex=${start}&Limit=${PAGE}&Fields=ProductionYear`);
+  return {
+    items: r.Items.map((i) => ({
+      id: i.Id,
+      title: i.Name,
+      year: i.ProductionYear,
+      cover: `${base}/Items/${i.Id}/Images/Primary?maxHeight=300&api_key=${key}`,
+    })),
+    hasNextPage: start + r.Items.length < (r.TotalRecordCount || 0),
+  };
+}
 
 function cfg(ctx) {
   const base = String(ctx.settings.server || '').replace(/\/+$/, '');

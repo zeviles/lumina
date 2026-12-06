@@ -1,19 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
-import { getState, setState, useAppState } from '../state';
-import { loadSubtitle, playableUrl, sortStreams, sourceStreams } from '../lib/extensions';
-import { syncEpisodeWatched } from '../lib/anilist';
+import { addHistory, getState, setState, updateSettings, useAppState } from '../state';
+import { loadSubtitle, playableUrl, sortStreams, sourceStreams, vttBlobUrl } from '../lib/extensions';
+import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx, formatTime } from '../lib/util';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
-import { IBack, ICC, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IVolume, IX } from '../components/icons';
+import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IVolume } from '../components/icons';
 
 interface SubTrack {
   label: string;
   lang?: string;
   src: string;
+}
+
+interface SkipRange {
+  type: 'op' | 'ed';
+  start: number;
+  end: number;
+}
+
+const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5];
+type Fit = 'contain' | 'cover' | 'fill';
+const FIT_LABEL: Record<Fit, string> = { contain: 'Fit', cover: 'Zoom', fill: 'Stretch' };
+
+/** AniSkip opening / ending timestamps (https://aniskip.com). */
+async function fetchSkipTimes(malId: number, episode: number, length: number): Promise<SkipRange[]> {
+  const url = `https://api.aniskip.com/v2/skip-times/${malId}/${episode}?types[]=op&types[]=ed&types[]=mixed-op&types[]=mixed-ed&episodeLength=${Math.round(length)}`;
+  const res = await fetch(await playableUrl(url));
+  if (!res.ok) return [];
+  const j = await res.json();
+  return (j.results ?? []).map((r: any) => ({
+    type: String(r.skipType).includes('ed') ? 'ed' : 'op',
+    start: r.interval.startTime,
+    end: r.interval.endTime,
+  }));
 }
 
 export function Player(props: PlayerProps) {
@@ -28,6 +51,8 @@ export function Player(props: PlayerProps) {
   const totalEpisodes = online ? props.totalEpisodes : props.task.totalEpisodes;
   const epNumber = online ? ep!.number : props.task.episode;
   const epTitle = online ? ep!.title : props.task.episodeTitle;
+  const malId = online ? props.malId : null;
+  const cover = online ? props.cover : props.task.cover;
   const queueIdx = online ? -1 : props.queue.findIndex((t) => t.id === props.task.id);
   const hasPrev = online ? props.index > 0 : queueIdx > 0;
   const hasNext = online ? props.index < props.episodes.length - 1 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
@@ -53,6 +78,20 @@ export function Player(props: PlayerProps) {
   const [activeSub, setActiveSub] = useState(-1);
   const [showControls, setShowControls] = useState(true);
   const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed'>('none');
+  const [fit, setFit] = useState<Fit>('contain');
+  const [subDelay, setSubDelay] = useState(0);
+  const [skips, setSkips] = useState<SkipRange[]>([]);
+  const [brightness, setBrightness] = useState(1);
+  const [gesture, setGesture] = useState<{ kind: 'vol' | 'bright'; value: number } | null>(null);
+  const subScale = useAppState((s) => s.settings.subScale);
+  const autoSkip = useAppState((s) => s.settings.autoSkipIntro);
+  const scrubOn = useAppState((s) => s.settings.scrubPreview);
+  const skippedRef = useRef(new Set<number>());
+  const prefetched = useRef(false);
+  const subFileRef = useRef<HTMLInputElement>(null);
+  const srcInfo = useRef<{ src: string; isHls: boolean } | null>(null);
+  const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
+  const drag = useRef<{ x: number; y: number; base: number; kind: 'vol' | 'bright' | null; moved: boolean } | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const hideTimer = useRef<number | undefined>(undefined);
   const pointerType = useRef('mouse');
@@ -83,9 +122,26 @@ export function Player(props: PlayerProps) {
     [props, queueIdx, savePosition],
   );
 
+  useEffect(() => {
+    addHistory({
+      mediaId,
+      kind: 'anime',
+      title,
+      cover,
+      number: epNumber,
+      label: epTitle,
+      extId: online ? props.extId : undefined,
+      itemId: online ? props.itemId : undefined,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaId, epNumber]);
+
   // 1) Find streams for the episode (online), again when Sub/Dub changes.
   useEffect(() => {
     syncedRef.current = false;
+    prefetched.current = false;
+    skippedRef.current = new Set();
+    setSkips([]);
     if (props.kind !== 'online') return;
     let alive = true;
     setStreams(null);
@@ -149,6 +205,7 @@ export function Player(props: PlayerProps) {
       const english = subList.findIndex((s) => /^en/i.test(s.lang ?? '') || /english/i.test(s.label));
       setActiveSub(subList.length ? (english >= 0 ? english : 0) : -1);
 
+      srcInfo.current = { src, isHls };
       if (isHls && Hls.isSupported()) {
         hls = new Hls({ loader: FetchLoader as any, maxBufferLength: 60 });
         hls.on(Hls.Events.ERROR, (_e, data) => {
@@ -180,38 +237,52 @@ export function Player(props: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
 
-  // Subtitles: the browser only parses the track; we draw the text ourselves (cleaner, and it can
-  // move above the control bar without leaving ghost copies behind).
+  // Subtitles: the browser only parses the track; we draw the text ourselves (cleaner, it can move above
+  // the control bar, and it supports a delay offset).
   const [cueText, setCueText] = useState('');
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
     setCueText('');
-    let track: TextTrack | null = null;
-    const onCue = () => {
-      const cues = track?.activeCues;
-      const text = cues ? Array.from(cues).map((c) => (c as VTTCue).text).join('\n') : '';
-      setCueText(text.replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, ''));
-    };
-    const apply = () => {
+    let raf = 0;
+    let last = '';
+    const tick = () => {
+      raf = requestAnimationFrame(tick);
+      const track = activeSub >= 0 ? v.textTracks[activeSub] : null;
       for (let i = 0; i < v.textTracks.length; i++) {
-        const t = v.textTracks[i];
-        t.mode = i === activeSub ? 'hidden' : 'disabled';
-        if (i === activeSub && t !== track) {
-          track?.removeEventListener('cuechange', onCue);
-          track = t;
-          t.addEventListener('cuechange', onCue);
-          onCue();
+        const want = i === activeSub ? 'hidden' : 'disabled';
+        if (v.textTracks[i].mode !== want) v.textTracks[i].mode = want;
+      }
+      const cues = track?.cues;
+      let text = '';
+      if (cues) {
+        const t = v.currentTime - subDelay;
+        const parts: string[] = [];
+        for (let i = 0; i < cues.length; i++) {
+          const c = cues[i] as VTTCue;
+          if (c.startTime <= t && c.endTime > t) parts.push(c.text);
         }
+        text = parts.join('\n').replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, '');
+      }
+      if (text !== last) {
+        last = text;
+        setCueText(text);
       }
     };
-    apply();
-    const timer = setTimeout(apply, 300);
-    return () => {
-      clearTimeout(timer);
-      track?.removeEventListener('cuechange', onCue);
-    };
-  }, [activeSub, subs]);
+    tick();
+    return () => cancelAnimationFrame(raf);
+  }, [activeSub, subs, subDelay]);
+
+  const loadSubFile = async (f: File) => {
+    try {
+      const src = vttBlobUrl(await f.text());
+      setSubs((prev) => [...prev, { label: f.name.replace(/\.[^.]+$/, ''), src }]);
+      setActiveSub(subs.length);
+      toast(`Loaded subtitles: ${f.name}`, 'success');
+    } catch (e: any) {
+      toast(`Couldn't read that subtitle file: ${e.message}`, 'error');
+    }
+  };
 
   useEffect(() => {
     const v = videoRef.current;
@@ -228,6 +299,9 @@ export function Player(props: PlayerProps) {
   const onLoadedMetadata = () => {
     const v = videoRef.current!;
     setDuration(v.duration);
+    if (malId && !skips.length) {
+      fetchSkipTimes(malId, Math.floor(epNumber), v.duration).then(setSkips, () => setSkips([]));
+    }
     if (pendingSeek.current != null) {
       v.currentTime = pendingSeek.current;
       pendingSeek.current = null;
@@ -249,11 +323,23 @@ export function Player(props: PlayerProps) {
       savePosition();
     }
     const s = getState();
+    // Intro / outro skipping
+    const sk = skips.findIndex((r) => v.currentTime >= r.start && v.currentTime < r.end - 1);
+    if (sk >= 0 && s.settings.autoSkipIntro && !skippedRef.current.has(sk)) {
+      skippedRef.current.add(sk);
+      v.currentTime = skips[sk].end;
+      toast(skips[sk].type === 'op' ? 'Skipped intro' : 'Skipped outro');
+    }
+    // Resolve the next episode's streams ahead of time.
+    if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {
+      prefetched.current = true;
+      void sourceStreams(props.extId, props.episodes[props.index + 1].id, audio).catch(() => {});
+    }
     if (!syncedRef.current && v.duration > 0 && v.currentTime / v.duration >= s.settings.syncThreshold) {
       syncedRef.current = true;
-      if (s.auth && s.settings.autoSync) {
-        syncEpisodeWatched(mediaId, epNumber, totalEpisodes)
-          .then((r) => r && toast(`AniList updated: episode ${epNumber}${r.status === 'COMPLETED' ? ' (completed!)' : ''}`, 'success'))
+      if (s.auth && s.settings.autoSync && mediaId > 0) {
+        syncProgress(mediaId, epNumber, totalEpisodes)
+          .then((r) => r && toast(`AniList updated: episode ${epNumber}${r.status === 'COMPLETED' ? ' (completed!)' : ''}${r.pending ? ' (will sync when online)' : ''}`, 'success'))
           .catch((e) => toast(`AniList sync failed: ${e.message}`, 'error'));
       }
     }
@@ -322,8 +408,31 @@ export function Player(props: PlayerProps) {
         case 'm':
           setMuted((x) => !x);
           break;
-        case 's':
-          seek(v.currentTime + 85);
+        case 's': {
+          const r = skips.find((x) => v.currentTime >= x.start && v.currentTime < x.end);
+          seek(r ? r.end : v.currentTime + 85);
+          break;
+        }
+        case ',':
+          if (v.paused) seek(v.currentTime - 1 / 24);
+          break;
+        case '.':
+          if (v.paused) seek(v.currentTime + 1 / 24);
+          break;
+        case '[':
+          setRate((r) => SPEEDS[Math.max(0, SPEEDS.indexOf(r) - 1)] ?? 1);
+          break;
+        case ']':
+          setRate((r) => SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(r) + 1)] ?? 1);
+          break;
+        case 'z':
+          setSubDelay((d) => Math.round((d - 0.1) * 10) / 10);
+          break;
+        case 'x':
+          setSubDelay((d) => Math.round((d + 0.1) * 10) / 10);
+          break;
+        case 'a':
+          setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain'));
           break;
         case 'n':
           if (hasNext) goTo(1);
@@ -355,9 +464,46 @@ export function Player(props: PlayerProps) {
     }, 2800);
   };
 
-  // Touch: tap shows/hides controls, double-tap left/right seeks 10s.
+  // Touch: tap shows/hides controls, double-tap left/right seeks 10s,
+  // vertical swipe on the left half = brightness, right half = volume.
+  const onVideoDown = (e: React.PointerEvent<HTMLVideoElement>) => {
+    pointerType.current = e.pointerType;
+    if (e.pointerType === 'mouse') return;
+    const r = e.currentTarget.getBoundingClientRect();
+    const left = e.clientX < r.left + r.width / 2;
+    drag.current = { x: e.clientX, y: e.clientY, base: left ? brightness : volume, kind: null, moved: false };
+    (drag.current as any).left = left;
+  };
+  const onVideoMove = (e: React.PointerEvent<HTMLVideoElement>) => {
+    const d = drag.current;
+    if (!d || e.pointerType === 'mouse') return;
+    const dx = e.clientX - d.x;
+    const dy = e.clientY - d.y;
+    if (!d.kind) {
+      if (Math.abs(dy) < 14 || Math.abs(dy) < Math.abs(dx)) return;
+      d.kind = (d as any).left ? 'bright' : 'vol';
+    }
+    d.moved = true;
+    const h = e.currentTarget.getBoundingClientRect().height;
+    if (d.kind === 'vol') {
+      const v = Math.max(0, Math.min(1, d.base - (dy / h) * 1.3));
+      setVolume(v);
+      setMuted(false);
+      setGesture({ kind: 'vol', value: v });
+    } else {
+      const v = Math.max(0.25, Math.min(1.5, d.base - (dy / h) * 1.5));
+      setBrightness(v);
+      setGesture({ kind: 'bright', value: v });
+    }
+  };
   const onVideoTap = (e: React.PointerEvent<HTMLVideoElement>) => {
     if (e.pointerType === 'mouse') return;
+    const d = drag.current;
+    drag.current = null;
+    if (d?.moved) {
+      setTimeout(() => setGesture(null), 500);
+      return;
+    }
     const now = Date.now();
     if (now - lastTap.current < 300) {
       clearTimeout(tapTimer.current);
@@ -376,6 +522,19 @@ export function Player(props: PlayerProps) {
       } else poke();
     }, 260);
   };
+  const onWheel = (e: React.WheelEvent) => {
+    if ((e.target as HTMLElement).closest('.player-bottom, .menu')) return;
+    setVolume((v) => Math.max(0, Math.min(1, v + (e.deltaY < 0 ? 0.05 : -0.05))));
+    setMuted(false);
+    setGesture({ kind: 'vol', value: Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05))) });
+    poke();
+  };
+  useEffect(() => {
+    if (!gesture || drag.current) return;
+    const t = setTimeout(() => setGesture(null), 700);
+    return () => clearTimeout(t);
+  }, [gesture]);
+  const activeSkip = skips.find((r) => time >= r.start && time < r.end - 1);
   useEffect(() => {
     if (!seekFlash) return;
     const t = setTimeout(() => setSeekFlash(null), 600);
@@ -396,12 +555,17 @@ export function Player(props: PlayerProps) {
       className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading')}
       onMouseMove={poke}
       onMouseLeave={() => playing && setShowControls(false)}
+      onWheel={onWheel}
+      style={{ ['--sub-scale' as any]: subScale }}
     >
       <video
         ref={videoRef}
         crossOrigin="anonymous"
-        onPointerDown={(e) => (pointerType.current = e.pointerType)}
+        style={{ objectFit: fit, filter: brightness !== 1 ? `brightness(${brightness})` : undefined }}
+        onPointerDown={onVideoDown}
+        onPointerMove={onVideoMove}
         onPointerUp={onVideoTap}
+        onPointerCancel={() => (drag.current = null)}
         onClick={() => pointerType.current === 'mouse' && togglePlay()}
         onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
@@ -446,6 +610,19 @@ export function Player(props: PlayerProps) {
       )}
 
       {cueText && activeSub >= 0 && <div className={cx('subs-overlay', (showControls || !playing) && 'lift')}>{cueText}</div>}
+      {gesture && (
+        <div className="gesture-hud glass strong">
+          {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}
+          <div className="gesture-bar">
+            <span style={{ width: `${Math.round((gesture.kind === 'vol' ? gesture.value : (gesture.value - 0.25) / 1.25) * 100)}%` }} />
+          </div>
+        </div>
+      )}
+      {activeSkip && !autoSkip && (
+        <button className="skip-chip btn primary" onClick={() => seek(activeSkip.end)}>
+          <ISkip size={16} /> {activeSkip.type === 'op' ? 'Skip intro' : 'Skip outro'}
+        </button>
+      )}
       {seekFlash && <div className={cx('seek-flash', seekFlash.dir < 0 ? 'left' : 'right')}>{seekFlash.dir < 0 ? '« 10s' : '10s »'}</div>}
       <div className="touch-center">
         <button className="icon-btn" onClick={() => goTo(-1)} disabled={!hasPrev} aria-label="Previous episode">
@@ -475,9 +652,22 @@ export function Player(props: PlayerProps) {
       </div>
 
       <div className="player-bottom glass strong" onClick={(e) => e.stopPropagation()}>
-        <div className="seek">
+        <div
+          className="seek"
+          onPointerMove={(e) => {
+            if (!duration) return;
+            const r = e.currentTarget.getBoundingClientRect();
+            const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+            setHover({ x: e.clientX - r.left, t: f * duration });
+          }}
+          onPointerLeave={() => setHover(null)}
+        >
           <div className="seek-buf" style={{ width: `${bufPct}%` }} />
           <div className="seek-fill" style={{ width: `${pct}%` }} />
+          {skips.map((r, i) => (
+            <div key={i} className="seek-skip" style={{ left: `${(r.start / (duration || 1)) * 100}%`, width: `${((r.end - r.start) / (duration || 1)) * 100}%` }} />
+          ))}
+          {hover && <ScrubPreview info={srcInfo.current} t={hover.t} x={hover.x} enabled={scrubOn} />}
           <input
             type="range"
             min={0}
@@ -508,8 +698,13 @@ export function Player(props: PlayerProps) {
             {formatTime(time)} / {formatTime(duration)}
           </span>
           <div className="spacer" />
-          <button className="btn sm glass" onClick={() => seek(time + 85)} title="Skip 85 seconds (S)">
-            <ISkip size={16} /> Skip OP
+          {!skips.length && (
+            <button className="btn sm glass" onClick={() => seek(time + 85)} title="Skip 85 seconds (S)">
+              <ISkip size={16} /> +85s
+            </button>
+          )}
+          <button className="btn sm glass" onClick={() => setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain'))} title="Aspect ratio (A)">
+            <IFrame size={16} /> {FIT_LABEL[fit]}
           </button>
           <div className="menu-wrap">
             <button className={cx('icon-btn', activeSub >= 0 && 'active')} onClick={() => setMenu(menu === 'subs' ? 'none' : 'subs')} title="Subtitles">
@@ -524,6 +719,19 @@ export function Player(props: PlayerProps) {
                   </button>
                 ))}
                 {!subs.length && <span className="muted small">No subtitle tracks</span>}
+                <button onClick={() => subFileRef.current?.click()}>Load file… (SRT / VTT / ASS)</button>
+                <div className="menu-row">
+                  <span>Delay</span>
+                  <button onClick={() => setSubDelay((d) => Math.round((d - 0.1) * 10) / 10)} title="Z">−</button>
+                  <b>{subDelay.toFixed(1)}s</b>
+                  <button onClick={() => setSubDelay((d) => Math.round((d + 0.1) * 10) / 10)} title="X">+</button>
+                </div>
+                <div className="menu-row">
+                  <span>Size</span>
+                  <button onClick={() => updateSettings({ subScale: Math.max(0.6, Math.round((subScale - 0.1) * 10) / 10) })}>−</button>
+                  <b>{Math.round(subScale * 100)}%</b>
+                  <button onClick={() => updateSettings({ subScale: Math.min(2, Math.round((subScale + 0.1) * 10) / 10) })}>+</button>
+                </div>
               </div>
             )}
           </div>
@@ -557,7 +765,7 @@ export function Player(props: PlayerProps) {
             </button>
             {menu === 'speed' && (
               <div className="menu glass strong">
-                {[0.5, 0.75, 1, 1.25, 1.5, 2].map((r) => (
+                {SPEEDS.map((r) => (
                   <button key={r} className={cx(rate === r && 'on')} onClick={() => (setRate(r), setMenu('none'))}>
                     {r}×
                   </button>
@@ -565,11 +773,72 @@ export function Player(props: PlayerProps) {
               </div>
             )}
           </div>
+          <input
+            ref={subFileRef}
+            type="file"
+            accept=".srt,.vtt,.ass,.ssa,text/vtt"
+            hidden
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              e.target.value = '';
+              if (f) void loadSubFile(f);
+              setMenu('none');
+            }}
+          />
           <button className="icon-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
             <IFull size={20} />
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Thumbnail above the seek bar: a second, muted, low-quality copy of the video seeked to the hovered time. */
+function ScrubPreview({ info, t, x, enabled }: { info: { src: string; isHls: boolean } | null; t: number; x: number; enabled: boolean }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  const busy = useRef(false);
+  const want = useRef(t);
+  want.current = t;
+  useEffect(() => {
+    const v = ref.current;
+    if (!v || !info || !enabled) return;
+    let hls: Hls | null = null;
+    if (info.isHls && Hls.isSupported()) {
+      hls = new Hls({ loader: FetchLoader as any, startLevel: 0, capLevelToPlayerSize: true, maxBufferLength: 4, maxMaxBufferLength: 8 });
+      hls.loadSource(info.src);
+      hls.attachMedia(v);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (hls) hls.currentLevel = 0;
+      });
+    } else v.src = info.src;
+    const onSeeked = () => {
+      busy.current = false;
+      if (Math.abs(v.currentTime - want.current) > 2) seekTo();
+    };
+    const seekTo = () => {
+      if (busy.current || v.readyState < 1) return;
+      busy.current = true;
+      v.currentTime = want.current;
+    };
+    v.addEventListener('seeked', onSeeked);
+    v.addEventListener('loadedmetadata', seekTo);
+    (v as any).__seek = seekTo;
+    return () => {
+      v.removeEventListener('seeked', onSeeked);
+      v.removeEventListener('loadedmetadata', seekTo);
+      hls?.destroy();
+      v.removeAttribute('src');
+      v.load();
+    };
+  }, [info, enabled]);
+  useEffect(() => {
+    (ref.current as any)?.__seek?.();
+  }, [t]);
+  return (
+    <div className="scrub-preview" style={{ left: x }}>
+      {enabled && info && <video ref={ref} muted playsInline preload="metadata" crossOrigin="anonymous" />}
+      <span>{formatTime(t)}</span>
     </div>
   );
 }

@@ -1,11 +1,18 @@
 import { useSyncExternalStore } from 'react';
-import type { DownloadTask, ExtEpisode } from './types';
+import type { DownloadTask, ExtChapter, ExtEpisode } from './types';
 
 export type Route =
   | { name: 'home' }
   | { name: 'search'; q?: string; genre?: string }
   | { name: 'library' }
+  /** An AniList title (anime or manga). */
   | { name: 'anime'; id: number }
+  | { name: 'browse' }
+  | { name: 'source'; extId: string; q?: string }
+  /** A title on a source, opened from source browsing. */
+  | { name: 'sourceItem'; extId: string; itemId: string; title?: string; cover?: string }
+  | { name: 'updates' }
+  | { name: 'history' }
   | { name: 'extensions' }
   | { name: 'downloads' }
   | { name: 'settings' };
@@ -14,17 +21,34 @@ export type PlayerProps =
   | {
       kind: 'online';
       mediaId: number;
+      malId?: number | null;
       title: string;
       cover?: string;
       totalEpisodes?: number | null;
       extId: string;
+      itemId?: string;
       episodes: ExtEpisode[];
+      index: number;
+    }
+  | { kind: 'offline'; task: DownloadTask; queue: DownloadTask[] };
+
+export type ReaderProps =
+  | {
+      kind: 'online';
+      mediaId: number;
+      title: string;
+      cover?: string;
+      totalChapters?: number | null;
+      extId: string;
+      itemId?: string;
+      chapters: ExtChapter[];
       index: number;
     }
   | { kind: 'offline'; task: DownloadTask; queue: DownloadTask[] };
 
 let stack: Route[] = [{ name: 'home' }];
 let player: PlayerProps | null = null;
+let reader: ReaderProps | null = null;
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
@@ -47,11 +71,23 @@ export function closePlayer() {
   player = null;
   emit();
 }
+export function openReader(p: ReaderProps) {
+  reader = p;
+  emit();
+}
+export function closeReader() {
+  reader = null;
+  emit();
+}
 
-/** Android back button: close the player, else go back. Returns false when there is nowhere to go. */
+/** Android back button: close the player/reader, else go back. Returns false when there is nowhere to go. */
 export function handleBack(): boolean {
   if (player) {
     closePlayer();
+    return true;
+  }
+  if (reader) {
+    closeReader();
     return true;
   }
   if (stack.length > 1) {
@@ -64,3 +100,4 @@ export function handleBack(): boolean {
 export const useRoute = () => useSyncExternalStore(subscribe, () => stack[stack.length - 1]);
 export const useCanGoBack = () => useSyncExternalStore(subscribe, () => stack.length > 1);
 export const usePlayer = () => useSyncExternalStore(subscribe, () => player);
+export const useReader = () => useSyncExternalStore(subscribe, () => reader);

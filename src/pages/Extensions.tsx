@@ -1,47 +1,45 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { compareVersions } from '../lib/extensions';
+import { useEffect, useMemo, useState } from 'react';
+import { clearExtLog, compareVersions, useExtLog } from '../lib/extensions';
+import { availableMap, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
+import { setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { getState, setState, updateSettings, useAppState } from '../state';
-import type { ExtMeta, ExtSettingField, RepoResult } from '../types';
+import { getState, setState, useAppState } from '../state';
+import type { ContentType, ExtMeta, ExtSettingField, RepoResult } from '../types';
 import { Modal, Segmented, Spinner, Toggle } from '../components/ui';
-import { IPlus, IPuzzle, IRefresh, ISettings, IShield, ITrash } from '../components/icons';
+import { IExternal, IPlus, IPuzzle, IRefresh, ISettings, IShield, ITrash, IWarn } from '../components/icons';
 
 type Tab = 'installed' | 'available' | 'repos';
+type TypeFilter = 'all' | 'anime' | 'manga';
 
-const repoLabel = (url: string) => (url === 'builtin:sample-repo' ? 'Built-in sample repository' : url);
+const BUILTIN = 'builtin:sample-repo';
+const repoLabel = (url: string) => (url === BUILTIN ? 'Built-in sample repository' : url);
+const TYPE_LABEL: Record<ContentType, string> = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' };
 
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
+  const disabled = useAppState((s) => s.disabledExts);
   const repos = useAppState((s) => s.repos);
   const showAdult = useAppState((s) => s.settings.showAdult);
-  const [repoData, setRepoData] = useState<RepoResult[] | null>(null);
-  const [loading, setLoading] = useState(false);
+  const repoData = useRepoData();
+  const loading = useReposLoading();
   const [tab, setTab] = useState<Tab>(Object.keys(installed).length ? 'installed' : 'available');
+  const [type, setType] = useState<TypeFilter>('all');
   const [q, setQ] = useState('');
   const [lang, setLang] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [settingsFor, setSettingsFor] = useState<ExtMeta | null>(null);
+  const [logFor, setLogFor] = useState<ExtMeta | null>(null);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      setRepoData(await window.lumina.repos.fetch(getState().repos));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
   useEffect(() => {
-    void refresh();
-  }, [refresh, repos]);
+    void refreshRepos();
+  }, [repos]);
 
-  const available = useMemo(() => {
-    const map = new Map<string, ExtMeta>();
-    for (const r of repoData ?? []) for (const e of r.extensions) if (!map.has(e.id)) map.set(e.id, e);
-    return map;
-  }, [repoData]);
-
-  const langs = useMemo(() => [...new Set([...available.values(), ...Object.values(installed)].map((e) => e.lang))].sort(), [available, installed]);
+  const available = useMemo(() => availableMap(repoData), [repoData]);
+  const langs = useMemo(
+    () => [...new Set([...available.values(), ...Object.values(installed)].map((e) => e.lang))].sort(),
+    [available, installed],
+  );
 
   const install = async (meta: ExtMeta, verb = 'Installed') => {
     setBusy(meta.id);
@@ -49,7 +47,7 @@ export function Extensions() {
       setState('installed', await window.lumina.ext.install(meta), false);
       toast(`${verb} ${meta.name}`, 'success');
     } catch (e: any) {
-      toast(`Couldn't install ${meta.name}: ${e.message}`, 'error');
+      toast(`Couldn't install ${meta.name}: ${String(e.message).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error');
     } finally {
       setBusy(null);
     }
@@ -58,6 +56,7 @@ export function Extensions() {
     setBusy(meta.id);
     try {
       setState('installed', await window.lumina.ext.uninstall(meta.id), false);
+      setState('disabledExts', getState().disabledExts.filter((x) => x !== meta.id));
       toast(`Uninstalled ${meta.name}`);
     } catch (e: any) {
       toast(e.message, 'error');
@@ -65,9 +64,13 @@ export function Extensions() {
       setBusy(null);
     }
   };
+  const setEnabled = (id: string, on: boolean) =>
+    setState('disabledExts', on ? disabled.filter((x) => x !== id) : [...new Set([...disabled, id])]);
 
   const filterFn = (e: ExtMeta) =>
-    (!lang || e.lang === lang) && (!q.trim() || e.name.toLowerCase().includes(q.trim().toLowerCase()));
+    (!lang || e.lang === lang) &&
+    (type === 'all' || (e.type ?? 'anime') === type || e.type === 'multi') &&
+    (!q.trim() || e.name.toLowerCase().includes(q.trim().toLowerCase()));
 
   const list =
     tab === 'installed'
@@ -83,30 +86,39 @@ export function Extensions() {
 
   const renderItem = (e: ExtMeta) => {
     const remote = available.get(e.id);
-    const hasUpdate = !!installed[e.id] && !!remote && compareVersions(remote.version, installed[e.id].version) > 0;
+    const isInstalled = !!installed[e.id];
+    const hasUpdate = isInstalled && !!remote && compareVersions(remote.version, installed[e.id].version) > 0;
+    const off = isInstalled && disabled.includes(e.id);
     return (
-      <div key={e.id} className="ext-item glass">
+      <div key={e.id} className={cx('ext-item glass', off && 'off')}>
         {e.icon ? <img className="ext-icon" src={e.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
         <div className="ext-body">
           <div className="ext-name">
             {e.name}
+            <span className={cx('chip inline type', e.type ?? 'anime')}>{TYPE_LABEL[e.type ?? 'anime']}</span>
             {e.nsfw && <span className="chip adult inline">18+</span>}
+            {off && <span className="chip inline">Disabled</span>}
           </div>
           <div className="muted small">
-            v{e.version} · {e.lang.toUpperCase()} · {e.repoName ?? repoLabel(e.repo)}
+            v{e.version} · {e.lang.toUpperCase()} · from {e.repoName ?? repoLabel(e.repo)}
+            {e.sha256 ? ' · verified checksum' : ''}
           </div>
           {e.description && <div className="ext-desc small">{e.description}</div>}
         </div>
         <div className="ext-actions">
           {busy === e.id ? (
             <Spinner size={20} />
-          ) : installed[e.id] ? (
+          ) : isInstalled ? (
             <>
               {hasUpdate && (
                 <button className="btn sm primary" onClick={() => install(remote!, 'Updated')}>
                   Update to v{remote!.version}
                 </button>
               )}
+              <Toggle checked={!off} onChange={(v) => setEnabled(e.id, v)} label={off ? 'Enable' : 'Disable'} />
+              <button className="icon-btn" title="Error log" onClick={() => setLogFor(e)}>
+                <IWarn size={18} />
+              </button>
               <button className="icon-btn" title="Extension settings" onClick={() => setSettingsFor(e)}>
                 <ISettings size={18} />
               </button>
@@ -139,7 +151,7 @@ export function Extensions() {
               Update all ({updates.length})
             </button>
           )}
-          <button className="icon-btn glass" onClick={refresh} title="Refresh repositories">
+          <button className="icon-btn glass" onClick={() => refreshRepos(true)} title="Check repositories for updates">
             {loading ? <Spinner size={18} /> : <IRefresh size={18} />}
           </button>
         </div>
@@ -157,6 +169,16 @@ export function Extensions() {
         />
         {tab !== 'repos' && (
           <>
+            <Segmented<TypeFilter>
+              size="sm"
+              value={type}
+              onChange={setType}
+              options={[
+                { value: 'all', label: 'All' },
+                { value: 'anime', label: 'Anime' },
+                { value: 'manga', label: 'Manga' },
+              ]}
+            />
             <input className="input glass" placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
             <select className="input glass" value={lang} onChange={(e) => setLang(e.target.value)}>
               <option value="">All languages</option>
@@ -174,10 +196,19 @@ export function Extensions() {
         <Repos data={repoData} />
       ) : (
         <>
+          {tab === 'available' && repoData?.some((r) => r.error) && (
+            <div className="warn-box glass small">
+              <IWarn size={16} /> Some repositories couldn’t be loaded. See the Repositories tab for details.
+            </div>
+          )}
           <h3 className="group-head">
             General <span className="count">{general.length}</span>
           </h3>
-          {general.length ? <div className="ext-list">{general.map(renderItem)}</div> : <div className="muted pad">None.</div>}
+          {general.length ? (
+            <div className="ext-list">{general.map(renderItem)}</div>
+          ) : (
+            <div className="muted pad">{tab === 'available' && !loading ? 'Nothing new to install from your repositories.' : 'None.'}</div>
+          )}
 
           <h3 className="group-head">
             <IShield size={16} /> 18+ <span className="count">{adult.length}</span>
@@ -190,13 +221,14 @@ export function Extensions() {
                 <b>{adult.length ? `${adult.length} 18+ extension${adult.length > 1 ? 's' : ''} hidden` : '18+ extensions are hidden'}</b>
                 <div className="muted small">Turn on “Show 18+ content” to see and use them. You can turn it off again any time.</div>
               </div>
-              <Toggle checked={false} onChange={() => updateSettings({ showAdult: true })} label="Show 18+ content" />
+              <Toggle checked={false} onChange={() => void setShowAdult(true)} label="Show 18+ content" />
             </div>
           )}
         </>
       )}
 
       {settingsFor && <ExtSettings meta={settingsFor} onClose={() => setSettingsFor(null)} />}
+      {logFor && <ExtLog meta={logFor} onClose={() => setLogFor(null)} />}
     </div>
   );
 }
@@ -208,6 +240,7 @@ function Repos({ data }: { data: RepoResult[] | null }) {
     const u = url.trim();
     if (!u) return;
     if (repos.includes(u)) return toast('That repository is already added');
+    if (!/^(https?:\/\/|[a-zA-Z]:[\\/]|\/|\\\\|builtin:)/.test(u)) return toast('Enter a full link starting with https://, or a folder path', 'error');
     setState('repos', [...repos, u]);
     setUrl('');
     toast('Repository added', 'success');
@@ -224,7 +257,7 @@ function Repos({ data }: { data: RepoResult[] | null }) {
       >
         <input
           className="input glass"
-          placeholder="Repository URL: …/index.json, a GitHub repo link, or a local folder"
+          placeholder="Repository link: …/index.json, a GitHub repo link, or a local folder"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
         />
@@ -236,18 +269,31 @@ function Repos({ data }: { data: RepoResult[] | null }) {
         {repos.map((u) => {
           const d = data?.find((r) => r.url === u);
           return (
-            <div key={u} className="ext-item glass">
+            <div key={u} className={cx('ext-item glass', d?.error && 'has-error')}>
+              {d?.icon ? <img className="ext-icon" src={d.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
               <div className="ext-body">
                 <div className="ext-name">{d && !d.error ? d.name : repoLabel(u)}</div>
-                <div className="muted small">{repoLabel(u)}</div>
+                <div className="muted small break">
+                  {repoLabel(u)}
+                  {d?.maintainer ? ` · by ${d.maintainer}` : ''}
+                  {d?.version ? ` · v${d.version}` : ''}
+                </div>
                 {d?.error ? (
                   <div className="small err-text">{d.error}</div>
                 ) : d ? (
                   <div className="small muted">
-                    {d.extensions.length} extensions · {d.extensions.filter((e) => e.nsfw).length} marked 18+
+                    {d.extensions.length} extensions · {d.extensions.filter((e) => (e.type ?? 'anime') !== 'anime').length} manga ·{' '}
+                    {d.extensions.filter((e) => e.nsfw).length} marked 18+
                   </div>
-                ) : null}
+                ) : (
+                  <div className="small muted">Loading…</div>
+                )}
               </div>
+              {d?.website && (
+                <button className="icon-btn" title="Website" onClick={() => window.lumina.openExternal(d.website!)}>
+                  <IExternal size={18} />
+                </button>
+              )}
               <button className="icon-btn danger" title="Remove repository" onClick={() => remove(u)}>
                 <ITrash size={18} />
               </button>
@@ -256,10 +302,17 @@ function Repos({ data }: { data: RepoResult[] | null }) {
         })}
         {!repos.length && <div className="muted pad">No repositories. Add one above.</div>}
       </div>
-      <p className="muted small">
-        Extensions are code that runs on your computer in a sandbox. Only add repositories you trust. Lumina hosts no
-        content.
-      </p>
+      {!repos.includes(BUILTIN) && (
+        <button className="btn sm glass" onClick={() => setState('repos', [BUILTIN, ...repos])}>
+          Re-add the built-in sample repository
+        </button>
+      )}
+      <div className="help glass small">
+        <b>What links work?</b> Lumina repositories are an <code>index.json</code> that lists JavaScript extensions (see the
+        README for the format). Repositories made for Aniyomi, Mihon or Tachiyomi list Android APK plugins and can’t be used
+        here; Lumina tells you when a link is one of those. Extensions run in a sandbox, but only add repositories you trust.
+        Lumina hosts no content.
+      </div>
     </>
   );
 }
@@ -307,6 +360,33 @@ function ExtSettings({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) 
             <button className="btn primary" onClick={save}>Save</button>
           </div>
         </div>
+      )}
+    </Modal>
+  );
+}
+
+function ExtLog({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) {
+  const log = useExtLog(meta.id);
+  return (
+    <Modal title={`${meta.name}: error log`} onClose={onClose} wide>
+      {!log.length ? (
+        <div className="muted">No errors recorded. When this source fails, the details show up here.</div>
+      ) : (
+        <>
+          <div className="log-list">
+            {log.map((l, i) => (
+              <div key={i} className="log-item glass">
+                <div className="small muted">
+                  {new Date(l.at).toLocaleString()} · <code>{l.method}({l.args.replace(/^\[|\]$/g, '')})</code>
+                </div>
+                <div className="err-text small break">{l.error}</div>
+              </div>
+            ))}
+          </div>
+          <div className="form-actions">
+            <button className="btn glass" onClick={() => clearExtLog(meta.id)}>Clear log</button>
+          </div>
+        </>
       )}
     </Modal>
   );

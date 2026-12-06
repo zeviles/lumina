@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { goBack, navigate, usePlayer, useRoute, useCanGoBack, type Route } from './nav';
-import { useAppState } from './state';
+import { goBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
+import { getState, updateSettings, useAppState } from './state';
 import { useToasts } from './lib/toast';
 import { cx } from './lib/util';
+import { flushPendingSync } from './lib/anilist';
+import { checkLibraryUpdates } from './lib/library';
+import { extUpdates, refreshRepos, useRepoData } from './lib/repos';
+import { PinPromptHost } from './lib/pin';
 import { Home } from './pages/Home';
 import { Search } from './pages/Search';
 import { Library } from './pages/Library';
@@ -10,40 +14,136 @@ import { AnimePage } from './pages/Anime';
 import { Extensions } from './pages/Extensions';
 import { Downloads, useDownloads } from './pages/Downloads';
 import { Settings } from './pages/Settings';
+import { Browse, SourceCatalog, SourceItemPage } from './pages/Sources';
+import { History, Updates } from './pages/Activity';
 import { Player } from './player/Player';
+import { Reader } from './reader/Reader';
 import { AudioToggle } from './components/ui';
-import { IBack, IDownload, IHome, ILibrary, IPuzzle, ISearch, ISettings, IShield } from './components/icons';
+import {
+  IBack,
+  IBell,
+  IClock,
+  ICompass,
+  IDownload,
+  IHome,
+  ILibrary,
+  IMenu,
+  IPuzzle,
+  ISearch,
+  ISettings,
+  IShield,
+} from './components/icons';
 
-const NAV: { route: Route; label: string; icon: typeof IHome }[] = [
-  { route: { name: 'home' }, label: 'Home', icon: IHome },
-  { route: { name: 'search' }, label: 'Browse', icon: ISearch },
-  { route: { name: 'library' }, label: 'Library', icon: ILibrary },
+type NavItem = { route: Route; label: string; icon: typeof IHome; mobile?: boolean };
+const NAV: NavItem[] = [
+  { route: { name: 'home' }, label: 'Home', icon: IHome, mobile: true },
+  { route: { name: 'search' }, label: 'Discover', icon: ISearch, mobile: true },
+  { route: { name: 'library' }, label: 'Library', icon: ILibrary, mobile: true },
+  { route: { name: 'updates' }, label: 'Updates', icon: IBell },
+  { route: { name: 'history' }, label: 'History', icon: IClock },
+  { route: { name: 'browse' }, label: 'Sources', icon: ICompass, mobile: true },
   { route: { name: 'downloads' }, label: 'Downloads', icon: IDownload },
   { route: { name: 'extensions' }, label: 'Extensions', icon: IPuzzle },
-  { route: { name: 'settings' }, label: 'Settings', icon: ISettings },
+  { route: { name: 'settings' }, label: 'Settings', icon: ISettings, mobile: true },
 ];
+const SECTION: Partial<Record<Route['name'], Route['name']>> = { source: 'browse', sourceItem: 'browse', anime: 'search' };
+
+/** Applies the appearance settings as CSS variables. */
+function useAppearance() {
+  const s = useAppState((st) => st.settings);
+  useEffect(() => {
+    const r = document.documentElement.style;
+    r.setProperty('--hue', String(s.accentHue));
+    r.setProperty('--acc-sat', `${s.accentSat}%`);
+    r.setProperty('--glass-a', String(s.glassOpacity));
+    r.setProperty('--blur-px', `${s.blurRadius}px`);
+    document.documentElement.classList.toggle('oled', s.oled);
+    document.documentElement.classList.toggle('window-effect', !s.oled && (window.lumina.windowEffect ?? 'none') !== 'none');
+  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled]);
+}
+
+/** Background jobs: send queued AniList changes, check repos and library for updates. */
+function useBackgroundJobs() {
+  useEffect(() => {
+    const flush = () => void flushPendingSync();
+    flush();
+    window.addEventListener('online', flush);
+    const syncTimer = setInterval(flush, 5 * 60_000);
+    void refreshRepos();
+    const check = () => {
+      const s = getState();
+      if (s.settings.autoCheckUpdates && Date.now() - s.lastUpdateCheck > 6 * 3600_000) void checkLibraryUpdates();
+    };
+    const first = setTimeout(check, 8000);
+    const upd = setInterval(check, 30 * 60_000);
+    return () => {
+      window.removeEventListener('online', flush);
+      clearInterval(syncTimer);
+      clearTimeout(first);
+      clearInterval(upd);
+    };
+  }, []);
+}
 
 export function App() {
   const route = useRoute();
   const canBack = useCanGoBack();
   const player = usePlayer();
+  const reader = useReader();
   const auth = useAppState((s) => s.auth);
   const showAdult = useAppState((s) => s.settings.showAdult);
+  const collapsed = useAppState((s) => s.settings.railCollapsed);
+  const kind = useAppState((s) => s.settings.kind);
+  const installed = useAppState((s) => s.installed);
+  const newUpdates = useAppState((s) => s.updates.length);
+  const pending = useAppState((s) => s.pendingSync.length);
+  const repoData = useRepoData();
   const contentRef = useRef<HTMLElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [q, setQ] = useState('');
   const [tasks] = useDownloads();
   const activeDownloads = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued').length;
+  const extUpd = extUpdates(installed, repoData).length;
+  useAppearance();
+  useBackgroundJobs();
 
   useEffect(() => {
     contentRef.current?.scrollTo({ top: 0 });
   }, [route]);
 
   useEffect(() => {
-    const onKey = (e: MouseEvent) => {
+    const onMouse = (e: MouseEvent) => {
       if (e.button === 3) goBack(); // mouse "back" button
     };
-    window.addEventListener('mouseup', onKey);
-    return () => window.removeEventListener('mouseup', onKey);
+    // Keyboard shortcuts: Ctrl/Cmd+K or "/" search, Alt+1…9 sections, Alt+← back, Ctrl+B sidebar.
+    const onKey = (e: KeyboardEvent) => {
+      if (getStateOpen()) return;
+      const t = e.target as HTMLElement;
+      const typing = t?.tagName === 'INPUT' || t?.tagName === 'TEXTAREA' || t?.tagName === 'SELECT';
+      if ((e.key === 'k' && (e.ctrlKey || e.metaKey)) || (e.key === '/' && !typing)) {
+        e.preventDefault();
+        if (searchRef.current) searchRef.current.focus();
+        else navigate({ name: 'search' });
+      } else if (e.altKey && /^[1-9]$/.test(e.key)) {
+        const item = NAV[Number(e.key) - 1];
+        if (item) {
+          e.preventDefault();
+          navigate(item.route);
+        }
+      } else if (e.altKey && e.key === 'ArrowLeft') {
+        goBack();
+      } else if (e.key === 'b' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        updateSettings({ railCollapsed: !getState().settings.railCollapsed });
+      }
+    };
+    const getStateOpen = () => !!document.querySelector('.player, .reader');
+    window.addEventListener('mouseup', onMouse);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mouseup', onMouse);
+      window.removeEventListener('keydown', onKey);
+    };
   }, []);
 
   let page: React.ReactNode;
@@ -60,6 +160,21 @@ export function App() {
     case 'anime':
       page = <AnimePage key={route.id} id={route.id} />;
       break;
+    case 'browse':
+      page = <Browse />;
+      break;
+    case 'source':
+      page = <SourceCatalog key={`${route.extId}:${route.q ?? ''}`} extId={route.extId} initialQuery={route.q} />;
+      break;
+    case 'sourceItem':
+      page = <SourceItemPage key={`${route.extId}:${route.itemId}`} {...route} />;
+      break;
+    case 'updates':
+      page = <Updates />;
+      break;
+    case 'history':
+      page = <History />;
+      break;
     case 'extensions':
       page = <Extensions />;
       break;
@@ -72,32 +187,45 @@ export function App() {
   }
 
   const playerKey = player ? (player.kind === 'online' ? `o${player.mediaId}` : `d${player.task.mediaId}`) : '';
+  const readerKey = reader ? (reader.kind === 'online' ? `o${reader.mediaId}` : `d${reader.task.mediaId}`) : '';
+  const section = SECTION[route.name] ?? route.name;
+  const badge = (r: Route['name']) =>
+    r === 'downloads' ? activeDownloads : r === 'updates' ? newUpdates : r === 'extensions' ? extUpd : 0;
 
   return (
-    <div className={cx('app', `os-${window.lumina.platform}`)}>
+    <div className={cx('app', `os-${window.lumina.platform}`, collapsed && 'rail-collapsed')}>
       <Backdrop />
       <aside className="sidebar glass strong">
         <div className="logo">
+          <button className="icon-btn rail-toggle no-drag" onClick={() => updateSettings({ railCollapsed: !collapsed })} title="Collapse sidebar (Ctrl+B)">
+            <IMenu size={18} />
+          </button>
           <span className="logo-mark" />
-          <span>Lumina</span>
+          <span className="logo-text">Lumina</span>
         </div>
         <nav>
-          {NAV.map(({ route: r, label, icon: Icon }) => (
+          {NAV.map(({ route: r, label, icon: Icon, mobile }, i) => (
             <button
               key={label}
-              className={cx('nav-item', route.name === r.name && 'on')}
+              className={cx('nav-item', section === r.name && 'on', !mobile && 'desktop-only')}
               onClick={() => navigate(r)}
+              title={`${label} (Alt+${i + 1})`}
             >
               <Icon size={20} />
-              <span>{label}</span>
-              {r.name === 'downloads' && activeDownloads > 0 && <span className="nav-badge">{activeDownloads}</span>}
+              <span className="nav-label">{label}</span>
+              {badge(r.name) > 0 && <span className="nav-badge">{badge(r.name)}</span>}
             </button>
           ))}
         </nav>
         <div className="spacer" />
+        {pending > 0 && (
+          <div className="sync-pending small" title="AniList changes made offline, waiting to be sent">
+            {pending} change{pending > 1 ? 's' : ''} waiting to sync
+          </div>
+        )}
         <button className="account-chip" onClick={() => navigate(auth ? { name: 'library' } : { name: 'settings' })}>
           {auth?.user.avatar ? <img src={auth.user.avatar} alt="" /> : <span className="avatar-ph">AL</span>}
-          <span>
+          <span className="account-text">
             <b>{auth ? auth.user.name : 'Log in'}</b>
             <small>{auth ? 'Synced with AniList' : 'Sync with AniList'}</small>
           </span>
@@ -119,10 +247,20 @@ export function App() {
               }}
             >
               <ISearch size={16} />
-              <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search anime…" />
+              <input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder={window.lumina.platform === "android" || window.innerWidth < 820 ? `Search ${kind}…` : `Search ${kind}…  (Ctrl+K)`} />
             </form>
           )}
           <div className="spacer" />
+          <div className="mobile-only no-drag top-shortcuts">
+            <button className="icon-btn glass" onClick={() => navigate({ name: 'updates' })} aria-label="Updates">
+              <IBell size={18} />
+              {newUpdates > 0 && <span className="dot" />}
+            </button>
+            <button className="icon-btn glass" onClick={() => navigate({ name: 'downloads' })} aria-label="Downloads">
+              <IDownload size={18} />
+              {activeDownloads > 0 && <span className="dot" />}
+            </button>
+          </div>
           {showAdult && (
             <span className="adult-indicator no-drag" title="18+ content is visible">
               <IShield size={14} /> 18+ on
@@ -138,6 +276,8 @@ export function App() {
       </div>
 
       {player && <Player key={playerKey} {...player} />}
+      {reader && <Reader key={readerKey} {...reader} />}
+      <PinPromptHost />
       <Toasts />
     </div>
   );

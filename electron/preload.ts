@@ -7,11 +7,14 @@ contextBridge.exposeInMainWorld('lumina', {
   proxyBase: 'lumina-media://proxy/',
   dlBase: 'lumina-media://dl/',
   canOpenFolder: true,
+  windowEffect: (process.argv.find((a) => a.startsWith('--lumina-effect=')) ?? '').split('=')[1] || 'none',
+  saveFile: (name: string, text: string) => invoke('file:save', name, text),
   store: {
     getAll: () => invoke('store:getAll'),
     set: (key: string, value: unknown) => invoke('store:set', key, value),
   },
-  anilistLogin: (clientId: string) => invoke('anilist:login', clientId),
+  anilistLogin: (clientId: string, mode?: string) => invoke('anilist:login', clientId, mode),
+  anilistRedirect: 'http://127.0.0.1:47561/callback',
   anilistLogout: () => invoke('anilist:logout'),
   repos: { fetch: (urls: string[]) => invoke('repos:fetch', urls) },
   ext: {

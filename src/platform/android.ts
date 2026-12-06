@@ -4,6 +4,7 @@ import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capac
 import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
+import { EXT_METHODS, parseRepoIndex, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { handleBack } from '../nav';
 import { getState } from '../state';
 
@@ -11,6 +12,11 @@ interface NativePlugin {
   startServer(): Promise<{ port: number }>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
+  anilistBrowserLogin(o: { clientId: string }): Promise<{ token: string }>;
+  saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
+  secureGet(o: { key: string }): Promise<{ value?: string }>;
+  secureSet(o: { key: string; value: string }): Promise<void>;
+  setImmersive(o: { on: boolean }): Promise<void>;
   clearCookies(): Promise<void>;
   openExternal(o: { url: string }): Promise<void>;
   setPlayerMode(o: { on: boolean }): Promise<void>;
@@ -22,13 +28,14 @@ interface NativePlugin {
 }
 
 const Native = registerPlugin<NativePlugin>('LuminaNative');
-const STORE_KEYS = ['settings', 'auth', 'repos', 'installed', 'extSettings', 'mappings', 'preferredSource', 'watch'];
 const BUILTIN_REPO = 'builtin:sample-repo';
 
 // ───────────── Store ─────────────
 async function getAll() {
   const out: Record<string, unknown> = {};
-  for (const k of STORE_KEYS) {
+  const { keys } = await Preferences.keys();
+  for (const k of keys) {
+    if (k.startsWith('extcode:') || k === 'auth') continue;
     const { value } = await Preferences.get({ key: k });
     if (value != null) {
       try {
@@ -38,11 +45,36 @@ async function getAll() {
       }
     }
   }
+  // The AniList login is kept encrypted with the Android Keystore.
+  try {
+    const { value } = await Native.secureGet({ key: 'auth' });
+    if (value) out.auth = JSON.parse(value);
+  } catch {
+    /* no saved login */
+  }
+  if (!out.auth) {
+    // Older versions kept the login in plain preferences: move it into the keystore.
+    const { value } = await Preferences.get({ key: 'auth' });
+    if (value && value !== 'null') {
+      try {
+        out.auth = JSON.parse(value);
+        await Native.secureSet({ key: 'auth', value });
+        await Preferences.remove({ key: 'auth' });
+      } catch {
+        /* ignore */
+      }
+    }
+  }
   if (!Array.isArray(out.repos)) {
     out.repos = [BUILTIN_REPO];
     await Preferences.set({ key: 'repos', value: JSON.stringify(out.repos) });
   }
   return out;
+}
+
+async function sha256Hex(text: string) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 // ───────────── HTTP without CORS (native) ─────────────
@@ -61,35 +93,20 @@ async function httpText(url: string, headers?: Record<string, string>): Promise<
 function resolveRepoUrl(u: string): string {
   u = u.trim();
   if (u === BUILTIN_REPO) return new URL('sample-repo/index.json', location.href).href;
-  const gh = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)(?:\/tree\/([^/]+)(\/.*)?)?\/?$/.exec(u);
-  if (gh) {
-    const [, owner, repo, branch = 'HEAD', sub = ''] = gh;
-    return `https://raw.githubusercontent.com/${owner}/${repo.replace(/\.git$/, '')}/${branch}${sub.replace(/\/$/, '')}/index.json`;
-  }
-  if (u.endsWith('/')) return u + 'index.json';
-  return u;
+  return resolveRemoteRepoUrl(u);
 }
 
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
     const idx = resolveRepoUrl(url);
-    const data = JSON.parse(await httpText(idx));
-    const name = String(data.name || url);
-    const extensions: ExtMeta[] = (Array.isArray(data.extensions) ? data.extensions : [])
-      .filter((x: any) => x && x.id && x.script)
-      .map((x: any) => ({
-        id: String(x.id),
-        name: String(x.name || x.id),
-        version: String(x.version || '1.0.0'),
-        lang: String(x.lang || 'all'),
-        nsfw: Boolean(x.nsfw),
-        icon: x.icon ? new URL(x.icon, idx).href : undefined,
-        description: x.description ? String(x.description) : undefined,
-        script: new URL(x.script, idx).href,
-        repo: url,
-        repoName: name,
-      }));
-    return { url, name, extensions };
+    const text = await httpText(idx);
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json).');
+    }
+    return parseRepoIndex(data, idx, url);
   } catch (e: any) {
     return { url, name: url, error: String(e?.message ?? e), extensions: [] };
   }
@@ -97,6 +114,7 @@ async function fetchRepo(url: string): Promise<RepoResult> {
 
 // ───────────── Extension sandbox (iframe without same-origin access) ─────────────
 const RUNNER = `<!doctype html><script>
+const ARITY = ${JSON.stringify(EXT_METHODS)};
 const mods = {}; const pend = {}; let fid = 0;
 function sfetch(input, init) {
   init = init || {};
@@ -127,9 +145,11 @@ addEventListener('message', async (e) => {
     }
     let result;
     if (m.method === '__settings') result = mod.settings || [];
+    else if (m.method === '__methods') result = Object.keys(ARITY).filter((k) => typeof mod[k] === 'function');
     else {
-      if (typeof mod[m.method] !== 'function') throw new Error('Extension does not implement ' + m.method + '()');
-      result = await mod[m.method](...m.args, m.ctx);
+      if (!(m.method in ARITY) || typeof mod[m.method] !== 'function') throw new Error('Extension does not implement ' + m.method + '()');
+      const a = Array.from({ length: ARITY[m.method] }, (_, i) => (m.args || [])[i]);
+      result = await mod[m.method](...a, m.ctx);
     }
     parent.postMessage({ t: 'result', reqId: m.reqId, ok: true, result: JSON.parse(JSON.stringify(result ?? null)) }, '*');
   } catch (err) {
@@ -225,19 +245,33 @@ export async function installAndroidBridge() {
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
+    immersive: (on) => void Native.setImmersive({ on }).catch(() => {}),
     store: {
       getAll,
       set: async (key, value) => {
+        if (key === 'auth') {
+          await Native.secureSet({ key: 'auth', value: value ? JSON.stringify(value) : '' });
+          await Preferences.remove({ key: 'auth' });
+          return;
+        }
         await Preferences.set({ key, value: JSON.stringify(value) });
       },
     },
-    anilistLogin: async (clientId) => (await Native.anilistLogin({ clientId: clientId.trim() })).token,
+    anilistRedirect: 'http://127.0.0.1:47561/callback',
+    anilistLogin: async (clientId, mode) =>
+      mode === 'window'
+        ? (await Native.anilistLogin({ clientId: clientId.trim() })).token
+        : (await Native.anilistBrowserLogin({ clientId: clientId.trim() })).token,
+    saveFile: async (name, text) => (await Native.saveFile({ name, text })).path,
     anilistLogout: () => Native.clearCookies(),
     repos: { fetch: (urls) => Promise.all(urls.map(fetchRepo)) },
     ext: {
       install: async (meta) => {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
         const code = await httpText(meta.script);
+        if (meta.sha256 && (await sha256Hex(code)) !== meta.sha256.toLowerCase()) {
+          throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
+        }
         await Preferences.set({ key: `extcode:${meta.id}`, value: code });
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
       },

@@ -1,15 +1,20 @@
 # Lumina
 
-An anime player for Windows and Android with a liquid-glass interface, AniList sync, and Mihon-style extension repositories.
+An anime player and manga reader for Windows and Android, with a purple liquid-glass interface, AniList sync, and Mihon-style extension repositories.
 Your progress syncs between devices through your AniList account.
 
-- **AniList login and sync.** Your lists, progress and scores come from AniList, so they stay the same on every device. Progress updates automatically when you finish an episode (the threshold is adjustable).
-- **Hover previews.** Hover over any anime to see its description, score, genres and airing info. After a second, a muted trailer plays.
-- **Sub / Dub switch** in the top bar, on every anime page and inside the player. It remembers your choice.
-- **18+ filter.** One switch in Settings hides or shows adult titles and 18+ extensions everywhere.
-- **Extensions and repositories.** Add a repository by URL, then install, update or uninstall its extensions. They're sorted into **General** and **18+**.
-- **Offline downloads.** Download single episodes or every unwatched episode, HLS or MP4, with subtitles. Two download at a time.
-- **Player** with HLS/MP4, subtitles, quality picker, speed, resume, skip OP and auto-next.
+- **Anime and manga.** Switch between them on Home, Discover and Library. Manga has its own reader with webtoon, left-to-right, right-to-left and two-page modes.
+- **AniList login and sync.** Log in through your browser. Lists, progress, scores and dates come from AniList. Changes made offline wait in a queue and are sent when you're back online.
+- **Tracker editor** on every title: status, progress, score, start and finish dates, and rewatch count.
+- **Sources.** Browse an extension's Popular and Latest lists, search one source or all of them at once, and link a source title to AniList.
+- **Library.** Categories (with hidden ones behind your PIN), filters, an Updates tab for new episodes and chapters, and a History tab.
+- **18+ filter.** One switch hides adult titles and 18+ extensions everywhere. Turning it on can require a PIN. You can blur adult covers and hide any genre or tag.
+- **Extensions and repositories.** Add a repository by link, then install, update, disable or uninstall extensions. They're grouped into **General** and **18+**. Each has an error log.
+- **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters.
+- **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
+- **Appearance.** Pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
+- **Encrypted backups** of your library, history, categories, repositories and settings.
+- **Keyboard shortcuts:** Ctrl+K search, Alt+1…9 sections, Alt+← back, Ctrl+B collapse the sidebar. In the player: Space, ←/→, [ / ] speed, , / . frame step, Z / X subtitle delay, A aspect, N next.
 
 ## Install
 
@@ -36,8 +41,10 @@ The APK is signed with `android/lumina-release.jks`, configured in `android/keys
 ## Log in with AniList (one-time setup)
 
 1. Go to <https://anilist.co/settings/developer> and click **Create New Client**.
-2. Set the Redirect URL to `https://anilist.co/api/v2/oauth/pin`.
-3. In Lumina, open **Settings**, paste the **Client ID**, and click **Log in with AniList**.
+2. Set the Redirect URL to `http://127.0.0.1:47561/callback`.
+3. In Lumina, open **Settings**, paste the **Client ID**, and click **Log in with AniList**. Your browser opens AniList; approve, then return to Lumina.
+
+The same Client ID works on your PC and phone. If your client still uses the old redirect `https://anilist.co/api/v2/oauth/pin`, use **Log in with the in-app window instead** in Settings.
 
 ## Repositories and extensions
 
@@ -46,49 +53,64 @@ A repository is an `index.json`:
 ```json
 {
   "name": "My repo",
+  "maintainer": "you",
+  "website": "https://…",
+  "version": 2,
   "extensions": [
     { "id": "my-source", "name": "My Source", "version": "1.0.0", "lang": "en",
-      "nsfw": false, "script": "my-source.js", "icon": "icon.png",
+      "type": "anime", "nsfw": false, "script": "my-source.js", "icon": "icon.png",
+      "sha256": "…hex digest of my-source.js…",
       "description": "Shown in the extension list" }
   ]
 }
 ```
 
-`nsfw: true` puts the extension in the 18+ group, which is hidden unless **Show 18+ content** is on.
-You can add a repository as a direct `index.json` URL, a GitHub repo link (`https://github.com/you/repo` reads `index.json` from the default branch), or a local folder path.
+- `type` is `anime`, `manga` or `multi`.
+- `nsfw: true` puts the extension in the 18+ group, which is hidden unless **Show 18+ content** is on.
+- If `sha256` is present, Lumina checks the downloaded script against it and refuses to install a mismatch. `node scripts/update-repo-index.mjs path/to/index.json` fills the digests in.
+- You can add a repository as a direct `index.json` link, a GitHub repo, tree or file link, or a local folder path. Lumina checks your repositories for extension updates.
 
-An extension is a JavaScript file:
+**Aniyomi, Mihon and Tachiyomi repositories don't work in Lumina.** Their `index.min.json` lists Android APK plugins, which only run inside those apps. Lumina recognizes these links and tells you so instead of failing silently.
+
+An extension is a JavaScript file. Every method is optional except the ones your content type needs; `ctx` is always the last argument:
 
 ```js
 module.exports = {
-  // Optional: fields shown in the extension's settings dialog
+  // Fields shown in the extension's settings dialog
   settings: [{ key: 'server', label: 'Server URL', type: 'text' }],
 
   // ctx = { audio: 'sub' | 'dub', settings: { ...values the user saved } }
-  async search(query, ctx) {
-    return [{ id: 'abc', title: 'Some Anime', cover: 'https://…', year: 2024 }];
-  },
-  async getEpisodes(id, ctx) {
-    return [{ id: 'ep1', number: 1, title: 'Episode 1', audio: ['sub', 'dub'] }];
-  },
+  async getPopular(page, ctx) { return { items: [{ id: 'abc', title: 'Some Title', cover: 'https://…' }], hasNextPage: true }; },
+  async getLatest(page, ctx) { return { items: [], hasNextPage: false }; },
+  async getFilters(ctx) { return [{ key: 'genre', label: 'Genre', type: 'select', options: [{ value: 'action', label: 'Action' }] }]; },
+  async search(query, page, filters, ctx) { return { items: [], hasNextPage: false }; },   // returning a plain array also works
+  async getDetails(id, ctx) { return { id, title: '…', cover: '…', description: '…', genres: [], status: 'ONGOING' }; },
+
+  // Anime
+  async getEpisodes(id, ctx) { return [{ id: 'ep1', number: 1, title: 'Episode 1', audio: ['sub', 'dub'] }]; },
   async getStreams(episodeId, ctx) {
     return [{
       url: 'https://…/master.m3u8', type: 'hls',      // or 'mp4'
       quality: '1080p', audio: ctx.audio,
       headers: { Referer: 'https://…' },             // optional, added to every request
-      subtitles: [{ url: 'https://…/en.vtt', lang: 'en', label: 'English' }],  // VTT or SRT
+      subtitles: [{ url: 'https://…/en.ass', lang: 'en', label: 'English' }],  // VTT, SRT or ASS
     }];
   },
+
+  // Manga
+  async getChapters(id, ctx) { return [{ id: 'c1', number: 1, title: 'Chapter 1', group: 'Scans', date: 1704067200000 }]; },
+  async getPages(chapterId, ctx) { return [{ url: 'https://…/1.jpg', headers: { Referer: 'https://…' } }]; },
 };
 ```
 
-Extensions run in a sandbox in a separate process. They get `fetch`, `URL`, timers and text encoding, but no file system or `require`. Only add repositories you trust.
+Extensions run in a sandbox (a separate process on PC, an isolated frame on Android). They get `fetch`, `URL`, timers and text encoding, but no file system or `require`. Only add repositories you trust.
 
-The app includes a sample repository with two extensions:
-- **Jellyfin**: streams and downloads from your own Jellyfin server. It uses the Japanese audio track for SUB and English for DUB.
-- **Internet Archive**: public-domain cartoons from archive.org.
+The app includes a sample repository:
+- **Jellyfin** (anime): streams and downloads from your own Jellyfin server. It uses the Japanese audio track for SUB and English for DUB.
+- **Komga** (manga): reads from your own Komga server.
+- **Internet Archive** (anime) and **Internet Archive Comics** (manga): public-domain and openly licensed works from archive.org.
 
-Lumina doesn't host or provide any content. What you can watch depends on the repositories you add.
+Lumina doesn't host or provide any content. What you can watch or read depends on the repositories you add.
 
 ## Project layout
 
@@ -107,7 +129,9 @@ installer.nsi         Windows installer script
 
 ## Known limitations
 
-- ASS/SSA subtitle styling isn't supported yet. VTT and SRT work.
-- HLS streams with a separate audio playlist download only the video playlist.
-- An interrupted download has to be restarted.
+- Video uses the built-in HTML5 player with hls.js, not mpv/ExoPlayer, so formats are limited to what Chromium/Android WebView can play. Subtitle tracks embedded inside MKV files aren't read.
+- ASS subtitles are converted to plain text cues; their styling and positioning are dropped.
+- Your library is stored as a JSON file, not a database.
+- The lock uses a PIN; fingerprint/face unlock isn't supported.
+- HLS streams with a separate audio playlist download only the video playlist. An interrupted download has to be restarted.
 - The apps aren't code-signed, so Windows SmartScreen and Android ask you to confirm the install.

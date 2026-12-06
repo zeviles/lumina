@@ -1,20 +1,45 @@
 // Lumina extension: public-domain animation from the Internet Archive (archive.org).
 
-module.exports = {
-  async search(query) {
-    const q = `(${query}) AND mediatype:movies AND collection:(animationandcartoons OR classic_cartoons)`;
-    const url =
-      'https://archive.org/advancedsearch.php?q=' + encodeURIComponent(q) +
-      '&fl[]=identifier&fl[]=title&fl[]=year&rows=40&output=json';
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`archive.org returned HTTP ${res.status}`);
-    const data = await res.json();
-    return data.response.docs.map((d) => ({
+const COLLECTIONS = 'collection:(animationandcartoons OR classic_cartoons)';
+
+async function find(query, page, sort) {
+  const q = `${query ? `(${query}) AND ` : ''}mediatype:movies AND ${COLLECTIONS}`;
+  const url =
+    'https://archive.org/advancedsearch.php?q=' + encodeURIComponent(q) +
+    '&fl[]=identifier&fl[]=title&fl[]=year&rows=40&page=' + (page || 1) + '&output=json' +
+    (sort ? '&sort[]=' + encodeURIComponent(sort) : '');
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`archive.org returned HTTP ${res.status}`);
+  const data = await res.json();
+  const docs = data.response.docs;
+  return {
+    items: docs.map((d) => ({
       id: d.identifier,
       title: Array.isArray(d.title) ? d.title[0] : d.title,
       year: d.year ? Number(d.year) : undefined,
       cover: `https://archive.org/services/img/${d.identifier}`,
-    }));
+    })),
+    hasNextPage: (page || 1) * 40 < data.response.numFound,
+  };
+}
+
+module.exports = {
+  search: (query, page) => find(query, page),
+  getPopular: (page) => find('', page, 'downloads desc'),
+  getLatest: (page) => find('', page, 'addeddate desc'),
+
+  async getDetails(id) {
+    const meta = await (await fetch(`https://archive.org/metadata/${encodeURIComponent(id)}`)).json();
+    const m = meta.metadata || {};
+    const one = (v) => (Array.isArray(v) ? v[0] : v);
+    return {
+      id,
+      title: one(m.title) || id,
+      cover: `https://archive.org/services/img/${id}`,
+      description: String(one(m.description) || '').replace(/<[^>]+>/g, ''),
+      studios: m.creator ? [].concat(m.creator) : undefined,
+      genres: m.subject ? [].concat(m.subject).slice(0, 6) : undefined,
+    };
   },
 
   async getEpisodes(id) {

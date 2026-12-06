@@ -210,6 +210,11 @@ final class MediaServer {
         if (n.endsWith(".webm")) return "video/webm";
         if (n.endsWith(".vtt")) return "text/vtt";
         if (n.endsWith(".aac")) return "audio/aac";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".gif")) return "image/gif";
+        if (n.endsWith(".avif")) return "image/avif";
         return "application/octet-stream";
     }
 
