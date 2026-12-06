@@ -4,6 +4,13 @@ declare global {
   interface Window {
     lumina: {
       platform: string;
+      /** Base URL of the stream proxy (adds headers, fixes CORS). */
+      proxyBase: string;
+      /** Base URL that serves downloaded files. */
+      dlBase: string;
+      canOpenFolder: boolean;
+      /** Android: landscape + hide system bars while the player is open. */
+      playerMode?(on: boolean): void;
       store: {
         getAll(): Promise<Record<string, any>>;
         set(key: string, value: unknown): Promise<void>;

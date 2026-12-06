@@ -55,6 +55,10 @@ export function Player(props: PlayerProps) {
   const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed'>('none');
   const [fullscreen, setFullscreen] = useState(false);
   const hideTimer = useRef<number | undefined>(undefined);
+  const pointerType = useRef('mouse');
+  const lastTap = useRef(0);
+  const tapTimer = useRef<number | undefined>(undefined);
+  const [seekFlash, setSeekFlash] = useState<{ dir: number; at: number } | null>(null);
 
   const watchKey = `${mediaId}:${epNumber}`;
 
@@ -119,10 +123,10 @@ export function Player(props: PlayerProps) {
       let isHls: boolean;
       let subList: SubTrack[];
       if (task) {
-        src = `lumina-media://dl/${task.id}/${task.entry}`;
+        src = `${window.lumina.dlBase}${task.id}/${task.entry}`;
         isHls = task.kind === 'hls';
         subList = await Promise.all(
-          task.subtitles.map(async (s) => ({ label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(`lumina-media://dl/${task.id}/${s.file}`) })),
+          task.subtitles.map(async (s) => ({ label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(`${window.lumina.dlBase}${task.id}/${s.file}`) })),
         );
       } else {
         src = await playableUrl(stream!.url, stream!.headers);
@@ -167,6 +171,7 @@ export function Player(props: PlayerProps) {
     });
     return () => {
       alive = false;
+      savePosition();
       hls?.destroy();
       v.removeAttribute('src');
       v.load();
@@ -175,34 +180,38 @@ export function Player(props: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
 
-  // Subtitle selection
+  // Subtitles: the browser only parses the track; we draw the text ourselves (cleaner, and it can
+  // move above the control bar without leaving ghost copies behind).
+  const [cueText, setCueText] = useState('');
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    const apply = () => {
-      for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = i === activeSub ? 'showing' : 'hidden';
+    setCueText('');
+    let track: TextTrack | null = null;
+    const onCue = () => {
+      const cues = track?.activeCues;
+      const text = cues ? Array.from(cues).map((c) => (c as VTTCue).text).join('\n') : '';
+      setCueText(text.replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, ''));
     };
-    apply();
-    const t = setTimeout(apply, 300);
-    return () => clearTimeout(t);
-  }, [activeSub, subs]);
-
-  // Lift subtitles above the control bar while it is visible.
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-    const lift = showControls || !playing;
     const apply = () => {
       for (let i = 0; i < v.textTracks.length; i++) {
-        const cues = v.textTracks[i].cues;
-        if (!cues) continue;
-        for (let j = 0; j < cues.length; j++) (cues[j] as VTTCue).line = lift ? -4 : 'auto';
+        const t = v.textTracks[i];
+        t.mode = i === activeSub ? 'hidden' : 'disabled';
+        if (i === activeSub && t !== track) {
+          track?.removeEventListener('cuechange', onCue);
+          track = t;
+          t.addEventListener('cuechange', onCue);
+          onCue();
+        }
       }
     };
     apply();
-    const t = setTimeout(apply, 500);
-    return () => clearTimeout(t);
-  }, [showControls, playing, activeSub, subs]);
+    const timer = setTimeout(apply, 300);
+    return () => {
+      clearTimeout(timer);
+      track?.removeEventListener('cuechange', onCue);
+    };
+  }, [activeSub, subs]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -330,6 +339,10 @@ export function Player(props: PlayerProps) {
   });
 
   useEffect(() => () => savePosition(), [savePosition]);
+  useEffect(() => {
+    window.lumina.playerMode?.(true);
+    return () => window.lumina.playerMode?.(false);
+  }, []);
 
   const poke = () => {
     setShowControls(true);
@@ -342,6 +355,33 @@ export function Player(props: PlayerProps) {
     }, 2800);
   };
 
+  // Touch: tap shows/hides controls, double-tap left/right seeks 10s.
+  const onVideoTap = (e: React.PointerEvent<HTMLVideoElement>) => {
+    if (e.pointerType === 'mouse') return;
+    const now = Date.now();
+    if (now - lastTap.current < 300) {
+      clearTimeout(tapTimer.current);
+      lastTap.current = 0;
+      const r = e.currentTarget.getBoundingClientRect();
+      const dir = e.clientX < r.left + r.width / 2 ? -10 : 10;
+      seek((videoRef.current?.currentTime ?? 0) + dir);
+      setSeekFlash({ dir, at: now });
+      return;
+    }
+    lastTap.current = now;
+    tapTimer.current = window.setTimeout(() => {
+      if (showControls && playing) {
+        setShowControls(false);
+        setMenu('none');
+      } else poke();
+    }, 260);
+  };
+  useEffect(() => {
+    if (!seekFlash) return;
+    const t = setTimeout(() => setSeekFlash(null), 600);
+    return () => clearTimeout(t);
+  }, [seekFlash]);
+
   const changeAudio = () => {
     // keep position when switching Sub <-> Dub
     pendingSeek.current = videoRef.current?.currentTime ?? null;
@@ -353,15 +393,17 @@ export function Player(props: PlayerProps) {
   return (
     <div
       ref={wrapRef}
-      className={cx('player', !showControls && playing && 'hide-ui')}
+      className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading')}
       onMouseMove={poke}
       onMouseLeave={() => playing && setShowControls(false)}
     >
       <video
         ref={videoRef}
         crossOrigin="anonymous"
-        onClick={togglePlay}
-        onDoubleClick={toggleFullscreen}
+        onPointerDown={(e) => (pointerType.current = e.pointerType)}
+        onPointerUp={onVideoTap}
+        onClick={() => pointerType.current === 'mouse' && togglePlay()}
+        onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
         onPause={() => (setPlaying(false), setShowControls(true))}
         onWaiting={() => setLoading(true)}
@@ -377,7 +419,7 @@ export function Player(props: PlayerProps) {
         }}
       >
         {subs.map((s, i) => (
-          <track key={s.src} kind="subtitles" src={s.src} label={s.label} srcLang={s.lang} default={i === activeSub} />
+          <track key={s.src} kind="subtitles" src={s.src} label={s.label} srcLang={s.lang} />
         ))}
       </video>
 
@@ -403,6 +445,19 @@ export function Player(props: PlayerProps) {
         </div>
       )}
 
+      {cueText && activeSub >= 0 && <div className={cx('subs-overlay', (showControls || !playing) && 'lift')}>{cueText}</div>}
+      {seekFlash && <div className={cx('seek-flash', seekFlash.dir < 0 ? 'left' : 'right')}>{seekFlash.dir < 0 ? '« 10s' : '10s »'}</div>}
+      <div className="touch-center">
+        <button className="icon-btn" onClick={() => goTo(-1)} disabled={!hasPrev} aria-label="Previous episode">
+          <IPrev size={26} />
+        </button>
+        <button className="icon-btn big" onClick={togglePlay} aria-label="Play/Pause">
+          {playing ? <IPause size={34} /> : <IPlay size={34} />}
+        </button>
+        <button className="icon-btn" onClick={() => goTo(1)} disabled={!hasNext} aria-label="Next episode">
+          <INext size={26} />
+        </button>
+      </div>
       <div className="player-top">
         <button className="icon-btn glass" onClick={close} aria-label="Close player">
           <IBack size={20} />

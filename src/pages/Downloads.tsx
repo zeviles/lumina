@@ -43,9 +43,11 @@ export function Downloads() {
     <div className="page">
       <div className="page-head">
         <h1>Downloads</h1>
-        <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>
-          <IFolder size={16} /> Open folder
-        </button>
+        {window.lumina.canOpenFolder && (
+          <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>
+            <IFolder size={16} /> Open folder
+          </button>
+        )}
       </div>
       {!tasks.length && (
         <Empty title="No downloads yet" icon={<IDownload size={34} />}>

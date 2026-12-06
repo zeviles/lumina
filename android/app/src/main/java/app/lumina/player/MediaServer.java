@@ -1,0 +1,260 @@
+package app.lumina.player;
+
+import android.net.Uri;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+
+/**
+ * Tiny HTTP server on 127.0.0.1 that the WebView player talks to.
+ *   /proxy/?k=KEY&u=URL  fetches URL with the extension's headers (e.g. Referer), adds CORS,
+ *                        and rewrites HLS playlists so every segment also goes through the proxy.
+ *   /dl/ID/FILE          serves downloaded files with Range support (offline playback).
+ */
+final class MediaServer {
+    private final File dlRoot;
+    private ServerSocket server;
+    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final Map<String, Map<String, String>> headerSets = new ConcurrentHashMap<>();
+    int port;
+
+    MediaServer(File dlRoot) {
+        this.dlRoot = dlRoot;
+        headerSets.put("0", new HashMap<>());
+    }
+
+    synchronized int start() throws IOException {
+        if (server != null && !server.isClosed()) return port;
+        server = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+        port = server.getLocalPort();
+        Thread t = new Thread(() -> {
+            while (!server.isClosed()) {
+                try {
+                    Socket s = server.accept();
+                    pool.execute(() -> handle(s));
+                } catch (IOException ignored) { }
+            }
+        }, "lumina-media-server");
+        t.setDaemon(true);
+        t.start();
+        return port;
+    }
+
+    String register(Map<String, String> headers) {
+        if (headers.isEmpty()) return "0";
+        try {
+            TreeMap<String, String> sorted = new TreeMap<>(headers);
+            MessageDigest md = MessageDigest.getInstance("SHA-1");
+            byte[] d = md.digest(sorted.toString().getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 6; i++) sb.append(String.format("%02x", d[i]));
+            String key = sb.toString();
+            headerSets.put(key, new HashMap<>(headers));
+            return key;
+        } catch (Exception e) {
+            return "0";
+        }
+    }
+
+    private String proxyUrl(String target, String key) throws UnsupportedEncodingException {
+        return "http://127.0.0.1:" + port + "/proxy/?k=" + key + "&u=" + URLEncoder.encode(target, "UTF-8");
+    }
+
+    private static String readLine(InputStream in) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        int c;
+        while ((c = in.read()) != -1) {
+            if (c == '\n') break;
+            if (c != '\r') sb.append((char) c);
+        }
+        return c == -1 && sb.length() == 0 ? null : sb.toString();
+    }
+
+    private void handle(Socket socket) {
+        try (Socket s = socket) {
+            s.setSoTimeout(60000);
+            InputStream in = new BufferedInputStream(s.getInputStream());
+            OutputStream out = new BufferedOutputStream(s.getOutputStream(), 64 * 1024);
+            String requestLine = readLine(in);
+            if (requestLine == null) return;
+            Map<String, String> req = new HashMap<>();
+            String line;
+            while ((line = readLine(in)) != null && !line.isEmpty()) {
+                int i = line.indexOf(':');
+                if (i > 0) req.put(line.substring(0, i).trim().toLowerCase(Locale.ROOT), line.substring(i + 1).trim());
+            }
+            String[] parts = requestLine.split(" ");
+            String method = parts[0];
+            String path = parts.length > 1 ? parts[1] : "/";
+            if (method.equals("OPTIONS")) {
+                Map<String, String> h = cors();
+                h.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+                h.put("Access-Control-Allow-Headers", "*");
+                writeHead(out, 204, h);
+            } else if (path.startsWith("/proxy")) {
+                proxy(Uri.parse("http://x" + path), req, out, method.equals("HEAD"));
+            } else if (path.startsWith("/dl/")) {
+                serveFile(Uri.decode(path.substring(4).split("\\?")[0]), req, out, method.equals("HEAD"));
+            } else {
+                writeText(out, 404, "Not found", "text/plain");
+            }
+            out.flush();
+        } catch (Exception ignored) { }
+    }
+
+    private static Map<String, String> cors() {
+        Map<String, String> h = new LinkedHashMap<>();
+        h.put("Access-Control-Allow-Origin", "*");
+        h.put("Access-Control-Expose-Headers", "*");
+        return h;
+    }
+
+    private static void writeHead(OutputStream out, int status, Map<String, String> headers) throws IOException {
+        StringBuilder sb = new StringBuilder("HTTP/1.1 ").append(status).append(" OK\r\n");
+        for (Map.Entry<String, String> e : headers.entrySet()) sb.append(e.getKey()).append(": ").append(e.getValue()).append("\r\n");
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+    }
+
+    private static void writeText(OutputStream out, int status, String body, String type) throws IOException {
+        byte[] b = body.getBytes(StandardCharsets.UTF_8);
+        Map<String, String> h = cors();
+        h.put("Content-Type", type);
+        h.put("Content-Length", String.valueOf(b.length));
+        writeHead(out, status, h);
+        out.write(b);
+    }
+
+    static HttpURLConnection open(String url, Map<String, String> headers, String range) throws IOException {
+        URL u = new URL(url);
+        HttpURLConnection c = null;
+        for (int hops = 0; hops < 6; hops++) {
+            c = (HttpURLConnection) u.openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(45000);
+            if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+            if (range != null) c.setRequestProperty("Range", range);
+            int code = c.getResponseCode();
+            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
+                u = new URL(u, c.getHeaderField("Location")); // also follows http <-> https
+                c.disconnect();
+                continue;
+            }
+            return c;
+        }
+        return c;
+    }
+
+    static String readAll(InputStream in) throws IOException {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        byte[] buf = new byte[16384];
+        int n;
+        while ((n = in.read(buf)) != -1) bo.write(buf, 0, n);
+        return bo.toString("UTF-8");
+    }
+
+    private void proxy(Uri uri, Map<String, String> req, OutputStream out, boolean head) throws Exception {
+        String target = uri.getQueryParameter("u");
+        String key = uri.getQueryParameter("k");
+        if (target == null || !(target.startsWith("http://") || target.startsWith("https://"))) {
+            writeText(out, 400, "Bad target", "text/plain");
+            return;
+        }
+        Map<String, String> headers = headerSets.get(key == null ? "0" : key);
+        HttpURLConnection c;
+        try {
+            c = open(target, headers, req.get("range"));
+        } catch (IOException e) {
+            writeText(out, 502, String.valueOf(e.getMessage()), "text/plain");
+            return;
+        }
+        int code = c.getResponseCode();
+        InputStream body = code >= 400 ? c.getErrorStream() : c.getInputStream();
+        String ct = c.getContentType();
+        Map<String, String> h = cors();
+        boolean playlist = (ct != null && ct.toLowerCase(Locale.ROOT).contains("mpegurl")) || target.matches("(?i).*\\.m3u8(\\?.*)?$");
+        if (playlist && code < 400 && body != null) {
+            String text = readAll(body);
+            final String k = key == null ? "0" : key;
+            String rewritten = Hls.rewrite(text, c.getURL().toString(), (abs, kind) -> proxyUrl(abs, k));
+            byte[] b = rewritten.getBytes(StandardCharsets.UTF_8);
+            h.put("Content-Type", "application/vnd.apple.mpegurl");
+            h.put("Content-Length", String.valueOf(b.length));
+            writeHead(out, code, h);
+            if (!head) out.write(b);
+            return;
+        }
+        for (String name : new String[]{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Last-Modified"}) {
+            String v = c.getHeaderField(name);
+            if (v != null) h.put(name, v);
+        }
+        writeHead(out, code, h);
+        if (head || body == null) return;
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        try (InputStream is = body) {
+            while ((n = is.read(buf)) != -1) out.write(buf, 0, n);
+        }
+    }
+
+    private static String mime(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".m3u8")) return "application/vnd.apple.mpegurl";
+        if (n.endsWith(".ts")) return "video/mp2t";
+        if (n.endsWith(".mp4") || n.endsWith(".m4v") || n.endsWith(".m4s")) return "video/mp4";
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".vtt")) return "text/vtt";
+        if (n.endsWith(".aac")) return "audio/aac";
+        return "application/octet-stream";
+    }
+
+    private void serveFile(String rel, Map<String, String> req, OutputStream out, boolean head) throws IOException {
+        File f = new File(dlRoot, rel).getCanonicalFile();
+        if (!f.getPath().startsWith(dlRoot.getCanonicalPath() + File.separator) || !f.isFile()) {
+            writeText(out, 404, "Not found", "text/plain");
+            return;
+        }
+        long size = f.length();
+        long start = 0, end = size - 1;
+        int status = 200;
+        String range = req.get("range");
+        Map<String, String> h = cors();
+        h.put("Content-Type", mime(f.getName()));
+        h.put("Accept-Ranges", "bytes");
+        if (range != null && range.startsWith("bytes=")) {
+            String[] r = range.substring(6).split("-", -1);
+            try {
+                if (!r[0].isEmpty()) start = Long.parseLong(r[0]);
+                if (r.length > 1 && !r[1].isEmpty()) end = Math.min(Long.parseLong(r[1]), size - 1);
+                if (r[0].isEmpty() && r.length > 1) { start = Math.max(0, size - Long.parseLong(r[1])); end = size - 1; }
+            } catch (NumberFormatException ignored) { }
+            if (start > end || start >= size) {
+                h.put("Content-Range", "bytes */" + size);
+                writeHead(out, 416, h);
+                return;
+            }
+            status = 206;
+            h.put("Content-Range", "bytes " + start + "-" + end + "/" + size);
+        }
+        long len = end - start + 1;
+        h.put("Content-Length", String.valueOf(len));
+        writeHead(out, status, h);
+        if (head) return;
+        try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+            raf.seek(start);
+            byte[] buf = new byte[64 * 1024];
+            long left = len;
+            while (left > 0) {
+                int n = raf.read(buf, 0, (int) Math.min(buf.length, left));
+                if (n < 0) break;
+                out.write(buf, 0, n);
+                left -= n;
+            }
+        }
+    }
+}

@@ -23,7 +23,7 @@ export function usableExtensions(installed: Record<string, ExtMeta>, showAdult: 
 export async function playableUrl(url: string, headers?: Record<string, string>) {
   if (!/^https?:\/\//.test(url)) return url;
   const key = await window.lumina.net.register(headers ?? {});
-  return `lumina-media://proxy/?k=${key}&u=${encodeURIComponent(url)}`;
+  return `${window.lumina.proxyBase}?k=${key}&u=${encodeURIComponent(url)}`;
 }
 
 const qualityNum = (q?: string) => parseInt(q ?? '', 10) || 0;

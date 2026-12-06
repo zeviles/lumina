@@ -137,7 +137,11 @@ export function Settings() {
       <section className="glass card-section">
         <h2>Downloads</h2>
         <SettingRow title="Download folder" desc="Downloaded episodes are stored in the app's data folder.">
-          <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>Open folder</button>
+          {window.lumina.canOpenFolder ? (
+            <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>Open folder</button>
+          ) : (
+            <span className="muted small">Inside the app's storage</span>
+          )}
         </SettingRow>
       </section>
 

@@ -18,6 +18,8 @@
   --blur: blur(22px) saturate(170%);
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
   color-scheme: dark;
+  --sat: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --sab: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
 }
 
 * { box-sizing: border-box; }
@@ -30,6 +32,9 @@ body {
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
   user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  overscroll-behavior: none;
 }
 h1, h2, h3, h4 { margin: 0; font-weight: 650; letter-spacing: -0.01em; }
 h1 { font-size: 30px; }
@@ -357,7 +362,8 @@ input[type='range'] { accent-color: var(--primary); }
 /* ───── Player ───── */
 .player { position: fixed; inset: 0; z-index: 100; background: #000; display: flex; align-items: center; justify-content: center; animation: fade 0.25s; }
 .player video { width: 100%; height: 100%; object-fit: contain; background: #000; }
-.player video::cue { background: rgba(0,0,0,0.55); color: #fff; font-family: inherit; font-size: 1.6vw; text-shadow: 0 1px 2px #000; }
+.subs-overlay { position: absolute; left: 50%; bottom: 5%; transform: translateX(-50%); max-width: 86%; text-align: center; white-space: pre-line; font-size: clamp(16px, 2.3vw, 38px); font-weight: 600; line-height: 1.3; color: #fff; padding: 0.15em 0.6em; border-radius: 0.4em; background: rgba(0,0,0,0.42); text-shadow: 0 1px 3px #000, 0 0 2px #000; pointer-events: none; transition: bottom 0.35s var(--ease); }
+.subs-overlay.lift { bottom: 130px; }
 .player.hide-ui { cursor: none; }
 .player-top, .player-bottom { position: absolute; transition: opacity 0.35s var(--ease), transform 0.35s var(--ease); }
 .player.hide-ui .player-top { opacity: 0; transform: translateY(-10px); pointer-events: none; }
@@ -385,3 +391,81 @@ input[type='range'] { accent-color: var(--primary); }
 .menu button.on { color: var(--primary-2); font-weight: 700; }
 .player-center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .player-error { pointer-events: auto; display: flex; flex-direction: column; gap: 10px; padding: 22px 26px; max-width: 460px; text-align: center; align-items: center; }
+
+/* ───────────── Touch & phones ───────────── */
+.seek-flash { position: absolute; top: 50%; transform: translateY(-50%); font-weight: 700; font-size: 20px; padding: 14px 22px; border-radius: 99px; background: rgba(0,0,0,0.45); backdrop-filter: blur(8px); animation: fade 0.2s; pointer-events: none; }
+.seek-flash.left { left: 12%; }
+.seek-flash.right { right: 12%; }
+.touch-center { display: none; }
+.touch-device .touch-center { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); display: flex; gap: 44px; align-items: center; transition: opacity 0.3s var(--ease); }
+.touch-device .touch-center .icon-btn { width: 58px; height: 58px; border-radius: 50%; background: rgba(0,0,0,0.38); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.touch-device .touch-center .icon-btn.big { width: 80px; height: 80px; background: rgba(255,255,255,0.16); box-shadow: inset 0 1px 0 rgba(255,255,255,0.4); }
+.touch-device .player.hide-ui .touch-center, .touch-device .player.is-loading .touch-center { opacity: 0; pointer-events: none; }
+.touch-device .controls .volume,
+.touch-device .controls > .icon-btn[title^='Previous'],
+.touch-device .controls > .icon-btn[title^='Play'],
+.touch-device .controls > .icon-btn[title^='Next'] { display: none; }
+.touch-device .player-top { padding: calc(var(--sat) + 10px) 16px 40px; }
+.touch-device .player-bottom { left: 12px; right: 12px; bottom: calc(var(--sab) + 10px); }
+.touch-device .subs-overlay { font-size: clamp(15px, 4.6vmin, 28px); }
+.touch-device .subs-overlay.lift { bottom: 150px; }
+
+.preview-sheet { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; background: rgba(5,4,12,0.6); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); animation: fade 0.2s; }
+.hover-preview.touch { position: relative; width: min(380px, 92vw); pointer-events: auto; }
+.hover-preview.touch .hp-desc { -webkit-line-clamp: 8; }
+.hover-preview .btn { align-self: flex-start; margin-top: 4px; }
+
+@media (max-width: 820px) {
+  .app { flex-direction: column; gap: 0; padding: calc(var(--sat) + 6px) 8px 0; }
+  .sidebar.glass.strong { background: linear-gradient(140deg, rgba(255,255,255,0.12), rgba(255,255,255,0.03)), rgba(18, 14, 34, 0.93); }
+  .sidebar { position: fixed; z-index: 40; left: 8px; right: 8px; bottom: calc(var(--sab) + 8px); width: auto; height: 66px; flex-direction: row; padding: 6px; border-radius: 24px; -webkit-app-region: no-drag; }
+  .sidebar .logo, .sidebar .account-chip, .sidebar > .spacer { display: none; }
+  .sidebar nav { flex: 1; flex-direction: row; justify-content: space-around; gap: 2px; }
+  .nav-item { flex: 1; flex-direction: column; gap: 3px; padding: 7px 2px; font-size: 10.5px; border-radius: 16px; }
+  .nav-badge { position: absolute; top: 3px; right: 8px; margin: 0; }
+  .topbar { height: 46px; padding-right: 0; margin-bottom: 6px; gap: 8px; }
+  .top-search { flex: 1 1 0; width: auto; min-width: 0; }
+  .topbar > .spacer { display: none; }
+  .adult-indicator { display: none; }
+  .content { padding: 2px 2px calc(var(--sab) + 100px); }
+  h1 { font-size: 24px; }
+  .page { gap: 18px; }
+  .hero { height: 300px; border-radius: 22px; }
+  .hero-panel { left: 10px; right: 10px; bottom: 10px; width: auto; padding: 14px 16px; }
+  .hero-panel h1 { font-size: 21px; }
+  .hero-panel p { -webkit-line-clamp: 2; font-size: 13px; }
+  .row-head .icon-btn { display: none; }
+  .row-scroll { grid-auto-columns: 124px; gap: 12px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(106px, 1fr)); gap: 14px 10px; }
+  .card-title { font-size: 12.5px; }
+  .card:hover .card-img { transform: none; }
+  .anime-banner { height: 190px; margin-bottom: -110px; border-radius: 22px; }
+  .anime-head { flex-direction: column; align-items: center; margin: 0 4px; padding: 16px; text-align: center; }
+  .anime-cover { width: 132px; }
+  .anime-info { align-items: center; width: 100%; }
+  .anime-info h1 { font-size: 22px; }
+  .hero-meta, .genres, .anime-actions { justify-content: center; }
+  .desc { text-align: left; }
+  .episodes { padding: 14px; }
+  .episodes-head { flex-wrap: wrap; }
+  .episodes-head > .spacer { display: none; }
+  .source-select { flex: 1; }
+  .source-select select { flex: 1; min-width: 0; }
+  .ep-grid { grid-template-columns: 1fr; }
+  .search-bar { height: 50px; }
+  .filters { padding: 12px; gap: 10px; }
+  .filters label { flex: 1 1 40%; }
+  .filters select { min-width: 0; width: 100%; }
+  .tabs { width: 100%; overflow-x: auto; flex-wrap: nowrap; }
+  .tabs button { white-space: nowrap; }
+  .ext-toolbar .input { flex: 1; width: auto; min-width: 120px; }
+  .ext-toolbar .segmented { width: 100%; }
+  .ext-item { flex-wrap: wrap; }
+  .setting-row { flex-wrap: wrap; }
+  .inline-form { flex-direction: column; }
+  .account { flex-wrap: wrap; }
+  .toasts { bottom: calc(var(--sab) + 92px); width: 92vw; }
+  .toast { text-align: center; }
+  .modal { width: 94vw; }
+  .page-head { flex-wrap: wrap; }
+}

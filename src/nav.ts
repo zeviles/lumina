@@ -48,6 +48,19 @@ export function closePlayer() {
   emit();
 }
 
+/** Android back button: close the player, else go back. Returns false when there is nowhere to go. */
+export function handleBack(): boolean {
+  if (player) {
+    closePlayer();
+    return true;
+  }
+  if (stack.length > 1) {
+    goBack();
+    return true;
+  }
+  return false;
+}
+
 export const useRoute = () => useSyncExternalStore(subscribe, () => stack[stack.length - 1]);
 export const useCanGoBack = () => useSyncExternalStore(subscribe, () => stack.length > 1);
 export const usePlayer = () => useSyncExternalStore(subscribe, () => player);

@@ -1,6 +1,7 @@
 # Lumina
 
-An anime player for PC with a liquid-glass interface, AniList sync, and Mihon-style extension repositories.
+An anime player for Windows and Android with a liquid-glass interface, AniList sync, and Mihon-style extension repositories.
+Your progress syncs between devices through your AniList account.
 
 - **AniList login and sync.** Your lists, progress and scores come from AniList, so they stay the same on every device. Progress updates automatically when you finish an episode (the threshold is adjustable).
 - **Hover previews.** Hover over any anime to see its description, score, genres and airing info. After a second, a muted trailer plays.
@@ -10,17 +11,27 @@ An anime player for PC with a liquid-glass interface, AniList sync, and Mihon-st
 - **Offline downloads.** Download single episodes or every unwatched episode, HLS or MP4, with subtitles. Two download at a time.
 - **Player** with HLS/MP4, subtitles, quality picker, speed, resume, skip OP and auto-next.
 
-## Run it
+## Install
 
-**Windows:** run `Lumina-0.1.0-portable.exe`. No install needed. The first launch takes a few seconds while it unpacks.
+- **Windows:** run `Lumina-0.1.0-setup.exe`. It installs for your user (no admin needed) and adds Start-menu and desktop shortcuts. You can uninstall it from Windows Settings → Apps. `Lumina-0.1.0-portable.exe` runs without installing.
+- **Android 8+:** copy `Lumina-0.1.0.apk` to your phone, open it, and allow "Install unknown apps" for your browser or file manager when asked.
 
-**From source:**
+On Android:
+- A long-press on an anime shows the preview.
+- In the player, tap to show the controls and double-tap the left or right side to skip 10 seconds.
+- The player switches to fullscreen landscape.
+- Downloads keep running in the background, with a notification.
+
+## Build from source
 
 ```bash
 npm install
-npm start            # build and launch
-npm run dist:win     # build Windows .exe files into release/
+npm start              # run the desktop app
+npm run dist:win       # Windows installer + portable exe (works on Linux too, no Wine needed)
+npm run dist:android   # Android APK (needs Node 24+, JDK 21 and the Android SDK)
 ```
+
+The APK is signed with `android/lumina-release.jks`, configured in `android/keystore.properties`. Both files are git-ignored. **Back them up.** Android only installs an update if it's signed with the same key.
 
 ## Log in with AniList (one-time setup)
 
@@ -82,10 +93,16 @@ Lumina doesn't host or provide any content. What you can watch depends on the re
 ## Project layout
 
 ```
-electron/main.ts      window, AniList login, repos, extension host, media proxy, downloads
-electron/extHost.ts   sandboxed extension runner (utility process)
-src/                  React UI: pages/, player/, components/, lib/anilist.ts
+electron/main.ts      desktop: window, AniList login, repos, extension host, media proxy, downloads
+electron/extHost.ts   desktop: sandboxed extension runner (utility process)
+src/platform/android.ts   Android: the same API on Capacitor (extensions run in a sandboxed iframe)
+android/app/src/main/java/app/lumina/player/
+    LuminaNativePlugin.java  AniList login, player mode, downloads bridge
+    MediaServer.java         local stream proxy + offline file server (127.0.0.1)
+    Downloader.java          MP4/HLS downloads   DownloadService.java  background notification
+src/                  shared React UI: pages/, player/, components/, lib/anilist.ts
 sample-repo/          the built-in repository
+installer.nsi         Windows installer script
 ```
 
 ## Known limitations
@@ -93,4 +110,4 @@ sample-repo/          the built-in repository
 - ASS/SSA subtitle styling isn't supported yet. VTT and SRT work.
 - HLS streams with a separate audio playlist download only the video playlist.
 - An interrupted download has to be restarted.
-- Android is the next step: the UI is web-based, so it can be wrapped for Android using the same extensions.
+- The apps aren't code-signed, so Windows SmartScreen and Android ask you to confirm the install.

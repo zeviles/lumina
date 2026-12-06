@@ -12,7 +12,10 @@ const TRAILER_DELAY = 1100;
 export function AnimeCard({ media, progress, badge }: { media: Media; progress?: number; badge?: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
+  const [touchPreview, setTouchPreview] = useState(false);
   const timer = useRef<number | undefined>(undefined);
+  const pressTimer = useRef<number | undefined>(undefined);
+  const longPressed = useRef(false);
   useAppState((s) => s.settings.titleLang); // re-render on title language change
 
   const enter = () => {
@@ -25,7 +28,20 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
     clearTimeout(timer.current);
     setRect(null);
   };
-  useEffect(() => () => clearTimeout(timer.current), []);
+  useEffect(() => () => (clearTimeout(timer.current), clearTimeout(pressTimer.current)), []);
+
+  // Touch: long-press shows the preview, a normal tap opens the anime.
+  const pressStart = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse') return;
+    longPressed.current = false;
+    clearTimeout(pressTimer.current);
+    pressTimer.current = window.setTimeout(() => {
+      longPressed.current = true;
+      navigator.vibrate?.(12);
+      setTouchPreview(true);
+    }, 450);
+  };
+  const pressEnd = () => clearTimeout(pressTimer.current);
 
   const total = media.episodes;
   const accent = media.coverImage.color ?? '#8b7bff';
@@ -35,9 +51,17 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
       ref={ref}
       className="card"
       style={{ ['--accent' as any]: accent }}
-      onMouseEnter={enter}
-      onMouseLeave={leave}
+      onPointerEnter={(e) => e.pointerType === 'mouse' && enter()}
+      onPointerLeave={(e) => e.pointerType === 'mouse' && leave()}
+      onPointerDown={pressStart}
+      onPointerUp={pressEnd}
+      onPointerCancel={pressEnd}
+      onContextMenu={(e) => e.preventDefault()}
       onClick={() => {
+        if (longPressed.current) {
+          longPressed.current = false;
+          return;
+        }
         leave();
         navigate({ name: 'anime', id: media.id });
       }}
@@ -65,11 +89,18 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
           .join(' · ')}
       </div>
       {rect && createPortal(<HoverPreview media={media} rect={rect} />, document.body)}
+      {touchPreview &&
+        createPortal(
+          <div className="preview-sheet" onClick={(e) => (e.stopPropagation(), setTouchPreview(false))}>
+            <HoverPreview media={media} rect={null} onOpen={() => (setTouchPreview(false), navigate({ name: 'anime', id: media.id }))} />
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
 
-function HoverPreview({ media, rect }: { media: Media; rect: DOMRect }) {
+function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | null; onOpen?: () => void }) {
   const trailersOn = useAppState((s) => s.settings.trailerPreviews);
   const [showTrailer, setShowTrailer] = useState(false);
   const yt = media.trailer?.site === 'youtube' ? media.trailer.id : null;
@@ -82,14 +113,22 @@ function HoverPreview({ media, rect }: { media: Media; rect: DOMRect }) {
 
   const W = 360;
   const margin = 14;
-  const rightSpace = window.innerWidth - rect.right;
-  const left = rightSpace > W + margin * 2 ? rect.right + margin : Math.max(margin, rect.left - W - margin);
-  const top = Math.min(Math.max(56, rect.top - 20), window.innerHeight - 470);
+  let pos: React.CSSProperties = {};
+  if (rect) {
+    const rightSpace = window.innerWidth - rect.right;
+    const left = rightSpace > W + margin * 2 ? rect.right + margin : Math.max(margin, rect.left - W - margin);
+    const top = Math.min(Math.max(56, rect.top - 20), window.innerHeight - 470);
+    pos = { left, top, width: W };
+  }
   const desc = cleanDescription(media.description);
   const entry = media.mediaListEntry;
 
   return (
-    <div className="hover-preview glass strong" style={{ left, top, width: W, ['--accent' as any]: media.coverImage.color ?? '#8b7bff' }}>
+    <div
+      className={rect ? 'hover-preview glass strong' : 'hover-preview touch glass strong'}
+      style={{ ...pos, ['--accent' as any]: media.coverImage.color ?? '#8b7bff' }}
+      onClick={(e) => e.stopPropagation()}
+    >
       <div className="hp-media">
         {showTrailer && yt ? (
           <iframe
@@ -135,6 +174,11 @@ function HoverPreview({ media, rect }: { media: Media; rect: DOMRect }) {
           ))}
         </div>
         {media.studios?.nodes?.[0] && <div className="hp-studio">{media.studios.nodes[0].name}</div>}
+        {onOpen && (
+          <button className="btn primary" onClick={onOpen}>
+            Open
+          </button>
+        )}
       </div>
     </div>
   );

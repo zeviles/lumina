@@ -4,6 +4,9 @@ const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(chann
 
 contextBridge.exposeInMainWorld('lumina', {
   platform: process.platform,
+  proxyBase: 'lumina-media://proxy/',
+  dlBase: 'lumina-media://dl/',
+  canOpenFolder: true,
   store: {
     getAll: () => invoke('store:getAll'),
     set: (key: string, value: unknown) => invoke('store:set', key, value),
