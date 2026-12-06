@@ -23,7 +23,8 @@
       "dist/**",
       "dist-electron/**",
       "package.json",
-      "!dist/sample-repo/**"
+      "!dist/sample-repo/**",
+      "!node_modules/**"
     ],
     "directories": {
       "output": "release",
