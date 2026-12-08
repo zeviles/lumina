@@ -1041,7 +1041,8 @@ export function Player(props: PlayerProps) {
         <div className="spacer" />
         {party.status === 'live' && (
           <button className={cx('party-pill', partyOpen && 'on')} onClick={(e) => (e.stopPropagation(), setPartyOpen((x) => !x))} title="Watch party">
-            <IUsers size={15} /> Party · {party.members.length}
+            <IUsers size={15} /> <span className="pp-label">Party · </span>
+            {party.members.length}
           </button>
         )}
         {window.lumina.platform !== 'android' && (
@@ -1051,6 +1052,9 @@ export function Player(props: PlayerProps) {
         )}
         {online && <AudioToggle size="sm" onChange={changeAudio} />}
       </div>
+      {partyOpen && party.status === 'live' && (
+        <div className="player-party-backdrop" onClick={(e) => (e.stopPropagation(), setPartyOpen(false))} onPointerDown={(e) => e.stopPropagation()} />
+      )}
       {partyOpen && party.status === 'live' && (
         <div className="player-party glass strong" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
           <PartyPanel compact onClose={() => setPartyOpen(false)} />

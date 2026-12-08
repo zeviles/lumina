@@ -10,6 +10,7 @@
 // (APK extensions on Android, a failed download) keeps it listed for the others.
 import { useSyncExternalStore } from 'react';
 import { getState, setState } from '../state';
+import { toast } from './toast';
 import type { ExtMeta } from '../types';
 import { gql, SYNC_MEDIA_IDS } from './anilist';
 import { availableMap, refreshRepos } from './repos';
@@ -26,7 +27,10 @@ interface Snapshot {
   disabled: string[];
   /** v2: added/removed times, keyed 'ext:<id>' or 'repo:<url>'. Missing in v1 snapshots (everything counts as added). */
   stamps?: Record<string, Stamp>;
+  /** v3: each extension's settings with when they were last changed. Secrets (passwords, tokens, cookies) stay on the device. */
+  settings?: Record<string, { at: number; v: ExtValues }>;
 }
+type ExtValues = Record<string, string | boolean>;
 
 // ───── status for Settings ─────
 let status = '';
@@ -115,6 +119,19 @@ function stamp(key: string, on: boolean) {
 export const noteExtension = (id: string, on: boolean) => stamp('ext:' + id, on);
 /** Call when the user adds or removes a repository by hand. */
 export const noteRepo = (url: string, on: boolean) => stamp('repo:' + url, on);
+/** Call when the user saves an extension's settings. */
+export const noteExtSettings = (id: string) => stamp('set:' + id, true);
+
+const SECRET = /pass|token|cookie|secret|session|auth|key/i;
+/** Settings worth sharing: no secrets, nothing huge. */
+function shareable(v: ExtValues): ExtValues {
+  const out: ExtValues = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (SECRET.test(k) || (typeof x === 'string' && x.length > 400)) continue;
+    out[k] = x;
+  }
+  return out;
+}
 
 const mini = (e: ExtMeta): MiniExt => ({
   id: e.id,
@@ -199,6 +216,35 @@ async function doSync(): Promise<string> {
     // Turning extensions on and off stays per device.
     const disabled = local.disabled;
 
+    // Extension settings: the newest change for each extension wins. Secrets on this device are kept.
+    const localStamps = loadStamps();
+    const settings: NonNullable<Snapshot['settings']> = { ...(remote?.settings ?? {}) };
+    const mine = getState().extSettings;
+    let settingsChanged = false;
+    for (const id of cloudExtIds) {
+      const lv = mine[id];
+      const lat = localStamps['set:' + id]?.at ?? 0;
+      const r = settings[id];
+      if (lv && (!r || lat > r.at)) {
+        settings[id] = { at: lat, v: shareable(lv) };
+      } else if (r && (!lv || r.at > lat)) {
+        const next = { ...(lv ?? {}), ...r.v };
+        if (JSON.stringify(next) !== JSON.stringify(lv ?? {})) {
+          setState('extSettings', { ...getState().extSettings, [id]: next });
+          settingsChanged = true;
+        }
+        // Keep the remote time so the other device doesn't think this one changed it later.
+        const all = loadStamps();
+        all['set:' + id] = { on: true, at: r.at };
+        try {
+          localStorage.setItem(STAMPS, JSON.stringify(all));
+        } catch {
+          /* storage full */
+        }
+      }
+    }
+    for (const id of Object.keys(settings)) if (!cloudExtIds.includes(id)) delete settings[id];
+
     // Push the account's list. Extensions this device couldn't install stay listed for the others.
     const nowInstalled = getState().installed;
     const exts: Record<string, MiniExt> = {};
@@ -206,16 +252,22 @@ async function doSync(): Promise<string> {
       const e = nowInstalled[id] ? mini(nowInstalled[id]) : remote?.exts[id] ?? local.exts[id];
       if (e) exts[id] = e;
     }
-    const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps };
+    const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps, settings };
     const changed =
       !remote ||
       !remote.stamps ||
       !same(remote.repos, cloudRepos) ||
       !same(Object.keys(remote.exts), Object.keys(exts)) ||
-      JSON.stringify(remote.stamps) !== JSON.stringify(stamps);
+      JSON.stringify(remote.stamps) !== JSON.stringify(stamps) ||
+      JSON.stringify(remote.settings ?? {}) !== JSON.stringify(settings);
     if (changed) await writeSlot(slot.mediaId, await encode(merged));
     lastSig = signature();
-    const summary = added ? `Synced: ${added} extension${added > 1 ? 's' : ''} added` : 'Repositories and extensions are in sync';
+    lastAdded = added;
+    const summary = added
+      ? `Synced: ${added} extension${added > 1 ? 's' : ''} added from your other devices`
+      : settingsChanged
+        ? 'Synced: extension settings updated'
+        : 'Repositories and extensions are in sync';
     setStatus(`Last synced ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`);
     return summary;
   } catch (e: any) {
@@ -226,17 +278,32 @@ async function doSync(): Promise<string> {
 
 // ───── automatic syncing ─────
 let lastSig = '';
+let lastAdded = 0;
 const signature = () => {
   const s = getState();
-  return JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort()]);
+  return JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort(), s.extSettings]);
 };
 const enabled = () => !!getState().auth && (getState().settings.aniCloudSync ?? true) && !getState().settings.incognito;
 
-/** Syncs after login and start, when repositories or extensions change, and every 15 minutes. */
+/** Syncs after login and start, when you come back to the app, when repositories or extensions change, and every 15 minutes. */
 export function startCloudSync(): () => void {
+  let lastRun = 0;
   const quiet = () => {
-    if (enabled()) void syncCloudNow().catch(() => {});
+    if (!enabled()) return;
+    lastRun = Date.now();
+    void syncCloudNow()
+      .then((r) => {
+        // Tell the user when another device's extensions just arrived here.
+        if (lastAdded > 0) toast(r, 'success');
+      })
+      .catch(() => {});
   };
+  // Switching devices: when this one comes back to the front, catch up straight away (at most once a minute).
+  const onBack = () => {
+    if (document.visibilityState === 'visible' && Date.now() - lastRun > 60_000) quiet();
+  };
+  document.addEventListener('visibilitychange', onBack);
+  window.addEventListener('focus', onBack);
   const first = setTimeout(quiet, 6000);
   const timer = setInterval(quiet, 15 * 60_000);
   // Watch for local changes (checked every few seconds; cheap) and push them shortly after.
@@ -254,5 +321,7 @@ export function startCloudSync(): () => void {
     clearTimeout(pending);
     clearInterval(timer);
     clearInterval(watch);
+    document.removeEventListener('visibilitychange', onBack);
+    window.removeEventListener('focus', onBack);
   };
 }

@@ -4,7 +4,8 @@ import { availableMap, refreshRepos, useRepoData, useReposLoading } from '../lib
 import { setShowAdult } from '../lib/pin';
 import { normalizeRepoInput } from '../lib/repoParse';
 import { isPbUrl } from '../lib/pbRepo';
-import { noteExtension, noteRepo } from '../lib/cloudSync';
+import { noteExtSettings, noteExtension, noteRepo, syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
+import { navigate } from '../nav';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { getState, setState, useAppState } from '../state';
@@ -210,6 +211,8 @@ export function Extensions() {
           </button>
         </div>
       </div>
+
+      <SyncBar />
 
       <div className="ext-toolbar">
         <Segmented<Tab>
@@ -507,6 +510,7 @@ function ExtSettings({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) 
   }, [meta.id]);
   const save = () => {
     setState('extSettings', { ...getState().extSettings, [meta.id]: values });
+    noteExtSettings(meta.id);
     toast('Saved', 'success');
     onClose();
   };
@@ -657,5 +661,46 @@ function LazyList({ items, render }: { items: ExtMeta[]; render: (e: ExtMeta) =>
       <div className="ext-list">{items.slice(0, limit).map(render)}</div>
       {limit < items.length && <div ref={sentinel} className="muted pad small">Loading more… ({items.length - limit} left)</div>}
     </>
+  );
+}
+
+/** One line that says whether this device's extensions follow you to your other devices, with Sync now. */
+function SyncBar() {
+  const auth = useAppState((st) => st.auth);
+  const on = useAppState((st) => (st.settings.aniCloudSync ?? true) && !st.settings.incognito);
+  const status = useCloudSyncStatus();
+  const [busy, setBusy] = useState(false);
+  if (!auth)
+    return (
+      <div className="sync-bar glass">
+        <span>Log in to AniList and your extensions follow you to your phone, PC and tablet.</span>
+        <button className="btn sm glass" onClick={() => navigate({ name: 'settings' })}>
+          Log in
+        </button>
+      </div>
+    );
+  if (!on) return null;
+  return (
+    <div className="sync-bar glass">
+      <span>
+        <b>Synced across your devices</b> · {status.replace(/^Last synced/, 'last synced') || 'with your AniList account'}
+      </span>
+      <button
+        className="btn sm glass"
+        disabled={busy}
+        onClick={async () => {
+          setBusy(true);
+          try {
+            toast(await syncCloudNow(), 'success');
+          } catch (e: any) {
+            toast(`Sync failed: ${e.message}`, 'error');
+          } finally {
+            setBusy(false);
+          }
+        }}
+      >
+        {busy ? <Spinner size={14} /> : <IRefresh size={14} />} Sync now
+      </button>
+    </div>
   );
 }

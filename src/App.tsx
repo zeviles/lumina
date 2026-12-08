@@ -1,4 +1,8 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
+
+/** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
+const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
 import { goBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
 import { toast, useToasts } from './lib/toast';
@@ -42,6 +46,7 @@ import {
   IHome,
   ILibrary,
   IMenu,
+  IMore,
   IPuzzle,
   ISearch,
   ISettings,
@@ -135,6 +140,7 @@ export function App() {
   const incognito = useAppState((s) => s.settings.incognito);
   const party = usePartyState();
   const [partyOpen, setPartyOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const collapsed = useAppState((s) => s.settings.railCollapsed);
   const kind = useAppState((s) => s.settings.kind);
   const installed = useAppState((s) => s.installed);
@@ -315,12 +321,12 @@ export function App() {
             <IUsers size={15} />
             {party.status === 'live' && <span>{party.members.length}</span>}
           </button>
-          {partyOpen && (
+          {partyOpen && overlay(
             <div className="party-pop no-drag" onClick={() => setPartyOpen(false)}>
               <div className="party-pop-card glass strong" onClick={(e) => e.stopPropagation()}>
                 <PartyPanel onClose={() => setPartyOpen(false)} />
               </div>
-            </div>
+            </div>,
           )}
           <button
             className={incognito ? 'incognito-toggle on no-drag' : 'incognito-toggle no-drag'}
@@ -339,6 +345,38 @@ export function App() {
           <div className="no-drag">
             <KindToggle size="sm" />
           </div>
+          {/* Phones: the less-used buttons live in one menu, so the bar stays calm. */}
+          <button className="icon-btn glass no-drag top-more" onClick={() => setMoreOpen(true)} aria-label="More">
+            <IMore size={18} />
+            {(newUpdates > 0 || activeDownloads > 0 || party.status === 'live' || incognito) && <span className="dot" />}
+          </button>
+          {moreOpen && overlay(
+            <div className="sheet-backdrop more-sheet-backdrop no-drag" onClick={() => setMoreOpen(false)}>
+              <div className="more-sheet glass strong" onClick={(e) => e.stopPropagation()}>
+                <button onClick={() => (setMoreOpen(false), navigate({ name: 'updates' }))}>
+                  <IBell size={19} /> <span>Updates</span>
+                  {newUpdates > 0 && <em>{newUpdates}</em>}
+                </button>
+                <button onClick={() => (setMoreOpen(false), navigate({ name: 'downloads' }))}>
+                  <IDownload size={19} /> <span>Downloads</span>
+                  {activeDownloads > 0 && <em>{activeDownloads}</em>}
+                </button>
+                <button onClick={() => (setMoreOpen(false), setPartyOpen(true))}>
+                  <IUsers size={19} /> <span>Watch party</span>
+                  {party.status === 'live' && <em>{party.members.length}</em>}
+                </button>
+                <button onClick={() => updateSettings({ incognito: !incognito })}>
+                  <IIncognito size={19} /> <span>Incognito</span>
+                  <i className={incognito ? 'sw on' : 'sw'} />
+                </button>
+                {showAdult && (
+                  <button onClick={() => (setMoreOpen(false), void setShowAdult(false))}>
+                    <IShield size={19} /> <span>Hide 18+ content</span>
+                  </button>
+                )}
+              </div>
+            </div>,
+          )}
         </header>
         <main className="content" ref={contentRef}>
           {page}

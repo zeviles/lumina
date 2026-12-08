@@ -406,7 +406,7 @@ function CloudSyncSetting() {
       title="Sync extensions and repositories"
       desc={
         auth
-          ? `Keeps your repositories, installed extensions and their settings the same on every device you log in to with this AniList account. Stored privately in your AniList account (no other cloud). ${status}`
+          ? `Keeps your repositories, installed extensions and their settings (not passwords) the same on every device you log in to with this AniList account. Stored privately in your AniList account (no other cloud). ${status}`
           : 'Log in to AniList to keep repositories and extensions the same on all your devices.'
       }
     >

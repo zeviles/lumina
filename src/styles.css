@@ -1165,3 +1165,69 @@ html.window-effect .grain { display: none; }
 .party-invite .party-code { font: 800 22px/1 ui-monospace, 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.14em; padding: 10px 14px; border-radius: 12px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); user-select: all; white-space: nowrap; overflow: visible; text-overflow: clip; }
 .party-code-input { font: 700 16px/1 ui-monospace, 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
 .party-code-input::placeholder { letter-spacing: 0; font-weight: 400; text-transform: none; }
+
+/* ───── 0.7.4: watch party without overlap on phones, calmer phone top bar ───── */
+.party-pill { white-space: nowrap; flex: none; }
+.player-top .segmented { flex: none; }
+.player-party-backdrop { display: none; }
+@media (max-width: 600px), (max-height: 500px) {
+  .player-party-backdrop { display: block; position: absolute; inset: 0; z-index: 29; background: rgba(0,0,0,0.5); animation: fade 0.2s; }
+  .pp-label { display: none; }
+}
+/* Phones upright: the party is a sheet from the bottom, the video stays visible above it. */
+@media (max-width: 600px) and (min-height: 501px) {
+  .player-party { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 62%; border-radius: 22px 22px 0 0; padding: 14px 14px calc(14px + env(safe-area-inset-bottom)); animation: sheetUp 0.28s var(--ease); }
+  .player-party::before { content: ''; display: block; width: 40px; height: 4px; border-radius: 4px; background: rgba(255,255,255,0.25); margin: -4px auto 10px; }
+  .party-panel.compact .party-chat { height: 110px; }
+}
+/* Phones sideways: a panel down the right side, clear of the controls. */
+@media (max-height: 500px) {
+  .player-party { top: 8px; bottom: 8px; right: 8px; max-height: none; width: min(340px, 46%); }
+  .party-panel.compact .party-chat { height: auto; min-height: 60px; flex: 1; }
+  .party-panel.compact { min-height: 100%; }
+}
+@keyframes sheetUp { from { transform: translateY(100%); } to { transform: none; } }
+
+/* Top-bar party window on phones: a sheet with the page dimmed behind it. */
+@media (max-width: 560px) {
+  .party-pop { background: rgba(0,0,0,0.5); animation: fade 0.2s; }
+  .party-pop-card { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 85vh; border-radius: 22px 22px 0 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); animation: sheetUp 0.28s var(--ease); }
+  .party-pop-card::before { content: ''; display: block; width: 40px; height: 4px; border-radius: 4px; background: rgba(255,255,255,0.25); margin: -6px auto 10px; }
+}
+/* Phone top bar: back, search, SUB/DUB and one "more" menu. */
+.top-more { display: none; position: relative; }
+.top-more .dot { position: absolute; top: 6px; right: 6px; width: 8px; height: 8px; border-radius: 50%; background: var(--primary-2); box-shadow: 0 0 8px var(--accent); }
+.more-sheet-backdrop { position: fixed; inset: 0; z-index: 400; background: rgba(0,0,0,0.5); display: flex; align-items: flex-end; animation: fade 0.2s; }
+.more-sheet { width: 100%; border-radius: 22px 22px 0 0; padding: 10px 10px calc(14px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; animation: sheetUp 0.28s var(--ease); }
+.more-sheet::before { content: ''; display: block; width: 40px; height: 4px; border-radius: 4px; background: rgba(255,255,255,0.25); margin: 2px auto 8px; }
+.more-sheet button { display: flex; align-items: center; gap: 14px; padding: 14px 12px; border-radius: 14px; font: inherit; font-size: 15px; font-weight: 600; color: var(--text); text-align: left; }
+.more-sheet button:active { background: rgba(255,255,255,0.08); }
+.more-sheet button span { flex: 1; }
+.more-sheet em { font-style: normal; font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 99px; background: hsl(var(--hue) var(--acc-sat) 59% / 0.45); }
+.more-sheet .sw { width: 38px; height: 22px; border-radius: 99px; background: rgba(255,255,255,0.14); position: relative; transition: background 0.2s; }
+.more-sheet .sw::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.2s var(--ease); }
+.more-sheet .sw.on { background: var(--primary); }
+.more-sheet .sw.on::after { transform: translateX(16px); }
+@media (max-width: 560px) {
+  .top-more { display: inline-flex; }
+  .topbar .top-shortcuts, .topbar .party-btn, .topbar .incognito-toggle, .topbar .adult-indicator { display: none; }
+  .topbar > .spacer { display: block; flex: 1; }
+}
+@media (max-width: 560px) { .topbar .mobile-only.top-shortcuts { display: none !important; } }
+/* 0.7.4: extension sync bar */
+.sync-bar { display: flex; align-items: center; gap: 12px; padding: 10px 14px; border-radius: 14px; margin-bottom: 14px; font-size: 13px; color: var(--text-dim, rgba(255,255,255,0.7)); }
+.sync-bar span { flex: 1; min-width: 0; }
+.sync-bar b { color: var(--text); font-weight: 600; }
+.sync-bar .btn { flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px; }
+@media (max-width: 560px) { .sync-bar { padding: 9px 12px; font-size: 12px; } }
+/* 0.7.4: calmer extension cards on phones — one line each for name and details */
+@media (max-width: 560px) {
+  .ext-item { gap: 10px; padding: 10px 10px 10px 12px; }
+  .ext-item .ext-icon { width: 36px !important; height: 36px !important; font-size: 14px !important; }
+  .ext-body { min-width: 0; flex: 1; }
+  .ext-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+  .ext-body .muted.small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ext-actions { gap: 2px; flex-shrink: 0; }
+  .ext-actions .icon-btn { width: 32px; height: 32px; }
+}
+@media (max-width: 560px) { .ext-name .chip.type { display: none; } }
