@@ -31,6 +31,8 @@ const Reader = lazy(() => loadReader().then((m) => ({ default: m.Reader })));
 setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
 import { KindToggle } from './components/ui';
 import { warmExtensions } from './lib/extensions';
+import { retryFailed } from './lib/downloads';
+import { startCloudSync } from './lib/cloudSync';
 import {
   IBack,
   IBell,
@@ -82,6 +84,11 @@ function useBackgroundJobs() {
     const flush = () => void flushPendingSync();
     flush();
     window.addEventListener('online', flush);
+    // Back online after a drop: downloads that failed resume where they stopped (canceled ones stay canceled).
+    const resumeDownloads = () =>
+      void retryFailed(undefined, true).then((r) => r.ok && toast(`Back online: resuming ${r.ok} download${r.ok > 1 ? 's' : ''}`, 'success'));
+    window.addEventListener('online', resumeDownloads);
+    const stopCloud = startCloudSync();
     const syncTimer = setInterval(flush, 5 * 60_000);
     // Keep extensions current: now, then every 6 hours while the app is open.
     const updateExts = () =>
@@ -105,6 +112,8 @@ function useBackgroundJobs() {
     warmExtensions();
     return () => {
       stopAppUpdates();
+      stopCloud();
+      window.removeEventListener('online', resumeDownloads);
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);
       clearTimeout(indexFirst);
@@ -228,7 +237,7 @@ export function App() {
     r === 'downloads' ? activeDownloads : r === 'updates' ? newUpdates : r === 'extensions' ? extUpd : 0;
 
   return (
-    <div className={cx('app', `os-${window.lumina.platform}`, collapsed && 'rail-collapsed')}>
+    <div className={cx('app', `os-${window.lumina.platform}`, collapsed && 'rail-collapsed', (player || reader) && 'overlay-open')}>
       <Backdrop />
       <aside className="sidebar glass strong">
         <div className="logo">

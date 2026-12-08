@@ -158,6 +158,18 @@ export interface DownloadTask {
   pages?: string[];
   subtitles: { file: string; label?: string; lang?: string }[];
   createdAt: number;
+  /** Where it came from, so a failed download can be retried with fresh links. */
+  source?: DownloadSource;
+  /** What the files on disk belong to (page count / playlist); a retry that differs starts clean. */
+  resumeSig?: string;
+}
+
+export interface DownloadSource {
+  extId: string;
+  /** The source's title id. */
+  itemId?: string;
+  /** The episode or chapter id on the source. */
+  unitId: string;
 }
 
 export interface DownloadRequest {
@@ -173,4 +185,7 @@ export interface DownloadRequest {
   stream?: ExtStream;
   /** Chapter download. */
   pages?: ExtPageImage[];
+  source?: DownloadSource;
+  /** Retry this existing download in place (its finished files are kept). */
+  retryId?: string;
 }

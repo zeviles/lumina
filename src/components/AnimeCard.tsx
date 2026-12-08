@@ -2,23 +2,45 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cleanDescription, formatLabel, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
 import { navigate } from '../nav';
-import { useAppState } from '../state';
+import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
 import { Cover } from './Cover';
 import { playableUrl } from '../lib/extensions';
 import type { ExtSearchItem } from '../types';
 
-const HOVER_DELAY = 300;
+const HOVER_DELAY = 260;
 /** The trailer starts loading (hidden) as soon as the preview opens and fades in once YouTube is playing. */
-const TRAILER_REVEAL = 700;
+const TRAILER_REVEAL = 450;
+/** A clean embed: no controls, captions, annotations, related videos or keyboard; plays muted in a loop. */
+const trailerSrc = (id: string, opts: { muted?: boolean; controls?: boolean; start?: number } = {}) =>
+  `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=${opts.muted ? 1 : 0}&controls=${opts.controls ? 1 : 0}&modestbranding=1&playsinline=1&rel=0&iv_load_policy=3&cc_load_policy=0&disablekb=${opts.controls ? 0 : 1}&fs=${opts.controls ? 1 : 0}&loop=1&playlist=${id}${opts.start ? `&start=${opts.start}` : ''}`;
+
+/** The trailer on a title page: the art shows until YouTube is ready, then the video fades in. */
+export function TrailerFrame({ id, cover }: { id: string; cover?: string }) {
+  const [ready, setReady] = useState(false);
+  return (
+    <div className={ready ? 'trailer-stage ready' : 'trailer-stage'}>
+      {cover && <img className="trailer-poster" src={cover} alt="" />}
+      {!ready && <span className="trailer-spin" aria-hidden />}
+      <iframe
+        title="Trailer"
+        src={trailerSrc(id, { controls: true })}
+        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+        allowFullScreen
+        referrerPolicy="strict-origin-when-cross-origin"
+        onLoad={() => setTimeout(() => setReady(true), 250)}
+      />
+    </div>
+  );
+}
 
 // Warm up the connections to YouTube once, so the first trailer doesn't wait for DNS + TLS.
 let ytWarm = false;
 function warmYouTube() {
   if (ytWarm) return;
   ytWarm = true;
-  for (const href of ['https://www.youtube-nocookie.com', 'https://www.youtube.com', 'https://i.ytimg.com']) {
+  for (const href of ['https://www.youtube-nocookie.com', 'https://www.youtube.com', 'https://i.ytimg.com', 'https://www.google.com', 'https://jnn-pa.googleapis.com']) {
     const l = document.createElement('link');
     l.rel = 'preconnect';
     l.href = href;
@@ -26,6 +48,8 @@ function warmYouTube() {
     document.head.appendChild(l);
   }
 }
+
+const useTrailers = () => getState().settings.trailerPreviews;
 
 export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; progress?: number; badge?: string; typeTag?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -38,7 +62,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const blur = useAppState((s) => s.settings.blurAdult) && media.isAdult;
 
   const enter = () => {
-    if (media.trailer?.site === 'youtube') warmYouTube();
+    if (media.trailer?.site === 'youtube' && useTrailers()) warmYouTube();
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());
@@ -158,13 +182,15 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
           <iframe
             title="Trailer"
             className={showTrailer ? 'on' : ''}
-            src={`https://www.youtube-nocookie.com/embed/${yt}?autoplay=1&mute=1&controls=0&modestbranding=1&playsinline=1&rel=0&loop=1&playlist=${yt}&start=4`}
+            src={trailerSrc(yt, { muted: true, start: 4 })}
             allow="autoplay; encrypted-media"
+            referrerPolicy="strict-origin-when-cross-origin"
+            tabIndex={-1}
             onLoad={() => setLoaded(true)}
           />
         )}
         <div className="hp-fade" />
-        {yt && trailersOn && !showTrailer && <span className="hp-trailer-hint">Trailer loading…</span>}
+        {yt && trailersOn && !showTrailer && <span className="hp-trailer-bar" aria-hidden />}
       </div>
       <div className="hp-body">
         <h4>{titleOf(media)}</h4>
@@ -220,7 +246,25 @@ export function SourceImg({ src, headers, className, alt = '' }: { src?: string;
       alive = false;
     };
   }, [src, JSON.stringify(headers ?? {})]); // eslint-disable-line react-hooks/exhaustive-deps
-  return url ? <img className={className} src={url} alt={alt} loading="lazy" draggable={false} /> : <div className={`${className ?? ''} img-ph`} />;
+  const [viaProxy, setViaProxy] = useState(false);
+  useEffect(() => setViaProxy(false), [src]);
+  const onError = () => {
+    // Hot-link protected covers (common on 18+ sites) load through the local proxy with the site as referrer.
+    if (!src || viaProxy || !/^https?:/.test(src)) return;
+    setViaProxy(true);
+    let origin = '';
+    try {
+      origin = new URL(src).origin + '/';
+    } catch {
+      return;
+    }
+    void playableUrl(src, { Referer: origin, ...(headers ?? {}) }).then(setUrl, () => {});
+  };
+  return url ? (
+    <img className={className} src={url} alt={alt} loading="lazy" decoding="async" referrerPolicy="no-referrer" draggable={false} onError={onError} />
+  ) : (
+    <div className={`${className ?? ''} img-ph`} />
+  );
 }
 
 /** A title from a source (Browse → source catalog). */

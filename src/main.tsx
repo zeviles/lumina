@@ -5,6 +5,11 @@ import './styles.css';
 
 async function boot() {
   // Electron's preload defines window.lumina; on Android we install the native bridge.
+  // Development only: /?mock (desktop) or /?mock=android runs the UI in a plain browser.
+  if (import.meta.env.DEV && !(window as any).lumina && new URLSearchParams(location.search).has('mock')) {
+    const { installWebMock } = await import('./platform/webmock');
+    installWebMock();
+  }
   if (!(window as any).lumina) {
     const { installAndroidBridge } = await import('./platform/android');
     await installAndroidBridge();

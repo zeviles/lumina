@@ -1,7 +1,8 @@
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
 import { useEffect, useMemo, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
-import { sortStreams, sourceChapters, sourceEpisodes, sourcePages, sourceStreams } from '../lib/extensions';
+import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes } from '../lib/extensions';
+import { downloadChapter, downloadEpisode, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { toast } from '../lib/toast';
@@ -9,7 +10,47 @@ import { cx } from '../lib/util';
 import { useAppState } from '../state';
 import type { ExtChapter, ExtEpisode } from '../types';
 import { ErrorBox, Spinner } from './ui';
-import { IBook, ICheck, IDownload, IPlay, ISearch } from './icons';
+import { IBook, ICheck, IDownload, IPlay, IRefresh, ISearch } from './icons';
+import type { DownloadTask } from '../types';
+
+const sortByNumber = <T extends { number: number }>(list: T[] | undefined | null) => (list ? [...list].sort((a, b) => a.number - b.number) : null);
+
+/** The download button of one episode/chapter: shows whether it's saved, saving, or failed (tap to retry). */
+function UnitDownload({ task, onClick }: { task?: DownloadTask; onClick: () => void }) {
+  if (task?.status === 'done')
+    return (
+      <span className="unit-dl done" title="Downloaded">
+        <IDownload size={15} />
+      </span>
+    );
+  if (isActive(task))
+    return (
+      <span className="unit-dl busy" title={`Downloading ${Math.round((task!.progress ?? 0) * 100)}%`}>
+        <Spinner size={15} />
+      </span>
+    );
+  const failed = isFailed(task);
+  return (
+    <button
+      className={cx('icon-btn ch-dl', failed && 'retry')}
+      title={failed ? `Download failed${task?.error ? `: ${task.error}` : ''}. Retry (keeps what was saved)` : 'Download for offline'}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick();
+      }}
+    >
+      {failed ? <IRefresh size={16} /> : <IDownload size={16} />}
+    </button>
+  );
+}
+const queuedText = (r: StartResult[], unit: string) => {
+  const started = r.filter((x) => x === 'started').length;
+  const retried = r.filter((x) => x === 'retried').length;
+  const skipped = r.filter((x) => x === 'skipped').length;
+  return [started && `${started} ${unit}${started > 1 ? 's' : ''} queued`, retried && `${retried} resumed`, skipped && `${skipped} already downloaded`]
+    .filter(Boolean)
+    .join(' · ');
+};
 
 /** Runs `fn` over `items`, `n` at a time. */
 async function inParallel<T>(items: T[], n: number, fn: (x: T) => Promise<unknown>) {
@@ -36,9 +77,10 @@ export interface UnitTarget {
 export function EpisodeList({ t }: { t: UnitTarget }) {
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
-  const [episodes, setEpisodes] = useState<ExtEpisode[] | null>(null);
+  const [episodes, setEpisodes] = useState<ExtEpisode[] | null>(() => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const dlTasks = useDownloadTasks();
   const [meta, setMeta] = useState<EpisodeMetaMap>(() => (t.mediaId > 0 ? peekEpisodeMeta(t.mediaId) : {}));
   const maxEp = episodes?.length ? Math.floor(episodes[episodes.length - 1].number) : 0;
 
@@ -71,11 +113,12 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
 
   useEffect(() => {
     let alive = true;
-    setEpisodes(null);
+    // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
+    setEpisodes(sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
     setError('');
     sourceEpisodes(t.extId, t.itemId, audio)
-      .then((eps) => alive && setEpisodes([...(eps ?? [])].sort((a, b) => a.number - b.number)))
-      .catch((e) => alive && setError(e.message));
+      .then((eps) => alive && setEpisodes(sortByNumber(eps ?? [])))
+      .catch((e) => alive && (setError(e.message), setEpisodes(null)));
     return () => {
       alive = false;
     };
@@ -97,31 +140,27 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
     });
   };
 
-  const download = async (ep: ExtEpisode, quiet = false) => {
+  const download = async (ep: ExtEpisode, quiet = false): Promise<StartResult | null> => {
     try {
-      const streams = sortStreams((await sourceStreams(t.extId, ep.id, audio)) ?? [], audio);
-      if (!streams.length) throw new Error('No streams found');
-      await window.lumina.dl.start({
-        mediaId: t.mediaId,
-        mediaType: 'anime',
-        title: t.title,
-        episode: ep.number,
-        episodeTitle: ep.title,
-        cover: t.cover,
-        audio: streams[0].audio ?? audio,
-        totalEpisodes: t.total,
-        stream: streams[0],
-      });
-      if (!quiet) toast(`Downloading episode ${ep.number}`, 'success');
+      const r = await downloadEpisode(t, ep, audio);
+      if (!quiet) toast(r === 'skipped' ? `Episode ${ep.number} is already downloaded` : r === 'retried' ? `Resuming episode ${ep.number}` : `Downloading episode ${ep.number}`, 'success');
+      return r;
     } catch (e: any) {
       toast(`Episode ${ep.number}: ${e.message}`, 'error');
+      return null;
     }
   };
   const downloadMany = async (all: boolean) => {
-    const todo = (episodes ?? []).filter((e) => all || e.number > t.progress);
-    if (!todo.length) return toast(all ? 'No episodes to download' : 'No unwatched episodes to download');
+    // Only what isn't saved yet (failed ones are resumed), so nothing downloads twice.
+    const todo = (episodes ?? []).filter((e) => (all || e.number > t.progress) && (!findDownload(t.mediaId, 'anime', e.number) || isFailed(findDownload(t.mediaId, 'anime', e.number))));
+    if (!todo.length) return toast(all ? 'Every episode is already downloaded' : 'Every unwatched episode is already downloaded');
     toast(`Queuing ${todo.length} episode${todo.length === 1 ? '' : 's'}…`, 'success');
-    await inParallel(todo, 3, (ep) => download(ep, true));
+    const results: StartResult[] = [];
+    await inParallel(todo, 3, async (ep) => {
+      const r = await download(ep, true);
+      if (r) results.push(r);
+    });
+    if (results.length) toast(queuedText(results, 'episode'), 'success');
   };
 
   // Joined a watch party and had to pick a source: jump to the episode the party is on.
@@ -189,16 +228,7 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
                   </div>
                 )}
               </div>
-              <button
-                className="icon-btn"
-                title="Download for offline"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void download(ep);
-                }}
-              >
-                <IDownload size={17} />
-              </button>
+              <UnitDownload task={dlTasks && findDownload(t.mediaId, 'anime', ep.number)} onClick={() => void download(ep)} />
             </div>
           );
         })}
@@ -209,20 +239,21 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
 
 export function ChapterList({ t }: { t: UnitTarget }) {
   const readPos = useAppState((s) => s.readPos);
-  const [chapters, setChapters] = useState<ExtChapter[] | null>(null);
+  const [chapters, setChapters] = useState<ExtChapter[] | null>(() => sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const dlTasks = useDownloadTasks();
   const [desc, setDesc] = useState(true);
   const [find, setFind] = useState('');
   const [showAll, setShowAll] = useState(false);
 
   useEffect(() => {
     let alive = true;
-    setChapters(null);
+    setChapters(sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
     setError('');
     sourceChapters(t.extId, t.itemId)
-      .then((ch) => alive && setChapters([...(ch ?? [])].sort((a, b) => a.number - b.number)))
-      .catch((e) => alive && setError(e.message));
+      .then((ch) => alive && setChapters(sortByNumber(ch ?? [])))
+      .catch((e) => alive && (setError(e.message), setChapters(null)));
     return () => {
       alive = false;
     };
@@ -243,30 +274,27 @@ export function ChapterList({ t }: { t: UnitTarget }) {
     });
   };
 
-  const download = async (ch: ExtChapter, quiet = false) => {
+  const download = async (ch: ExtChapter, quiet = false): Promise<StartResult | null> => {
     try {
-      const pages = await sourcePages(t.extId, ch.id);
-      if (!pages?.length) throw new Error('No pages found');
-      await window.lumina.dl.start({
-        mediaId: t.mediaId,
-        mediaType: 'manga',
-        title: t.title,
-        episode: ch.number,
-        episodeTitle: ch.title,
-        cover: t.cover,
-        totalEpisodes: t.total,
-        pages,
-      });
-      if (!quiet) toast(`Downloading chapter ${ch.number}`, 'success');
+      const r = await downloadChapter(t, ch);
+      if (!quiet) toast(r === 'skipped' ? `Chapter ${ch.number} is already downloaded` : r === 'retried' ? `Resuming chapter ${ch.number}` : `Downloading chapter ${ch.number}`, 'success');
+      return r;
     } catch (e: any) {
       toast(`Chapter ${ch.number}: ${e.message}`, 'error');
+      return null;
     }
   };
   const downloadMany = async (all: boolean) => {
-    const todo = (chapters ?? []).filter((c) => all || c.number > t.progress);
-    if (!todo.length) return toast(all ? 'No chapters to download' : 'No unread chapters to download');
+    // Only what isn't saved yet (failed ones are resumed), so nothing downloads twice.
+    const todo = (chapters ?? []).filter((c) => (all || c.number > t.progress) && (!findDownload(t.mediaId, 'manga', c.number) || isFailed(findDownload(t.mediaId, 'manga', c.number))));
+    if (!todo.length) return toast(all ? 'Every chapter is already downloaded' : 'Every unread chapter is already downloaded');
     toast(`Queuing ${todo.length} chapter${todo.length === 1 ? '' : 's'}…`, 'success');
-    await inParallel(todo, 3, (c) => download(c, true));
+    const results: StartResult[] = [];
+    await inParallel(todo, 3, async (c) => {
+      const r = await download(c, true);
+      if (r) results.push(r);
+    });
+    if (results.length) toast(queuedText(results, 'chapter'), 'success');
   };
 
   if (error) return <ErrorBox error={error} onRetry={() => setReload((x) => x + 1)} />;
@@ -336,22 +364,12 @@ export function ChapterList({ t }: { t: UnitTarget }) {
                 </span>
               )}
               {ch.date ? <span className="ch-date small muted">{new Date(ch.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</span> : null}
-              {isRead ? (
+              {isRead && (
                 <span className="ch-read" title="Read">
                   <ICheck size={15} />
                 </span>
-              ) : (
-                <button
-                  className="icon-btn ch-dl"
-                  title="Download for offline"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void download(ch);
-                  }}
-                >
-                  <IDownload size={16} />
-                </button>
               )}
+              <UnitDownload task={dlTasks && findDownload(t.mediaId, 'manga', ch.number)} onClick={() => void download(ch)} />
             </div>
           );
         })}

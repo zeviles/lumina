@@ -83,6 +83,9 @@ const cache = new Map<string, { at: number; data: unknown }>();
 /** Thrown when AniList can't be reached at all (offline, DNS, blocked). */
 export class NetworkError extends Error {}
 
+/** Private, hidden list entries Lumina uses to sync repositories and extensions (see cloudSync.ts). Never shown. */
+export const SYNC_MEDIA_IDS = [207744, 207741, 208905];
+
 export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true } = {}): Promise<T> {
   const token = getState().auth?.token;
   const key = JSON.stringify([query, variables, !!token]);
@@ -369,6 +372,7 @@ export async function fetchLibrary(kind: MediaKind = 'anime', status?: ListStatu
   const byId = new Map<number, LibraryEntry>();
   for (const l of data.MediaListCollection.lists) {
     for (const e of l.entries) {
+      if (SYNC_MEDIA_IDS.includes(e.media.id)) continue;
       const cur = byId.get(e.id) ?? { ...e, lists: [] };
       if (l.isCustomList) cur.lists.push(l.name);
       byId.set(e.id, cur);

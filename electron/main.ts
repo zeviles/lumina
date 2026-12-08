@@ -1102,6 +1102,20 @@ function pushTask(task: DownloadTask, force = false) {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** A finished file from an earlier try (downloads write to .part first, so a file that exists is complete). */
+function haveFile(p: string) {
+  try {
+    return fs.statSync(p).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Downloads to `dest` through `dest.part`, which is renamed only once the file is complete. A .part left by an
+ * interrupted try is continued with a Range request when the server supports it (resume, not restart).
+ * Returns the bytes received now (0 when the file was already there).
+ */
 async function downloadFile(
   url: string,
   dest: string,
@@ -1109,10 +1123,24 @@ async function downloadFile(
   signal: AbortSignal,
   onProgress?: (received: number, total: number) => void,
 ): Promise<number> {
-  const r = await mediaFetch(url, headers, { signal });
+  if (haveFile(dest)) return 0;
+  const part = dest + '.part';
+  let have = 0;
+  try {
+    have = fs.statSync(part).size;
+  } catch {
+    /* nothing yet */
+  }
+  const r = await mediaFetch(url, have ? { ...headers, Range: `bytes=${have}-` } : headers, { signal });
+  if (r.status === 416 && have) {
+    await fsp.rename(part, dest); // the .part already holds the whole file
+    return 0;
+  }
   if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
-  const total = Number(r.headers.get('content-length')) || 0;
-  const out = fs.createWriteStream(dest);
+  const resumed = have > 0 && r.status === 206;
+  if (!resumed) have = 0;
+  const total = (Number(r.headers.get('content-length')) || 0) + have;
+  const out = fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' });
   let received = 0;
   const reader = r.body.getReader();
   try {
@@ -1121,11 +1149,12 @@ async function downloadFile(
       if (done) break;
       received += value.length;
       if (!out.write(value)) await new Promise((res) => out.once('drain', res));
-      onProgress?.(received, total);
+      onProgress?.(have + received, total);
     }
   } finally {
     await new Promise((res) => out.end(res));
   }
+  await retryFs(() => fsp.rename(part, dest));
   return received;
 }
 
@@ -1150,6 +1179,12 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
     return file;
   });
   if (!jobs.length) throw new Error('Playlist has no segments');
+  // A retry may get a different stream (another quality): then the old segments don't belong to it.
+  const sig = `${jobs.length}:${new URL(base).pathname}`;
+  if (task.resumeSig && task.resumeSig !== sig) {
+    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) if (!/^subd+.vtt$/.test(f)) await rmLocked(path.join(dir, f));
+  }
+  task.resumeSig = sig;
 
   let next = 0;
   let done = 0;
@@ -1176,6 +1211,12 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
 
 async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: string, signal: AbortSignal) {
   if (!pages.length) throw new Error('This chapter has no pages');
+  // A retry with a different page count is a different chapter version: start it clean.
+  const sig = String(pages.length);
+  if (task.resumeSig && task.resumeSig !== sig) {
+    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) await rmLocked(path.join(dir, f));
+  }
+  task.resumeSig = sig;
   const files: string[] = new Array(pages.length);
   let next = 0;
   let done = 0;
@@ -1205,6 +1246,7 @@ async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: str
 }
 
 async function runDownload(task: DownloadTask, req: DownloadRequest) {
+  if (active.has(task.id)) return;
   const ac = new AbortController();
   active.set(task.id, ac);
   const dir = path.join(dlDir(), task.id);
@@ -1215,6 +1257,13 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
     if (ac.signal.aborted) throw new Error('canceled');
     await fsp.mkdir(dir, { recursive: true });
     task.status = 'downloading';
+    task.error = undefined;
+    task.subtitles = [];
+    // Bytes already on disk from an earlier try count, so the size shown stays right.
+    task.bytes = 0;
+    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
+      if (!f.endsWith('.part')) task.bytes += (await fsp.stat(path.join(dir, f)).catch(() => ({ size: 0 }))).size;
+    }
     pushTask(task, true);
     if (req.pages) {
       await downloadPages(task, req.pages, dir, ac.signal);
@@ -1552,6 +1601,19 @@ function registerIpc() {
 
   ipcMain.handle('dl:list', () => downloads());
   ipcMain.handle('dl:start', (_e, req: DownloadRequest) => {
+    // The same episode/chapter never downloads twice: a finished or running one is returned as it is, and a
+    // failed or canceled one is retried in place (keeping the files it already has).
+    const type = req.mediaType ?? (req.pages ? 'manga' : 'anime');
+    const same = (t: DownloadTask) => t.mediaId === req.mediaId && (t.mediaType ?? 'anime') === type && t.episode === req.episode;
+    const prev = (req.retryId && downloads().find((t) => t.id === req.retryId)) || downloads().find(same);
+    if (prev) {
+      if (prev.status === 'done' || prev.status === 'queued' || prev.status === 'downloading' || active.has(prev.id)) return prev;
+      Object.assign(prev, { status: 'queued', error: undefined, source: req.source ?? prev.source, audio: req.audio ?? prev.audio });
+      if (!req.pages && req.stream) prev.kind = req.stream.type ?? 'mp4';
+      pushTask(prev, true);
+      void runDownload(prev, req);
+      return prev;
+    }
     const task: DownloadTask = {
       id: crypto.randomUUID(),
       mediaId: req.mediaId,
@@ -1568,6 +1630,7 @@ function registerIpc() {
       bytes: 0,
       subtitles: [],
       createdAt: Date.now(),
+      source: req.source,
     };
     store.downloads = [task, ...downloads()];
     saveStore();

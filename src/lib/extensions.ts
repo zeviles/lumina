@@ -130,6 +130,7 @@ export function sourceDown(id: string): string | null {
 /** Forget that a source was down (the user pressed Retry). */
 export function clearSourceDown(id: string) {
   downUntil.delete(id);
+  dropShared(id);
   for (const k of [...searchPageCache.keys()]) if (k.startsWith(id + '\u0000')) searchPageCache.delete(k);
 }
 const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
@@ -185,13 +186,80 @@ export function searchSource(id: string, query: string): Promise<ExtSearchItem[]
   searchCache.set(key, { at: Date.now(), p });
   return p;
 }
-export const popularPage = async (id: string, page = 1) => toPage(await callExt(id, 'getPopular', [page]));
-export const latestPage = async (id: string, page = 1) => toPage(await callExt(id, 'getLatest', [page]));
-export const sourceFilters = (id: string) => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]);
-export const sourceDetails = (id: string, itemId: string) => callExt<ExtDetails>(id, 'getDetails', [itemId]);
-export const sourceEpisodes = (id: string, itemId: string, audio?: Audio) =>
-  callExt<ExtEpisode[]>(id, 'getEpisodes', [itemId], audio);
-export const sourceChapters = (id: string, itemId: string) => callExt<ExtChapter[]>(id, 'getChapters', [itemId]);
+// ───────────── Shared results (fast on slow connections) ─────────────
+// The same request made twice at once runs once; recent results are reused; and the last result of the
+// catalog, title and episode/chapter lists is kept on disk so a page shows at once and refreshes behind.
+const memo = new Map<string, { at: number; p: Promise<unknown> }>();
+const SAVED_KEY = 'lumina.srccache';
+const SAVED_MAX = 80;
+let saved: Record<string, { at: number; v: unknown }> = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(SAVED_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+})();
+let saveTimer: number | undefined;
+function keep(key: string, v: unknown) {
+  try {
+    if (JSON.stringify(v).length > 300_000) return; // a huge list isn't worth the disk
+  } catch {
+    return;
+  }
+  saved[key] = { at: Date.now(), v };
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    const entries = Object.entries(saved).sort((a, b) => b[1].at - a[1].at).slice(0, SAVED_MAX);
+    saved = Object.fromEntries(entries);
+    for (let n = entries.length; n > 0; n = Math.floor(n * 0.7)) {
+      try {
+        localStorage.setItem(SAVED_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, n))));
+        return;
+      } catch {
+        /* storage full: keep fewer */
+      }
+    }
+  }, 800);
+}
+/** The last saved result for a request, shown while a fresh one loads (stale-while-revalidate). */
+export function peekSaved<T>(key: string): T | undefined {
+  return saved[key]?.v as T | undefined;
+}
+function shared<T>(key: string, ttl: number, run: () => Promise<T>, persist = false): Promise<T> {
+  const hit = memo.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.p as Promise<T>;
+  const p = run();
+  memo.set(key, { at: Date.now(), p });
+  p.then((v) => persist && keep(key, v), () => memo.delete(key));
+  if (memo.size > 300) memo.delete(memo.keys().next().value!);
+  return p;
+}
+/** Forget the shared results of one source (the user pressed Retry or Refresh). */
+export function dropShared(id: string) {
+  for (const k of [...memo.keys()]) if (k.includes(`:${id}:`)) memo.delete(k);
+}
+export const cacheKeys = {
+  popular: (id: string, page: number) => `pop:${id}:${page}`,
+  latest: (id: string, page: number) => `lat:${id}:${page}`,
+  details: (id: string, itemId: string) => `det:${id}:${itemId}`,
+  episodes: (id: string, itemId: string, audio: Audio) => `eps:${id}:${itemId}:${audio}`,
+  chapters: (id: string, itemId: string) => `chs:${id}:${itemId}`,
+};
+const MIN = 60_000;
+export const popularPage = (id: string, page = 1) =>
+  shared(cacheKeys.popular(id, page), 10 * MIN, async () => toPage(await callExt(id, 'getPopular', [page])), page === 1);
+export const latestPage = (id: string, page = 1) =>
+  shared(cacheKeys.latest(id, page), 5 * MIN, async () => toPage(await callExt(id, 'getLatest', [page])), page === 1);
+export const sourceFilters = (id: string) =>
+  shared(`flt:${id}:`, 60 * MIN, () => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]));
+export const sourceDetails = (id: string, itemId: string) =>
+  shared(cacheKeys.details(id, itemId), 30 * MIN, () => callExt<ExtDetails>(id, 'getDetails', [itemId]), true);
+export const sourceEpisodes = (id: string, itemId: string, audio?: Audio) => {
+  const a = audio ?? getState().settings.audio;
+  return shared(cacheKeys.episodes(id, itemId, a), 5 * MIN, () => callExt<ExtEpisode[]>(id, 'getEpisodes', [itemId], a), true);
+};
+export const sourceChapters = (id: string, itemId: string) =>
+  shared(cacheKeys.chapters(id, itemId), 5 * MIN, () => callExt<ExtChapter[]>(id, 'getChapters', [itemId]), true);
 // Page lists are cached so the next chapter can be fetched while you read the current one.
 const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
 export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
@@ -232,6 +300,14 @@ export function sourceStreams(id: string, episodeId: string, audio?: Audio): Pro
   streamCache.set(key, { at: Date.now(), p });
   p.catch(() => streamCache.delete(key));
   return p;
+}
+
+/** Which titles and sources to show while 18+ is on: everything, only general ones, or only 18+ ones. */
+export type AdultFilter = 'all' | 'safe' | 'adult';
+/** With 18+ off, adult things never show. With it on, the filter decides. */
+export function passesAdult(nsfw: boolean | undefined, showAdult: boolean, filter: AdultFilter = 'all') {
+  if (!showAdult) return !nsfw;
+  return filter === 'all' || (filter === 'safe' ? !nsfw : !!nsfw);
 }
 
 export const supports = (e: ExtMeta, kind: 'anime' | 'manga') => (e.type ?? 'anime') === kind || e.type === 'multi';

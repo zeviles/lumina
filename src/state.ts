@@ -47,6 +47,14 @@ export interface Settings {
   historyHiddenExts: string[];
   /** Blur 18+ covers until hovered (when 18+ is shown). */
   blurAdult: boolean;
+  /** Set once blurAdult was turned off by the 0.7.0 migration (18+ covers show when 18+ is on). */
+  blurAdultV2?: boolean;
+  /** Sources page: show all titles and sources, only general ones, or only 18+ ones (while 18+ is on). */
+  sourceAdultFilter: 'all' | 'safe' | 'adult';
+  /** Fraction of a chapter's pages read before it counts as read (0.5 – 1). */
+  readThreshold: number;
+  /** Sync installed extensions and repositories through your AniList account. */
+  aniCloudSync: boolean;
   /** SHA-256 of the PIN that guards the 18+ switch and hidden categories. Empty = no PIN. */
   pinHash: string;
 
@@ -120,7 +128,11 @@ export const defaultSettings: Settings = {
   kind: 'anime',
   blockedTags: [],
   historyHiddenExts: [],
-  blurAdult: true,
+  blurAdult: false,
+  blurAdultV2: true,
+  sourceAdultFilter: 'all',
+  readThreshold: 1,
+  aniCloudSync: true,
   pinHash: '',
   glassOpacity: 0.55,
   blurRadius: 22,
@@ -302,6 +314,8 @@ export async function initState() {
   if (!String(s.settings.updateFeed ?? '').trim()) s.settings.updateFeed = defaultSettings.updateFeed;
   // 0.5.4: finishing a chapter goes straight on to the next one by default.
   if (!raw.settings?.readerAutoNextV2) s.settings = { ...s.settings, readerAutoNext: true, readerAutoNextV2: true };
+  // 0.7.0: with 18+ on, adult covers show plainly (blurring stays available in Settings).
+  if (!raw.settings?.blurAdultV2) s.settings = { ...s.settings, blurAdult: false, blurAdultV2: true };
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
   // Remember who's logged in, for one-click "Continue as …" if the login is ever lost.
   if (s.auth?.user && !s.lastAniUser) {

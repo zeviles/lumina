@@ -6,6 +6,8 @@ import { toast } from '../lib/toast';
 import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
 import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
+import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
+import { DeviceSync } from '../components/DeviceSync';
 import { IExternal, IX } from '../components/icons';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
@@ -28,7 +30,7 @@ export function Settings() {
         >
           <Toggle checked={s.showAdult} onChange={(v) => void setShowAdult(v)} />
         </SettingRow>
-        <SettingRow title="Blur 18+ covers" desc="When 18+ is shown, adult covers stay blurred until you hover or open them.">
+        <SettingRow title="Blur 18+ covers" desc="When 18+ is shown, adult covers stay blurred until you hover or open them. Off: they show like any other cover.">
           <Toggle checked={s.blurAdult} onChange={(v) => updateSettings({ blurAdult: v })} />
         </SettingRow>
         <BlockedTags />
@@ -79,9 +81,7 @@ export function Settings() {
         <SettingRow title="Manga language" desc="English picks English sources and shows English edition covers. Original picks sources in the title's own language (Japanese, Korean or Chinese). You can also switch from the top bar on the Manga tab.">
           <LangToggle size="sm" />
         </SettingRow>
-        <SettingRow title="Preferred reading mode" desc="Used for every series that has no mode of its own. Picking a mode inside the reader (or pressing M) keeps it for that series.">
-          <Segmented<ReaderMode> size="sm" value={s.readerMode} onChange={(v) => updateSettings({ readerMode: v })} options={READER_MODES.map((m) => ({ value: m.value, label: m.short }))} />
-        </SettingRow>
+        <ReadingModePicker />
         <SettingRow title="Read long-strip chapters as webtoons" desc="When a series has no mode of its own and its pages are long vertical strips, open it in Webtoon mode.">
           <Toggle checked={s.readerAutoDetect ?? true} onChange={(v) => updateSettings({ readerAutoDetect: v })} />
         </SettingRow>
@@ -108,7 +108,7 @@ export function Settings() {
         <SettingRow title="Webtoon: go on to the next chapter by itself" desc="At the end of a chapter, the next one opens after 3 seconds (auto-scroll keeps going).">
           <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
         </SettingRow>
-        <SettingRow title="Update AniList when a chapter is finished" desc="Counts a chapter as read when you reach its last page.">
+        <SettingRow title="Update AniList when a chapter is read" desc="Counts a chapter (or a light novel chapter) as read once you reach the share of pages set in Chapter counts as read at (AniList account, above).">
           <Toggle checked={s.readerSync} onChange={(v) => updateSettings({ readerSync: v })} />
         </SettingRow>
       </section>
@@ -142,6 +142,8 @@ export function Settings() {
           </SettingRow>
         )}
       </section>
+
+      <DeviceSync />
 
       <Backup />
 
@@ -263,7 +265,140 @@ function Account() {
           <span>{Math.round(s.syncThreshold * 100)}%</span>
         </div>
       </SettingRow>
+      <ReadThreshold />
+      <CloudSyncSetting />
     </section>
+  );
+}
+
+/** Manga and light novels: how much of a chapter you need to read before it counts as read (and syncs). */
+function ReadThreshold() {
+  const v = useAppState((st) => st.settings.readThreshold ?? 1);
+  const pct = Math.round(v * 100);
+  return (
+    <SettingRow title="Chapter counts as read at" desc={pct >= 100 ? 'Manga and light novels: a chapter counts as read on its last page.' : `Manga and light novels: a chapter counts as read once you've seen ${pct}% of its pages.`}>
+      <div className="range-wrap">
+        <input type="range" min={50} max={100} step={5} value={pct} onChange={(e) => updateSettings({ readThreshold: Number(e.target.value) / 100 })} aria-label="Chapter counts as read at" />
+        <span>{pct >= 100 ? 'Last page' : `${pct}%`}</span>
+      </div>
+    </SettingRow>
+  );
+}
+
+/** The default reading mode, as cards that explain each mode (fits phones; the old switch overflowed). */
+function ReadingModePicker() {
+  const mode = useAppState((st) => st.settings.readerMode);
+  const series = useAppState((st) => st.readerSeries ?? {});
+  const others = Object.values(series).filter((x) => x.mode && x.mode !== mode).length;
+  return (
+    <div className="setting-row col">
+      <div>
+        <div className="setting-title">Preferred reading mode</div>
+        <div className="muted small">Used for every series without a mode of its own. Picking a mode in the reader (or pressing M) keeps it for that series.</div>
+      </div>
+      <div className="mode-cards" role="radiogroup" aria-label="Preferred reading mode">
+        {READER_MODES.map((m) => (
+          <button key={m.value} role="radio" aria-checked={m.value === mode} className={m.value === mode ? 'mode-card on' : 'mode-card'} onClick={() => updateSettings({ readerMode: m.value })}>
+            <ModeGlyph mode={m.value} />
+            <b>{m.label}</b>
+            <span className="small muted">{m.hint}</span>
+          </button>
+        ))}
+      </div>
+      {others > 0 && (
+        <div className="mode-scope small">
+          <span className="muted">
+            {others} series {others === 1 ? 'uses' : 'use'} another mode of {others === 1 ? 'its' : 'their'} own.
+          </span>
+          <button className="btn sm glass" onClick={() => setState('readerSeries', {})}>
+            Use {READER_MODES.find((x) => x.value === mode)?.label} for all
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** A tiny picture of how pages are laid out in each mode. */
+function ModeGlyph({ mode }: { mode: ReaderMode }) {
+  const page = (x: number, y: number, w = 14, h = 20, on = false) => <rect x={x} y={y} width={w} height={h} rx={2} className={on ? 'on' : ''} />;
+  return (
+    <svg className="mode-glyph" viewBox="0 0 48 32" aria-hidden>
+      {mode === 'webtoon' && (
+        <>
+          {page(17, -6, 14, 12)}
+          {page(17, 8, 14, 16, true)}
+          {page(17, 26, 14, 12)}
+        </>
+      )}
+      {mode === 'ltr' && (
+        <>
+          {page(9, 6, 14, 20, true)}
+          {page(27, 6)}
+          <path d="M40 16h5m-2-2 2 2-2 2" />
+        </>
+      )}
+      {mode === 'rtl' && (
+        <>
+          {page(25, 6, 14, 20, true)}
+          {page(7, 6)}
+          <path d="M8 16H3m2-2-2 2 2 2" />
+        </>
+      )}
+      {mode === 'vertical' && (
+        <>
+          {page(17, 2, 14, 20, true)}
+          <path d="M24 26v5m-2-2 2 2 2-2" />
+        </>
+      )}
+      {mode === 'double' && (
+        <>
+          {page(9, 6, 15, 20, true)}
+          {page(24, 6, 15, 20, true)}
+        </>
+      )}
+    </svg>
+  );
+}
+
+/** Extensions and repositories follow your AniList account to other devices. */
+function CloudSyncSetting() {
+  const on = useAppState((st) => st.settings.aniCloudSync ?? true);
+  const auth = useAppState((st) => st.auth);
+  const status = useCloudSyncStatus();
+  const [busy, setBusy] = useState(false);
+  return (
+    <SettingRow
+      title="Sync extensions and repositories"
+      desc={
+        auth
+          ? `Keeps your repositories, installed extensions and their settings the same on every device you log in to with this AniList account. Stored privately in your AniList account (no other cloud). ${status}`
+          : 'Log in to AniList to keep repositories and extensions the same on all your devices.'
+      }
+    >
+      <div className="row-actions">
+        {auth && on && (
+          <button
+            className="btn sm glass"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                const r = await syncCloudNow();
+                toast(r, 'success');
+              } catch (e: any) {
+                toast(`Sync failed: ${e.message}`, 'error');
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? 'Syncing…' : 'Sync now'}
+          </button>
+        )}
+        <Toggle checked={on} onChange={(v) => updateSettings({ aniCloudSync: v })} />
+      </div>
+    </SettingRow>
   );
 }
 

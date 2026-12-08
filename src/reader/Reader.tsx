@@ -285,12 +285,15 @@ export function Reader(props: ReaderProps) {
   const spreadIdx = Math.max(0, spreads.findIndex((sp) => sp.includes(page)));
   const lastIdx = (pages?.length ?? 1) - 1;
   const atEnd = !!pages && (paged ? spreads[spreadIdx]?.includes(lastIdx) : page >= lastIdx);
+  // "Counts as read at" (Settings): the share of pages seen before the chapter counts as read.
+  const seenPage = paged ? Math.max(page, ...(spreads[spreadIdx] ?? [page])) : page;
+  const readEnough = !!pages && (atEnd || (seenPage + 1) / pages.length >= Math.min(1, Math.max(0.5, s.readThreshold ?? 1)));
 
   // Save position + mark read at the end
   useEffect(() => {
     if (!pages || isIncognito()) return;
     setState('readPos', { ...getState().readPos, [posKey]: { page, total: pages.length, at: Date.now() } });
-    if (atEnd && !markedRead.current) {
+    if (readEnough && !markedRead.current) {
       markedRead.current = true;
       const st = getState();
       setState('readLocal', { ...st.readLocal, [mediaId]: Math.max(st.readLocal[mediaId] ?? 0, Math.floor(number)) });
@@ -301,7 +304,7 @@ export function Reader(props: ReaderProps) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pages, atEnd]);
+  }, [page, pages, readEnough]);
 
   // Prefetch upcoming pages
   useEffect(() => {

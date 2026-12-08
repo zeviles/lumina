@@ -38,17 +38,20 @@ const BUILTIN_REPO = 'builtin:sample-repo';
 async function getAll() {
   const out: Record<string, unknown> = {};
   const { keys } = await Preferences.keys();
-  for (const k of keys) {
-    if (k.startsWith('extcode:') || k === 'auth') continue;
-    const { value } = await Preferences.get({ key: k });
-    if (value != null) {
-      try {
-        out[k] = JSON.parse(value);
-      } catch {
-        /* ignore corrupt value */
-      }
-    }
-  }
+  // Read every saved value at once (one by one made startup slow with many keys).
+  await Promise.all(
+    keys
+      .filter((k) => !k.startsWith('extcode:') && k !== 'auth')
+      .map(async (k) => {
+        const { value } = await Preferences.get({ key: k });
+        if (value == null) return;
+        try {
+          out[k] = JSON.parse(value);
+        } catch {
+          /* ignore corrupt value */
+        }
+      }),
+  );
   // The AniList login is kept encrypted with the Android Keystore.
   try {
     const { value } = await Native.secureGet({ key: 'auth' });
@@ -148,6 +151,7 @@ addEventListener('message', async (e) => {
   try {
     let mod = mods[m.key];
     if (!mod) {
+      if (!m.code) throw new Error('The extension was unloaded. Try again.');
       const module = { exports: {} };
       new Function('module', 'exports', 'fetch', m.code)(module, module.exports, sfetch);
       mod = mods[m.key] = module.exports;
@@ -181,7 +185,8 @@ async function onFrameMessage(e: MessageEvent) {
   const m = e.data;
   if (m.t === 'fetch') {
     try {
-      const r = await CapacitorHttp.request({ url: m.url, method: m.method, headers: m.headers, data: m.body, responseType: 'text' });
+      // Fail a dead or stalled site in seconds instead of hanging the whole call on a slow connection.
+      const r = await CapacitorHttp.request({ url: m.url, method: m.method, headers: m.headers, data: m.body, responseType: 'text', connectTimeout: 15_000, readTimeout: 30_000 });
       post({ t: 'fetchRes', id: m.id, status: r.status, headers: r.headers, body: typeof r.data === 'string' ? r.data : JSON.stringify(r.data) });
     } catch (err: any) {
       post({ t: 'fetchRes', id: m.id, error: String(err?.message ?? err) });
@@ -210,12 +215,32 @@ function ensureFrame() {
   return frameReady;
 }
 
+// Extension code is read from storage once and sent into the sandbox once per version; every later call
+// only sends the method and its arguments (re-sending a large script on each call made sources slow).
+const codeCache = new Map<string, Promise<string | null>>();
+const loadedInFrame = new Set<string>();
+function extCode(id: string, key: string) {
+  let p = codeCache.get(key);
+  if (!p) {
+    p = Preferences.get({ key: `extcode:${id}` }).then((r) => r.value ?? null);
+    codeCache.set(key, p);
+    p.then((c) => !c && codeCache.delete(key), () => codeCache.delete(key));
+  }
+  return p;
+}
+function forgetExtCode(id: string) {
+  for (const k of [...codeCache.keys()]) if (k.startsWith(id + '@')) codeCache.delete(k);
+}
+
 async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = getState().installed[id];
   if (!meta) throw new Error(`Extension "${id}" is not installed`);
-  const { value: code } = await Preferences.get({ key: `extcode:${id}` });
-  if (!code) throw new Error(`${meta.name} is missing its code. Reinstall it.`);
+  const key = `${id}@${meta.version}@${meta.installedAt}`;
+  const inFrame = loadedInFrame.has(key);
+  const code = inFrame ? '' : await extCode(id, key);
+  if (!inFrame && !code) throw new Error(`${meta.name} is missing its code. Reinstall it.`);
   await ensureFrame();
+  if (!inFrame) loadedInFrame.add(key);
   const reqId = ++reqSeq;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -228,7 +253,7 @@ async function callExtension(id: string, method: string, args: unknown[], ctx: R
     post({
       t: 'call',
       reqId,
-      key: `${id}@${meta.version}@${meta.installedAt}`,
+      key,
       code,
       method,
       args,
@@ -285,10 +310,12 @@ export async function installAndroidBridge() {
           throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
         }
         await Preferences.set({ key: `extcode:${meta.id}`, value: code });
+        forgetExtCode(meta.id);
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
       },
       uninstall: async (id) => {
         await Preferences.remove({ key: `extcode:${id}` });
+        forgetExtCode(id);
         const next = { ...getState().installed };
         delete next[id];
         return setInstalled(next);

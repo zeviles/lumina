@@ -75,7 +75,45 @@ final class Downloader {
         listener.onUpdate(copy);
     }
 
+    /** The existing download of the same episode/chapter (or the one asked to retry), if any. */
+    private synchronized JSONObject existing(JSONObject req, String type) {
+        String retryId = req.optString("retryId", "");
+        double ep = req.optDouble("episode", 0);
+        for (JSONObject t : tasks) if (!retryId.isEmpty() && t.optString("id").equals(retryId)) return t;
+        for (JSONObject t : tasks) {
+            if (t.optInt("mediaId") == req.optInt("mediaId") && t.optString("mediaType", "anime").equals(type) && t.optDouble("episode", -1) == ep) return t;
+        }
+        return null;
+    }
+
     JSONObject start(JSONObject req) throws Exception {
+        JSONArray reqPages = req.optJSONArray("pages");
+        String type = req.optString("mediaType", reqPages != null ? "manga" : "anime");
+        // The same episode/chapter never downloads twice: a finished or running one is returned as it is, and a
+        // failed or canceled one is retried in place, keeping the files it already saved.
+        JSONObject prev = existing(req, type);
+        if (prev != null) {
+            String st = prev.optString("status");
+            if (st.equals("done") || st.equals("queued") || st.equals("downloading") || cancels.containsKey(prev.optString("id"))) return prev;
+            JSONObject stream = req.optJSONObject("stream");
+            if (stream == null) stream = new JSONObject();
+            if (reqPages != null) stream.put("__pages", reqPages);
+            synchronized (prev) {
+                prev.put("status", "queued");
+                prev.remove("error");
+                if (req.has("source")) prev.put("source", req.getJSONObject("source"));
+                if (req.has("audio")) prev.put("audio", req.optString("audio"));
+                if (reqPages == null) prev.put("kind", stream.optString("type", "mp4"));
+            }
+            AtomicBoolean cancel = new AtomicBoolean(false);
+            cancels.put(prev.optString("id"), cancel);
+            active.incrementAndGet();
+            DownloadService.update(ctx, active.get());
+            push(prev, true);
+            final JSONObject st2 = stream;
+            taskPool.execute(() -> run(prev, st2, cancel));
+            return prev;
+        }
         JSONObject task = new JSONObject();
         String id = UUID.randomUUID().toString();
         task.put("id", id);
@@ -97,6 +135,7 @@ final class Downloader {
         task.put("bytes", 0);
         task.put("subtitles", new JSONArray());
         task.put("createdAt", System.currentTimeMillis());
+        if (req.has("source")) task.put("source", req.getJSONObject("source"));
         synchronized (this) { tasks.add(0, task); }
         AtomicBoolean cancel = new AtomicBoolean(false);
         cancels.put(id, cancel);
@@ -134,23 +173,61 @@ final class Downloader {
         return h;
     }
 
+    /**
+     * Downloads to dest through dest.part, renamed only when complete (so a file that exists is finished and is
+     * skipped on a retry). A .part left by an interrupted try is continued with a Range request when the server
+     * allows it. Returns the bytes received now.
+     */
     private long downloadFile(String url, File dest, Map<String, String> headers, AtomicBoolean cancel, ProgressCb cb) throws Exception {
-        HttpURLConnection c = MediaServer.open(url, headers, null);
+        if (dest.exists() && dest.length() > 0) return 0;
+        File part = new File(dest.getPath() + ".part");
+        long have = part.exists() ? part.length() : 0;
+        Map<String, String> h = headers;
+        if (have > 0) {
+            h = new HashMap<>(headers);
+            h.put("Range", "bytes=" + have + "-");
+        }
+        HttpURLConnection c = MediaServer.open(url, h, null);
         int code = c.getResponseCode();
+        if (code == 416 && have > 0) {
+            if (!part.renameTo(dest)) throw new IOException("Couldn't save " + dest.getName());
+            return 0;
+        }
         if (code >= 400) throw new IOException("HTTP " + code);
-        long total = c.getContentLengthLong();
+        boolean resumed = have > 0 && code == 206;
+        if (!resumed) have = 0;
+        long len = c.getContentLengthLong();
+        long total = len > 0 ? len + have : -1;
         long got = 0;
         byte[] buf = new byte[64 * 1024];
-        try (InputStream in = c.getInputStream(); OutputStream out = new BufferedOutputStream(new FileOutputStream(dest))) {
+        try (InputStream in = c.getInputStream(); OutputStream out = new BufferedOutputStream(new FileOutputStream(part, resumed))) {
             int n;
             while ((n = in.read(buf)) != -1) {
                 if (cancel.get()) throw new InterruptedIOException("canceled");
                 out.write(buf, 0, n);
                 got += n;
-                if (cb != null) cb.progress(got, total);
+                if (cb != null) cb.progress(have + got, total);
             }
         }
+        if (dest.exists()) dest.delete();
+        if (!part.renameTo(dest)) throw new IOException("Couldn't save " + dest.getName());
         return got;
+    }
+
+    /** Files from an earlier try that don't belong to this one (another page count / stream) are removed. */
+    private static void resetIfChanged(JSONObject task, File dir, String sig, boolean keepSubs) throws Exception {
+        String old;
+        synchronized (task) { old = task.optString("resumeSig", ""); task.put("resumeSig", sig); }
+        if (old.isEmpty() || old.equals(sig)) return;
+        File[] kids = dir.listFiles();
+        if (kids != null) for (File k : kids) if (!(keepSubs && k.getName().matches("sub\\d+\\.vtt"))) deleteRecursive(k);
+    }
+
+    private static long bytesOnDisk(File dir) {
+        long b = 0;
+        File[] kids = dir.listFiles();
+        if (kids != null) for (File k : kids) if (k.isFile() && !k.getName().endsWith(".part")) b += k.length();
+        return b;
     }
 
     interface ProgressCb { void progress(long got, long total); }
@@ -168,7 +245,12 @@ final class Downloader {
         try {
             if (cancel.get()) throw new InterruptedIOException("canceled");
             dir.mkdirs();
-            synchronized (task) { task.put("status", "downloading"); }
+            synchronized (task) {
+                task.put("status", "downloading");
+                task.remove("error");
+                task.put("subtitles", new JSONArray());
+                task.put("bytes", bytesOnDisk(dir));
+            }
             push(task, true);
             JSONArray pages = stream.optJSONArray("__pages");
             if (pages != null) {
@@ -228,6 +310,7 @@ final class Downloader {
     /** Chapter download: page images in order, files p0001.jpg … */
     private void downloadPages(JSONObject task, JSONArray pages, File dir, AtomicBoolean cancel) throws Exception {
         if (pages.length() == 0) throw new IOException("This chapter has no pages");
+        resetIfChanged(task, dir, String.valueOf(pages.length()), false);
         final String[] files = new String[pages.length()];
         ExecutorService pool = Executors.newFixedThreadPool(4);
         AtomicInteger done = new AtomicInteger();
@@ -291,6 +374,7 @@ final class Downloader {
             return file;
         });
         if (jobs.isEmpty()) throw new IOException("Playlist has no segments");
+        resetIfChanged(task, dir, jobs.size() + ":" + new java.net.URL(base).getPath(), true);
         ExecutorService segPool = Executors.newFixedThreadPool(4);
         AtomicInteger done = new AtomicInteger();
         List<Future<?>> futures = new ArrayList<>();

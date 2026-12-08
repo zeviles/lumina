@@ -1,20 +1,20 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import type { DownloadTask } from '../types';
 import { openPlayer, openReader } from '../nav';
 import { formatBytes, cx } from '../lib/util';
-import { Empty } from '../components/ui';
-import { IBook, IDownload, IFolder, IPlay, ITrash, IX } from '../components/icons';
+import { forgetTask, isFailed, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
+import { toast } from '../lib/toast';
+import { Empty, Spinner } from '../components/ui';
+import { IBook, IDownload, IFolder, IPlay, IRefresh, ITrash, IX } from '../components/icons';
 
 export function useDownloads() {
-  const [tasks, setTasks] = useState<DownloadTask[]>([]);
-  useEffect(() => {
-    window.lumina.dl.list().then(setTasks);
-    return window.lumina.dl.onUpdate((t) =>
-      setTasks((prev) => (prev.some((p) => p.id === t.id) ? prev.map((p) => (p.id === t.id ? t : p)) : [t, ...prev])),
-    );
-  }, []);
-  return [tasks, setTasks] as const;
+  return [useDownloadTasks()] as const;
 }
+
+const retryToast = (r: { ok: number; failed: number; errors: string[] }) => {
+  if (r.ok) toast(`Retrying ${r.ok} download${r.ok > 1 ? 's' : ''}: what was already saved is kept`, 'success');
+  if (r.failed) toast(r.errors[0] + (r.failed > 1 ? ` (and ${r.failed - 1} more)` : ''), 'error');
+};
 
 const STATUS_TEXT: Record<DownloadTask['status'], string> = {
   queued: 'Queued',
@@ -25,7 +25,27 @@ const STATUS_TEXT: Record<DownloadTask['status'], string> = {
 };
 
 export function Downloads() {
-  const [tasks, setTasks] = useDownloads();
+  const tasks = useDownloadTasks();
+  const [busy, setBusy] = useState<string | null>(null);
+  const failedCount = tasks.filter(isFailed).length;
+  const retryAll = async (mediaId?: number) => {
+    setBusy(mediaId == null ? 'all' : `m${mediaId}`);
+    try {
+      retryToast(await retryFailed(mediaId));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const retryOne = async (t: DownloadTask) => {
+    setBusy(t.id);
+    try {
+      await retryDownload(t);
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const groups = useMemo(() => {
     const m = new Map<number, DownloadTask[]>();
@@ -36,18 +56,25 @@ export function Downloads() {
 
   const remove = async (t: DownloadTask) => {
     await window.lumina.dl.remove(t.id);
-    setTasks((prev) => prev.filter((p) => p.id !== t.id));
+    forgetTask(t.id);
   };
 
   return (
     <div className="page">
       <div className="page-head">
         <h1>Downloads</h1>
-        {window.lumina.canOpenFolder && (
-          <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>
-            <IFolder size={16} /> Open folder
-          </button>
-        )}
+        <div className="row-actions">
+          {failedCount > 0 && (
+            <button className="btn primary" disabled={busy === 'all'} onClick={() => retryAll()} title="Resume every download that stopped (pages and parts already saved aren't downloaded again)">
+              {busy === 'all' ? <Spinner size={16} /> : <IRefresh size={16} />} Retry failed ({failedCount})
+            </button>
+          )}
+          {window.lumina.canOpenFolder && (
+            <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>
+              <IFolder size={16} /> Open folder
+            </button>
+          )}
+        </div>
       </div>
       {!tasks.length && (
         <Empty title="No downloads yet" icon={<IDownload size={34} />}>
@@ -57,6 +84,7 @@ export function Downloads() {
       {groups.map((list) => {
         const first = list[0];
         const ready = list.filter((t) => t.status === 'done');
+        const failed = list.filter(isFailed);
         return (
           <section key={first.mediaId} className="dl-group glass">
             <div className="dl-head">
@@ -64,9 +92,15 @@ export function Downloads() {
               <div>
                 <h3>{first.title}</h3>
                 <div className="muted small">
-                  {ready.length} of {list.length} ready · {formatBytes(list.reduce((s, t) => s + t.bytes, 0))}
+                  {ready.length} of {list.length} ready{failed.length ? ` · ${failed.length} stopped` : ''} · {formatBytes(list.reduce((s, t) => s + t.bytes, 0))}
                 </div>
               </div>
+              <div className="spacer" />
+              {failed.length > 0 && (
+                <button className="btn sm glass" disabled={busy === `m${first.mediaId}`} onClick={() => retryAll(first.mediaId)}>
+                  {busy === `m${first.mediaId}` ? <Spinner size={14} /> : <IRefresh size={14} />} Retry {failed.length}
+                </button>
+              )}
             </div>
             {list.map((t) => (
               <div key={t.id} className={cx('dl-item', t.status)}>
@@ -94,12 +128,17 @@ export function Downloads() {
                   <div className="muted small">
                     {STATUS_TEXT[t.status]}
                     {t.status === 'downloading' && ` · ${Math.round(t.progress * 100)}%`} · {formatBytes(t.bytes)}
-                    {t.error && <span className="err-text"> · {t.error}</span>}
+                    {t.error && t.status === 'error' && <span className="err-text"> · {t.error}</span>}
                   </div>
                 </div>
                 {(t.status === 'downloading' || t.status === 'queued') && (
                   <button className="icon-btn" title="Cancel" onClick={() => window.lumina.dl.cancel(t.id)}>
                     <IX size={18} />
+                  </button>
+                )}
+                {isFailed(t) && (
+                  <button className="icon-btn" title="Retry: continues where it stopped" disabled={busy === t.id} onClick={() => retryOne(t)}>
+                    {busy === t.id ? <Spinner size={16} /> : <IRefresh size={18} />}
                   </button>
                 )}
                 <button className="icon-btn danger" title="Delete" onClick={() => remove(t)}>

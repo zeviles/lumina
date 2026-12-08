@@ -97,7 +97,7 @@ export function Player(props: PlayerProps) {
   const srcInfo = useRef<{ src: string; isHls: boolean } | null>(null);
   const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
   const drag = useRef<{ x: number; y: number; base: number; kind: 'vol' | 'bright' | null; moved: boolean } | null>(null);
-  const [fullscreen, setFullscreen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(() => window.lumina.platform === 'android');
   const hideTimer = useRef<number | undefined>(undefined);
   const pointerType = useRef('mouse');
   const lastTap = useRef(0);
@@ -560,9 +560,33 @@ export function Player(props: PlayerProps) {
   };
   const seek = (t: number) => {
     const v = videoRef.current;
-    if (v) v.currentTime = Math.max(0, Math.min(v.duration || 0, t));
+    if (!v || !(v.duration > 0)) return;
+    const to = Math.max(0, Math.min(v.duration - 0.25, t));
+    v.currentTime = to;
+    // Move the bar now: waiting for 'timeupdate' made the handle jump back while the video seeked.
+    setTime(to);
   };
+  // Dragging the seek bar previews the spot and seeks once on release, so the handle follows the mouse/finger.
+  const [scrub, setScrub] = useState<number | null>(null);
+  const scrubbing = useRef(false);
+  const endScrub = (value?: number) => {
+    if (!scrubbing.current) return;
+    scrubbing.current = false;
+    const t = value ?? scrub;
+    if (t != null && Number.isFinite(t)) seek(t);
+    setScrub(null);
+    setHover(null);
+  };
+  /** Pointer over the controls: they stay up, so a button never fades away under the cursor. */
+  const overControls = useRef(false);
   const toggleFullscreen = () => {
+    // Android: the player already fills the screen; the button switches between landscape and portrait.
+    if (window.lumina.platform === 'android') {
+      const next = !fullscreen;
+      window.lumina.playerMode?.(next);
+      setFullscreen(next);
+      return;
+    }
     if (document.fullscreenElement) void document.exitFullscreen();
     else void wrapRef.current?.requestFullscreen();
   };
@@ -573,7 +597,7 @@ export function Player(props: PlayerProps) {
   };
 
   useEffect(() => {
-    const onFs = () => setFullscreen(!!document.fullscreenElement);
+    const onFs = () => window.lumina.platform !== 'android' && setFullscreen(!!document.fullscreenElement);
     document.addEventListener('fullscreenchange', onFs);
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
@@ -668,6 +692,7 @@ export function Player(props: PlayerProps) {
     setShowControls(true);
     clearTimeout(hideTimer.current);
     hideTimer.current = window.setTimeout(() => {
+      if (overControls.current || scrubbing.current) return poke();
       if (videoRef.current && !videoRef.current.paused) {
         setShowControls(false);
         setMenu('none');
@@ -893,7 +918,11 @@ export function Player(props: PlayerProps) {
           <INext size={26} />
         </button>
       </div>
-      <div className="player-top">
+      <div
+        className="player-top"
+        onPointerEnter={(e) => e.pointerType === 'mouse' && (overControls.current = true)}
+        onPointerLeave={() => (overControls.current = false)}
+      >
         <button className="icon-btn glass" onClick={close} aria-label="Close player">
           <IBack size={20} />
         </button>
@@ -919,19 +948,24 @@ export function Player(props: PlayerProps) {
         </div>
       )}
 
-      <div className="player-bottom glass strong" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="player-bottom glass strong"
+        onClick={(e) => e.stopPropagation()}
+        onPointerEnter={(e) => e.pointerType === 'mouse' && (overControls.current = true)}
+        onPointerLeave={() => (overControls.current = false)}
+      >
         <div
-          className="seek"
+          className={cx('seek', scrub != null && 'scrubbing')}
           onPointerMove={(e) => {
-            if (!duration) return;
+            if (!duration || e.pointerType !== 'mouse' && !scrubbing.current) return;
             const r = e.currentTarget.getBoundingClientRect();
             const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
             setHover({ x: e.clientX - r.left, t: f * duration });
           }}
-          onPointerLeave={() => setHover(null)}
+          onPointerLeave={() => !scrubbing.current && setHover(null)}
         >
           <div className="seek-buf" style={{ width: `${bufPct}%` }} />
-          <div className="seek-fill" style={{ width: `${pct}%` }} />
+          <div className="seek-fill" style={{ width: `${duration ? ((scrub ?? time) / duration) * 100 : pct}%` }} />
           {skips.map((r, i) => (
             <div key={i} className="seek-skip" style={{ left: `${(r.start / (duration || 1)) * 100}%`, width: `${((r.end - r.start) / (duration || 1)) * 100}%` }} />
           ))}
@@ -939,10 +973,31 @@ export function Player(props: PlayerProps) {
           <input
             type="range"
             min={0}
-            max={duration || 0}
-            step={0.1}
-            value={time}
-            onChange={(e) => seek(Number(e.target.value))}
+            max={duration || 1}
+            step="any"
+            value={scrub ?? time}
+            disabled={!duration}
+            onPointerDown={(e) => {
+              scrubbing.current = true;
+              poke();
+              // Keep getting the move/up events even when the pointer leaves the thin bar.
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {
+                /* not supported */
+              }
+            }}
+            onPointerUp={(e) => endScrub(Number(e.currentTarget.value))}
+            onPointerCancel={(e) => endScrub(Number(e.currentTarget.value))}
+            onLostPointerCapture={(e) => endScrub(Number(e.currentTarget.value))}
+            onChange={(e) => {
+              const t = Number(e.target.value);
+              if (scrubbing.current) {
+                setScrub(t);
+                const r = e.currentTarget.getBoundingClientRect();
+                setHover({ x: (t / (duration || 1)) * r.width, t });
+              } else seek(t); // keyboard arrows on the focused bar
+            }}
             aria-label="Seek"
           />
         </div>

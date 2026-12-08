@@ -1,28 +1,74 @@
 // Mihon-style source browsing: pick a source, browse its Popular / Latest / Search, open a title.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  cacheKeys,
+  clearSourceDown,
   extMethods,
   latestPage,
+  passesAdult,
+  peekSaved,
   popularPage,
   searchSourcePage,
   sourceDetails,
   sourceFilters,
   supports,
   usableExtensions,
+  type AdultFilter,
 } from '../lib/extensions';
 import { searchMedia, titleOf, visible, formatLabel, type Media } from '../lib/anilist';
 import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cleanSourceDescription, cx } from '../lib/util';
 import { navigate } from '../nav';
-import { getState, setState, sourceMediaId, useAppState } from '../state';
-import type { ExtDetails, ExtFilter, ExtMeta, ExtSearchItem } from '../types';
+import { getState, setState, sourceMediaId, updateSettings, useAppState } from '../state';
+import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
 import { SourceCard, SourceImg } from '../components/AnimeCard';
 import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
 import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
-import { ICompass, ILibrary, ILink, ISearch } from '../components/icons';
+import { ICompass, ILibrary, ILink, ISearch, IShield } from '../components/icons';
+import { setShowAdult } from '../lib/pin';
+
+/** All / General / 18+ switch for the Sources pages. While 18+ is off only general things show. */
+export function AdultFilterBar({ counts }: { counts?: { safe: number; adult: number } }) {
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  const filter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
+  if (!showAdult)
+    return counts && counts.adult > 0 ? (
+      <div className="adult-gate glass small">
+        <span>
+          <IShield size={14} /> {counts.adult} 18+ source{counts.adult > 1 ? 's' : ''} hidden
+        </span>
+        <button className="btn sm glass" onClick={() => void setShowAdult(true)}>
+          Show 18+
+        </button>
+      </div>
+    ) : null;
+  return (
+    <Segmented<AdultFilter>
+      size="sm"
+      value={filter}
+      onChange={(v) => updateSettings({ sourceAdultFilter: v })}
+      options={[
+        { value: 'all', label: counts ? `All (${counts.safe + counts.adult})` : 'All' },
+        { value: 'safe', label: counts ? `General (${counts.safe})` : 'General' },
+        { value: 'adult', label: counts ? `18+ (${counts.adult})` : '18+' },
+      ]}
+    />
+  );
+}
+/** A source's titles count as 18+ when the title says so or the whole source is an 18+ one. */
+const markAdult = (items: ExtSearchItem[], meta?: ExtMeta) => (meta?.nsfw ? items.map((i) => (i.nsfw ? i : { ...i, nsfw: true })) : items);
+/** Runs `fn` over `items`, `n` at a time: on a slow connection a few requests at once beat all of them. */
+async function inParallel<T>(items: T[], n: number, fn: (x: T) => Promise<unknown>) {
+  let i = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(n, items.length) }, async () => {
+      while (i < items.length) await fn(items[i++]);
+    }),
+  );
+}
 
 const TYPE_LABEL = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' } as const;
 
@@ -31,7 +77,10 @@ export function Browse() {
   const showAdult = useAppState((s) => s.settings.showAdult);
   useAppState((s) => s.disabledExts);
   const [q, setQ] = useState('');
-  const sources = usableExtensions(installed, showAdult);
+  const filter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
+  const all = usableExtensions(installed, true);
+  const counts = { safe: all.filter((s) => !s.nsfw).length, adult: all.filter((s) => s.nsfw).length };
+  const sources = usableExtensions(installed, showAdult).filter((s) => passesAdult(s.nsfw, showAdult, filter));
   const repoData = useRepoData();
   const available = useMemo(() => availableMap(repoData), [repoData]);
   const groups: [string, ExtMeta[]][] = [
@@ -39,7 +88,7 @@ export function Browse() {
     ['Manga', sources.filter((s) => supports(s, 'manga'))],
   ];
 
-  if (!sources.length)
+  if (!all.length)
     return (
       <Empty title="No sources yet" icon={<ICompass size={34} />}>
         Install extensions from a repository to browse their catalogs.
@@ -66,6 +115,10 @@ export function Browse() {
         <ISearch size={20} />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all sources…" />
       </form>
+      <div className="ext-toolbar">
+        <AdultFilterBar counts={counts} />
+      </div>
+      {!sources.length && <div className="center-pad muted">{filter === 'adult' ? 'No 18+ sources installed.' : 'No sources match this filter.'}</div>}
       {groups.map(([label, list]) =>
         list.length ? (
           <section key={label}>
@@ -122,6 +175,7 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
   const [error, setError] = useState('');
   const req = useRef(0);
   const showAdult = useAppState((s) => s.settings.showAdult);
+  const adultFilter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
 
   useEffect(() => {
     void extMethods(meta).then((m) => {
@@ -135,12 +189,17 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
     const id = ++req.current;
     setLoading(true);
     setError('');
+    // Page 1 of Popular / Latest: show last time's page at once; the fresh one replaces it.
+    if (p === 1 && mode !== 'search') {
+      const old = peekSaved<ExtPage>(mode === 'popular' ? cacheKeys.popular(meta.id, 1) : cacheKeys.latest(meta.id, 1));
+      setItems(old?.items ?? []);
+    }
     const call =
       mode === 'popular' ? popularPage(meta.id, p) : mode === 'latest' ? latestPage(meta.id, p) : searchSourcePage(meta.id, submitted, p, fv);
     call
       .then((r) => {
         if (id !== req.current) return;
-        setItems((prev) => (p === 1 ? r.items : [...prev, ...r.items]));
+        setItems((prev) => (p === 1 ? r.items : [...prev, ...r.items.filter((x) => !prev.some((y) => y.id === x.id))]));
         setHasNext(r.hasNextPage);
         setPage(p);
       })
@@ -176,7 +235,9 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
     methods?.includes('getLatest') && { value: 'latest' as Mode, label: 'Latest' },
     { value: 'search' as Mode, label: 'Search' },
   ].filter(Boolean) as { value: Mode; label: string }[];
-  const shown = items.filter((i) => showAdult || !i.nsfw);
+  const marked = useMemo(() => markAdult(items, meta), [items, meta]);
+  const shown = marked.filter((i) => passesAdult(i.nsfw, showAdult, adultFilter));
+  const hiddenAdult = marked.length - shown.length;
 
   return (
     <div className="page">
@@ -184,10 +245,12 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
         <h1>{meta.name}</h1>
         <span className="muted small">
           {TYPE_LABEL[meta.type ?? 'anime']} · {meta.lang.toUpperCase()}
+          {meta.nsfw && <span className="chip adult inline">18+</span>}
         </span>
       </div>
       <div className="ext-toolbar">
         <Segmented<Mode> value={mode} onChange={setMode} options={opts} />
+        {!meta.nsfw && <AdultFilterBar />}
         <form
           className="inline-form grow"
           onSubmit={(e) => {
@@ -222,7 +285,20 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
           ))}
         </div>
       )}
-      {error && <ErrorBox error={error} onRetry={() => load(page)} />}
+      {error && (
+        <ErrorBox
+          error={error}
+          onRetry={() => {
+            clearSourceDown(meta.id);
+            load(page);
+          }}
+        />
+      )}
+      {!loading && hiddenAdult > 0 && !shown.length && (
+        <div className="center-pad muted small">
+          {hiddenAdult} title{hiddenAdult > 1 ? 's' : ''} hidden by the 18+ filter.
+        </div>
+      )}
       <div className="grid">
         {shown.map((it) => (
           <SourceCard key={it.id} item={it} extId={meta.id} />
@@ -230,7 +306,7 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
       </div>
       <div ref={sentinel} />
       {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={12} />)}
-      {!loading && !shown.length && !error && (
+      {!loading && !shown.length && !error && !hiddenAdult && (
         <div className="center-pad muted">{mode === 'search' && !submitted ? 'Type something to search this source.' : 'Nothing found.'}</div>
       )}
     </div>
@@ -242,20 +318,22 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
   const [submitted, setSubmitted] = useState(query);
   const [results, setResults] = useState<Record<string, { items?: ExtSearchItem[]; error?: string }>>({});
   const showAdult = useAppState((s) => s.settings.showAdult);
+  const adultFilter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
+  // "18+" also searches general sources: their 18+ titles are kept, the rest filtered out below.
+  const list = sources.filter((s) => adultFilter === 'adult' || passesAdult(s.nsfw, showAdult, adultFilter));
+  const ids = list.map((s) => s.id).join();
+  const run = (s: ExtMeta) =>
+    searchSourcePage(s.id, submitted, 1).then(
+      (r) => setResults((prev) => ({ ...prev, [s.id]: { items: markAdult(r.items, s) } })),
+      (e) => setResults((prev) => ({ ...prev, [s.id]: { error: e.message } })),
+    );
   useEffect(() => {
     if (!submitted) return;
     setResults({});
-    let alive = true;
-    for (const s of sources) {
-      searchSourcePage(s.id, submitted, 1).then(
-        (r) => alive && setResults((prev) => ({ ...prev, [s.id]: { items: r.items } })),
-        (e) => alive && setResults((prev) => ({ ...prev, [s.id]: { error: e.message } })),
-      );
-    }
-    return () => {
-      alive = false;
-    };
-  }, [submitted, sources]);
+    // A few sources at a time: on a slow connection, all at once made every one of them slow.
+    void inParallel(list, 4, run);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [submitted, ids]);
   return (
     <div className="page">
       <div className="page-head">
@@ -271,9 +349,12 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
         <ISearch size={20} />
         <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all sources…" autoFocus />
       </form>
-      {sources.map((s) => {
+      <div className="ext-toolbar">
+        <AdultFilterBar />
+      </div>
+      {list.map((s) => {
         const r = results[s.id];
-        const items = (r?.items ?? []).filter((i) => showAdult || !i.nsfw);
+        const items = (r?.items ?? []).filter((i) => passesAdult(i.nsfw, showAdult, adultFilter));
         return (
           <section key={s.id} className="row">
             <div className="row-head">
@@ -287,7 +368,23 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
             {!r ? (
               <div className="pad"><Spinner size={20} /></div>
             ) : r.error ? (
-              <div className="small err-text pad">{r.error}</div>
+              <div className="small err-text pad">
+                {r.error}{' '}
+                <button
+                  className="btn sm glass"
+                  onClick={() => {
+                    clearSourceDown(s.id);
+                    setResults((prev) => {
+                      const next = { ...prev };
+                      delete next[s.id];
+                      return next;
+                    });
+                    void run(s);
+                  }}
+                >
+                  Retry
+                </button>
+              </div>
             ) : items.length ? (
               <div className="row-scroll">
                 {items.map((it) => (
@@ -318,7 +415,11 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
   const readLocal = useAppState((s) => s.readLocal);
   const kindPref = useAppState((s) => s.settings.kind);
   useAppState((s) => s.mappings);
-  const [details, setDetails] = useState<ExtDetails | null>(null);
+  // Shows what we had last time at once; the fresh details replace it.
+  const [details, setDetails] = useState<ExtDetails | null>(() => {
+    const old = peekSaved<ExtDetails>(cacheKeys.details(extId, itemId));
+    return old ? { ...old, title: old.title || title || itemId, cover: old.cover || cover } : null;
+  });
   const [error, setError] = useState('');
   const [linking, setLinking] = useState(false);
   const [descOpen, setDescOpen] = useState(false);
@@ -330,7 +431,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
     let alive = true;
     extMethods(meta).then((m) => {
       if (!m.includes('getDetails')) {
-        if (alive) setDetails({ id: itemId, title: title ?? itemId, cover });
+        if (alive) setDetails((d) => d ?? { id: itemId, title: title ?? itemId, cover });
         return;
       }
       sourceDetails(extId, itemId).then(
@@ -338,7 +439,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
         (e) => {
           if (!alive) return;
           setError(e.message);
-          setDetails({ id: itemId, title: title ?? itemId, cover });
+          setDetails((d) => d ?? { id: itemId, title: title ?? itemId, cover });
         },
       );
     });
