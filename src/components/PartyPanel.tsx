@@ -84,13 +84,22 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
               void run(() => joinParty(code));
             }}
           >
-            <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste an invite code (LMN-…)" spellCheck={false} />
+            <input
+              className="party-code-input"
+              value={code}
+              onChange={(e) => setCode(e.target.value.toUpperCase())}
+              placeholder="Code, like K7M-4QP"
+              spellCheck={false}
+              autoCapitalize="characters"
+              autoComplete="off"
+              maxLength={40}
+            />
             <button className="btn glass" disabled={busy || !code.trim()}>
               Join
             </button>
           </form>
           <div className="party-safe">
-            <IShield size={13} /> Private and encrypted: the invite code holds the key, and only people with it can join.
+            <IShield size={13} /> Private and encrypted: only people with the code can join. Works between phones, tablets and PCs, on any network.
           </div>
         </div>
       )}
@@ -105,7 +114,7 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
         <>
           {p.role === 'host' && (
             <div className="party-invite">
-              <code title={p.code}>{p.code}</code>
+              <code className="party-code" title="Tell your friends this code">{p.code}</code>
               <button className="btn sm glass" onClick={copy}>
                 {copied ? <ICheck size={13} /> : null} {copied ? 'Copied' : 'Copy invite'}
               </button>

@@ -3,9 +3,9 @@
 // How it stays safe:
 //   - Peer-to-peer. Everyone connects straight to the host over WebRTC (encrypted with DTLS). The PeerJS
 //     signalling server only introduces the peers; no video, chat or watch data goes through it.
-//   - End-to-end encrypted on top. The invite code carries a random 128-bit key that never leaves the app. Every
-//     message is sealed with AES-GCM under that key, so even the signalling server or a relay can't read or
-//     forge anything, and someone who only guessed the room name can't join: their hello won't decrypt.
+//   - End-to-end encrypted on top. The short invite code (like K7M-4QP) never leaves the app: the room name is a
+//     hash of it and the AES-GCM key is stretched from it (PBKDF2), so the signalling server only ever sees a hash,
+//     and neither it nor a relay can read or forge anything.
 //   - Nothing but small sync messages. Each person streams the episode from their own source; no files, links
 //     or video are passed around. Messages are checked against a fixed shape, chat is plain text with a length
 //     limit, and anyone flooding the room is dropped.
@@ -17,9 +17,37 @@ import { getState } from '../state';
 import { openPlayer, navigate } from '../nav';
 import { sourceEpisodes } from './extensions';
 import { toast } from './toast';
+import { Relay, RelayConn, relayTopics } from './relay';
+
+/** A link to another person: a direct WebRTC connection, or the relay when a direct one isn't possible. */
+type Link = {
+  peer: string;
+  open: boolean;
+  send(d: unknown): void;
+  close(): void;
+  on(ev: 'open' | 'data' | 'close' | 'error', fn: (x?: any) => void): unknown;
+};
+/** How long a guest waits for a direct connection before using the relay. */
+const DIRECT_WAIT_MS = 6000;
 
 export const PARTY_MAX = 10;
 const ROOM_PREFIX = 'lumina-wp-';
+const ROOM_PREFIX2 = 'lumina-wp2-';
+/** Letters and digits that can't be mixed up when read out or typed (no 0/O, 1/I/L). */
+const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+/**
+ * How peers find a direct way to each other (public STUN servers). When that isn't possible (phone data, strict
+ * routers), party messages go through the relay instead (see relay.ts). The free TURN relays that used to exist
+ * (PeerJS's, Open Relay) are gone, which is why parties across networks used to fail.
+ */
+export const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302', 'stun:stun2.l.google.com:19302'] },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+  ],
+  iceCandidatePoolSize: 2,
+};
 const HELLO_TIMEOUT = 10_000;
 const HEARTBEAT_MS = 4000;
 
@@ -102,15 +130,37 @@ async function open(m: unknown): Promise<any | null> {
   }
 }
 
-/** Invite code: LMN-<room>-<key>. The room finds the host; the key proves you were invited. */
+/** A short invite code like K7M-4QP: easy to read out, type or text. */
 function makeCode() {
-  const room = b64u(crypto.getRandomValues(new Uint8Array(6))).toLowerCase().replace(/[^a-z0-9]/g, 'x');
-  const k = b64u(crypto.getRandomValues(new Uint8Array(16)));
-  return { room, k, code: `LMN-${room}-${k}` };
+  const bytes = crypto.getRandomValues(new Uint8Array(6));
+  const raw = [...bytes].map((b) => CODE_ALPHABET[b % CODE_ALPHABET.length]).join('');
+  return `${raw.slice(0, 3)}-${raw.slice(3)}`;
 }
-function parseCode(code: string) {
-  const m = /^LMN-([a-z0-9]{6,12})-([A-Za-z0-9_-]{20,24})$/.exec(code.trim());
-  return m ? { room: m[1], k: m[2] } : null;
+/** Any way of typing a code (lower case, spaces, no dash) → K7M-4QP, or null. Old long LMN- codes still work. */
+export function normalizeCode(input: string): { v: 2; code: string } | { v: 1; room: string; k: string } | null {
+  const old = /^LMN-([a-z0-9]{6,12})-([A-Za-z0-9_-]{20,24})$/.exec(input.trim());
+  if (old) return { v: 1, room: old[1], k: old[2] };
+  const raw = input.toUpperCase().replace(/[^A-Z0-9]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+  // 0 and 1 aren't used in codes: someone who typed them meant the lookalike letter's twin, which isn't valid either.
+  if (raw.length !== 6 || [...raw].some((c) => !CODE_ALPHABET.includes(c))) return null;
+  return { v: 2, code: `${raw.slice(0, 3)}-${raw.slice(3)}` };
+}
+async function sha256Hex(text: string) {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+/** Room name (what the signalling server sees) and the encryption key, both from the short code. */
+async function fromShortCode(code: string) {
+  const room = ROOM_PREFIX2 + (await sha256Hex('lumina-party-room:' + code)).slice(0, 24);
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(code), 'PBKDF2', false, ['deriveKey']);
+  key = await crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt: new TextEncoder().encode('lumina-party-key-v2'), iterations: 150_000, hash: 'SHA-256' },
+    base,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+  return room;
 }
 
 // ───────────── Message checks ─────────────
@@ -170,8 +220,9 @@ function applyToPlayer(p: PartyPlayback) {
 
 // ───────────── Shared state ─────────────
 let peer: Peer | null = null;
-let hostConn: DataConnection | null = null; // guest → host
-const guests = new Map<string, { conn: DataConnection; member: PartyMember | null; times: number[] }>();
+let hostConn: Link | null = null; // guest → host
+const guests = new Map<string, { conn: Link; member: PartyMember | null; times: number[] }>();
+let relay: Relay | null = null;
 let heartbeat: number | undefined;
 let pinger: number | undefined;
 
@@ -193,9 +244,11 @@ export function leaveParty(reason = '') {
     for (const g of guests.values()) g.conn.close();
     hostConn?.close();
     peer?.destroy();
+    relay?.close();
   } catch {
     /* already gone */
   }
+  relay = null;
   guests.clear();
   hostConn = null;
   peer = null;
@@ -220,21 +273,54 @@ function peerError(e: any) {
 // ───────────── Host ─────────────
 export async function startParty(): Promise<void> {
   leaveParty();
-  const { room, k, code } = makeCode();
-  await importKey(k);
+  const code = makeCode();
+  const room = await fromShortCode(code);
   set({ status: 'connecting', role: 'host', code, error: '' });
-  peer = new Peer(ROOM_PREFIX + room, { debug: 0 });
-  peer.on('open', (id) => {
-    const self = { ...me(), id, host: true };
-    set({ status: 'live', myId: id, members: [self] });
-    system('Party started. Share the invite code with up to 9 friends.');
-    heartbeat = window.setInterval(() => void hostBroadcastNow(), HEARTBEAT_MS);
+  // Guests reach the host directly when their networks allow it, and through the relay otherwise.
+  const r = (relay = new Relay());
+  const topics = await relayTopics(room);
+  const relayLinks = new Map<string, RelayConn>();
+  r.listen(topics.host, (m: any) => {
+    const from = typeof m?.f === 'string' ? m.f.slice(0, 64) : '';
+    if (!from || snap.role !== 'host') return;
+    let link = relayLinks.get(from);
+    if (m.k === 'open') {
+      if (!link || !link.open) {
+        link = new RelayConn(r, from, topics.guest(from), room);
+        relayLinks.set(from, link);
+        link.on('close', () => relayLinks.get(from) === link && relayLinks.delete(from));
+        acceptGuest(link);
+        link.markOpen();
+      }
+      link.sendRaw('open');
+      return;
+    }
+    link?.receive(m);
   });
-  peer.on('error', (e) => {
-    if (snap.status !== 'live') leaveParty(peerError(e));
+  const goLive = (id: string) => {
+    if (snap.status === 'live') return;
+    set({ status: 'live', myId: id, members: [{ ...me(), id, host: true }] });
+    system('Party started. Tell your friends the code: it works from phones, tablets and PCs, on any network.');
+    heartbeat = window.setInterval(() => void hostBroadcastNow(), HEARTBEAT_MS);
+  };
+  peer = new Peer(room, { debug: 0, config: RTC_CONFIG });
+  peer.on('open', (id) => goLive(id));
+  peer.on('error', async (e) => {
+    if (snap.status === 'live' || snap.role !== 'host') return;
+    // The direct-connection service is down or busy: the relay alone is enough.
+    if (await r.whenReady(6000)) return goLive(room);
+    leaveParty(peerError(e));
   });
   peer.on('disconnected', () => peer?.reconnect());
-  peer.on('connection', (conn) => {
+  // No answer from the direct service in a while: start on the relay anyway.
+  setTimeout(() => {
+    if (snap.status === 'connecting' && snap.role === 'host') void r.whenReady(4000).then((ok) => ok && goLive(room));
+  }, 7000);
+  peer.on('connection', (conn) => acceptGuest(conn as unknown as Link));
+}
+
+function acceptGuest(conn: Link) {
+  {
     const g = { conn, member: null as PartyMember | null, times: [] as number[] };
     guests.set(conn.peer, g);
     const helloTimer = setTimeout(() => !g.member && conn.close(), HELLO_TIMEOUT);
@@ -293,10 +379,10 @@ export async function startParty(): Promise<void> {
       }
     });
     conn.on('error', () => conn.close());
-  });
+  }
 }
 
-async function sendTo(conn: DataConnection, o: unknown) {
+async function sendTo(conn: Link, o: unknown) {
   if (!key || !conn.open) return;
   try {
     conn.send(await seal(o));
@@ -334,19 +420,63 @@ export function setPartyLocked(locked: boolean) {
 
 // ───────────── Guest ─────────────
 export async function joinParty(code: string): Promise<void> {
-  const parsed = parseCode(code);
-  if (!parsed) throw new Error('That isn\'t a Lumina party code. It looks like LMN-abc123-…');
+  const parsed = normalizeCode(code);
+  if (!parsed) throw new Error('Party codes are 6 letters and numbers, like K7M-4QP.');
   leaveParty();
-  await importKey(parsed.k);
-  set({ status: 'connecting', role: 'guest', code: code.trim(), error: '' });
-  peer = new Peer({ debug: 0 });
-  peer.on('error', (e) => leaveParty(peerError(e)));
+  let room: string;
+  if (parsed.v === 1) {
+    await importKey(parsed.k);
+    room = ROOM_PREFIX + parsed.room;
+  } else room = await fromShortCode(parsed.code);
+  set({ status: 'connecting', role: 'guest', code: parsed.v === 2 ? parsed.code : code.trim(), error: '' });
+  const giveUp = setTimeout(() => snap.status === 'connecting' && leaveParty("Couldn't connect to the party. Check the code, and that the host still has the party open."), 45_000);
+  const hello = () => void sendToHost({ t: 'hello', name: me().name, avatar: me().avatar });
+  let viaRelay = false;
+  let myId = 'g' + Math.random().toString(36).slice(2, 12);
+
+  // 1) Direct connection (fastest), when both networks allow it.
+  peer = new Peer({ debug: 0, config: RTC_CONFIG });
+  peer.on('error', () => {
+    /* the relay takes over */
+  });
   peer.on('open', (id) => {
+    if (viaRelay || snap.role !== 'guest') return;
+    myId = id;
     set({ myId: id });
-    const conn = peer!.connect(ROOM_PREFIX + parsed.room, { reliable: true, serialization: 'json' });
-    hostConn = conn;
-    const giveUp = setTimeout(() => snap.status === 'connecting' && leaveParty("Couldn't connect to the party. The host may be offline."), 20_000);
-    conn.on('open', () => void sendToHost({ t: 'hello', name: me().name, avatar: me().avatar }));
+    const conn = peer!.connect(room, { reliable: true, serialization: 'json' });
+    conn.on('open', () => {
+      if (viaRelay || hostConn) return conn.close();
+      hostConn = conn as unknown as Link;
+      wireGuest(hostConn, giveUp);
+      hello();
+    });
+  });
+
+  // 2) The relay, if no direct connection opened in a few seconds (different networks, phone data, strict routers).
+  const r = (relay = new Relay());
+  const topics = await relayTopics(room);
+  setTimeout(async () => {
+    if (hostConn || snap.role !== 'guest' || snap.status !== 'connecting') return;
+    viaRelay = true;
+    await r.whenReady(10_000);
+    if (hostConn || snap.role !== 'guest') return;
+    set({ myId });
+    const link = new RelayConn(r, 'host', topics.host, myId);
+    r.listen(topics.guest(myId), (m: any) => link.receive(m));
+    hostConn = link;
+    wireGuest(link, giveUp);
+    link.on('open', hello);
+    // Knock until the host answers (it may still be connecting to the brokers).
+    const knock = setInterval(() => {
+      if (link.open || hostConn !== link || snap.status !== 'connecting') return clearInterval(knock);
+      link.sendRaw('open');
+    }, 2000);
+    link.sendRaw('open');
+  }, DIRECT_WAIT_MS);
+}
+
+function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
+  {
     conn.on('data', async (raw) => {
       const m = await open(raw);
       if (!m) return;
@@ -379,8 +509,12 @@ export async function joinParty(code: string): Promise<void> {
           return leaveParty(str(m.reason, 200) || 'You left the party.');
       }
     });
-    conn.on('close', () => snap.role === 'guest' && leaveParty(snap.status === 'live' ? 'The party ended (the host left).' : "Couldn't join the party."));
-  });
+    conn.on('close', () => {
+      // A retry replaced this connection: not the end of anything.
+      if (hostConn !== conn || snap.role !== 'guest') return;
+      if (snap.status === 'live') leaveParty('The party ended (the host left).');
+    });
+  }
 }
 function cleanChat(c: any): ChatMsg {
   return { from: str(c?.from, 80), name: cleanName(c?.name), text: str(c?.text, 300), at: num(c?.at, Date.now()), system: !!c?.system };

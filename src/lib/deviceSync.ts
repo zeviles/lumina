@@ -9,6 +9,7 @@ import Peer, { type DataConnection } from 'peerjs';
 import { useSyncExternalStore } from 'react';
 import { getState, setState, type AppState, type Settings } from '../state';
 import type { ExtMeta } from '../types';
+import { RTC_CONFIG } from './party';
 
 const ROOM_PREFIX = 'lumina-ds-';
 const TIMEOUT_MS = 5 * 60_000;
@@ -199,7 +200,7 @@ export async function hostDeviceSync(withSettings: boolean) {
   const { room, k, code } = makeCode();
   key = await crypto.subtle.importKey('raw', unb64u(k), 'AES-GCM', false, ['encrypt', 'decrypt']);
   set({ phase: 'waiting', code, message: 'Enter this code on your other device. It works once, for 5 minutes.' });
-  peer = new Peer(ROOM_PREFIX + room, { debug: 0 });
+  peer = new Peer(ROOM_PREFIX + room, { debug: 0, config: RTC_CONFIG });
   peer.on('error', peerError);
   timer = window.setTimeout(() => fail('The pairing code expired. Start again.'), TIMEOUT_MS);
   peer.on('connection', (conn: DataConnection) => {
@@ -230,7 +231,7 @@ export async function joinDeviceSync(code: string) {
   if (!parsed) return fail('That doesn’t look like a pairing code. It starts with LDS-.');
   key = await crypto.subtle.importKey('raw', unb64u(parsed.k), 'AES-GCM', false, ['encrypt', 'decrypt']);
   set({ phase: 'connecting', message: 'Connecting to your other device…' });
-  peer = new Peer({ debug: 0 });
+  peer = new Peer({ debug: 0, config: RTC_CONFIG });
   peer.on('error', peerError);
   timer = window.setTimeout(() => fail('The other device didn’t answer. Try again.'), 60_000);
   peer.on('open', () => {

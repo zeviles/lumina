@@ -1161,3 +1161,7 @@ html.window-effect .grain { display: none; }
 .keys-btn { font-weight: 800; font-size: 15px; width: 32px; height: 32px; border-radius: 50%; background: rgba(255,255,255,0.08); }
 .discover-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
 .discover-actions .filters-toggle { margin: 0; }
+/* Watch party: short codes, easy to read out and type */
+.party-invite .party-code { font: 800 22px/1 ui-monospace, 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.14em; padding: 10px 14px; border-radius: 12px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14); user-select: all; white-space: nowrap; overflow: visible; text-overflow: clip; }
+.party-code-input { font: 700 16px/1 ui-monospace, 'Cascadia Mono', Consolas, monospace; letter-spacing: 0.12em; text-transform: uppercase; }
+.party-code-input::placeholder { letter-spacing: 0; font-weight: 400; text-transform: none; }
