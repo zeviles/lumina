@@ -4,8 +4,10 @@
 // yours that is private (nobody else can see it) and hidden from your status lists: an obscure 1983 one-shot
 // nobody tracks. Lumina hides that entry from its own library. Nothing else is stored anywhere, no server of ours.
 //
-// Changes merge three ways against what was last synced, so adding a repository on the phone and an extension
-// on the PC keeps both, and removing something on one device removes it on the others.
+// Syncing only ever ADDS: it installs extensions and adds repositories this device is missing, and it never
+// uninstalls or removes anything here. Only something you remove yourself (on the Extensions page) is shared, and
+// all it does on your other devices is stop them from installing it again. A device that can't install an extension
+// (APK extensions on Android, a failed download) keeps it listed for the others.
 import { useSyncExternalStore } from 'react';
 import { getState, setState } from '../state';
 import type { ExtMeta } from '../types';
@@ -15,11 +17,15 @@ import { availableMap, refreshRepos } from './repos';
 const MARK = 'LUMINA-SYNC:1:';
 
 type MiniExt = Pick<ExtMeta, 'id' | 'name' | 'version' | 'lang' | 'type' | 'nsfw' | 'script' | 'sha256' | 'repo' | 'repoName' | 'apk'>;
+/** When an extension or repository was last added (on: true) or removed by hand (on: false). */
+type Stamp = { on: boolean; at: number };
 interface Snapshot {
   at: number;
   repos: string[];
   exts: Record<string, MiniExt>;
   disabled: string[];
+  /** v2: added/removed times, keyed 'ext:<id>' or 'repo:<url>'. Missing in v1 snapshots (everything counts as added). */
+  stamps?: Record<string, Stamp>;
 }
 
 // ───── status for Settings ─────
@@ -88,21 +94,27 @@ async function writeSlot(mediaId: number, notes: string) {
 }
 
 // ───── merging ─────
-const baseKey = (userId: number) => `lumina.cloudBase.${userId}`;
-function loadBase(userId: number): Snapshot | null {
+const STAMPS = 'lumina.syncStamps';
+function loadStamps(): Record<string, Stamp> {
   try {
-    return JSON.parse(localStorage.getItem(baseKey(userId)) ?? 'null');
+    return JSON.parse(localStorage.getItem(STAMPS) ?? '{}') ?? {};
   } catch {
-    return null;
+    return {};
   }
 }
-const saveBase = (userId: number, s: Snapshot) => {
+function stamp(key: string, on: boolean) {
+  const all = loadStamps();
+  all[key] = { on, at: Date.now() };
   try {
-    localStorage.setItem(baseKey(userId), JSON.stringify(s));
+    localStorage.setItem(STAMPS, JSON.stringify(all));
   } catch {
     /* storage full */
   }
-};
+}
+/** Call when the user installs or uninstalls an extension by hand. */
+export const noteExtension = (id: string, on: boolean) => stamp('ext:' + id, on);
+/** Call when the user adds or removes a repository by hand. */
+export const noteRepo = (url: string, on: boolean) => stamp('repo:' + url, on);
 
 const mini = (e: ExtMeta): MiniExt => ({
   id: e.id,
@@ -117,22 +129,23 @@ const mini = (e: ExtMeta): MiniExt => ({
   repoName: e.repoName,
   apk: e.apk,
 });
-function localSnapshot(): Snapshot {
-  const s = getState();
-  return {
-    at: Date.now(),
-    repos: [...s.repos],
-    exts: Object.fromEntries(Object.values(s.installed).map((e) => [e.id, mini(e)])),
-    disabled: [...s.disabledExts],
+
+/** Newest stamp wins; on a tie, "added" wins. Things present without a stamp count as added long ago. */
+function mergeStamps(local: Snapshot, localStamps: Record<string, Stamp>, remote: Snapshot | null) {
+  const out: Record<string, Stamp> = {};
+  const put = (k: string, v: Stamp) => {
+    const cur = out[k];
+    if (!cur || v.at > cur.at || (v.at === cur.at && v.on && !cur.on)) out[k] = v;
   };
-}
-/** (local ∪ added remotely) − removed remotely, keeping local order. */
-function merge3(base: string[], local: string[], remote: string[]) {
-  const b = new Set(base);
-  const r = new Set(remote);
-  const removed = base.filter((x) => !r.has(x));
-  const added = remote.filter((x) => !b.has(x));
-  return [...new Set([...local, ...added])].filter((x) => !removed.includes(x));
+  const implied = (snap: Snapshot) => {
+    for (const r of snap.repos) put('repo:' + r, { on: true, at: 0 });
+    for (const id of Object.keys(snap.exts)) put('ext:' + id, { on: true, at: 0 });
+  };
+  implied(local);
+  if (remote) implied(remote);
+  for (const [k, v] of Object.entries(remote?.stamps ?? {})) put(k, v);
+  for (const [k, v] of Object.entries(localStamps)) put(k, v);
+  return out;
 }
 const same = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
 
@@ -152,26 +165,28 @@ async function doSync(): Promise<string> {
   try {
     const slot = await readSlot(user.id);
     const remote = await decode(slot.notes);
-    const local = localSnapshot();
-    const base = loadBase(user.id);
-    // First sync on this device: nothing to remove, everything on either side is kept.
-    const b: Snapshot = base ?? { at: 0, repos: [], exts: {}, disabled: [] };
-    const r: Snapshot = remote ?? local;
+    const local: Snapshot = {
+      at: Date.now(),
+      repos: [...st.repos],
+      exts: Object.fromEntries(Object.values(st.installed).map((e) => [e.id, mini(e)])),
+      disabled: [...st.disabledExts],
+    };
+    const stamps = mergeStamps(local, loadStamps(), remote);
+    const live = (k: string) => stamps[k]?.on !== false;
 
-    const repos = merge3(b.repos, local.repos, r.repos);
-    const extIds = merge3(Object.keys(b.exts), Object.keys(local.exts), Object.keys(r.exts));
-    const disabled = merge3(b.disabled, local.disabled, r.disabled).filter((id) => extIds.includes(id));
+    // What the account should have: everything either side has, minus what was removed by hand later.
+    const cloudRepos = [...new Set([...local.repos, ...(remote?.repos ?? [])])].filter((r) => live('repo:' + r));
+    const cloudExtIds = [...new Set([...Object.keys(local.exts), ...Object.keys(remote?.exts ?? {})])].filter((id) => live('ext:' + id));
 
-    // Apply to this device.
+    // Apply here: only additions. Nothing on this device is ever removed by syncing.
     let added = 0;
-    let removed = 0;
-    if (!same(repos, st.repos)) setState('repos', repos);
-    const toInstall = extIds.filter((id) => !st.installed[id]);
-    const toRemove = Object.keys(st.installed).filter((id) => !extIds.includes(id));
+    const newRepos = cloudRepos.filter((r) => !st.repos.includes(r));
+    if (newRepos.length) setState('repos', [...st.repos, ...newRepos]);
+    const toInstall = cloudExtIds.filter((id) => !st.installed[id]);
     if (toInstall.length) {
       const avail = availableMap(await refreshRepos(true).catch(() => null));
       for (const id of toInstall) {
-        const meta = (avail.get(id) ?? r.exts[id]) as ExtMeta | undefined;
+        const meta = (avail.get(id) ?? remote?.exts[id]) as ExtMeta | undefined;
         if (!meta || (meta.apk && window.lumina.platform === 'android')) continue; // APK extensions only run on the desktop
         try {
           setState('installed', await window.lumina.ext.install(meta), false);
@@ -181,32 +196,26 @@ async function doSync(): Promise<string> {
         }
       }
     }
-    for (const id of toRemove) {
-      try {
-        setState('installed', await window.lumina.ext.uninstall(id), false);
-        removed++;
-      } catch {
-        /* keep it */
-      }
-    }
-    if (!same(disabled, getState().disabledExts)) setState('disabledExts', disabled);
+    // Turning extensions on and off stays per device.
+    const disabled = local.disabled;
 
-    // Push the merged result (APK extensions this device can't run stay listed for the others).
+    // Push the account's list. Extensions this device couldn't install stay listed for the others.
     const nowInstalled = getState().installed;
     const exts: Record<string, MiniExt> = {};
-    for (const id of extIds) {
-      const e = nowInstalled[id] ? mini(nowInstalled[id]) : r.exts[id] ?? local.exts[id];
+    for (const id of cloudExtIds) {
+      const e = nowInstalled[id] ? mini(nowInstalled[id]) : remote?.exts[id] ?? local.exts[id];
       if (e) exts[id] = e;
     }
-    const merged: Snapshot = { at: Date.now(), repos, exts, disabled };
-    const changed = !remote || !same(remote.repos, repos) || !same(Object.keys(remote.exts), Object.keys(exts)) || !same(remote.disabled, disabled);
+    const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps };
+    const changed =
+      !remote ||
+      !remote.stamps ||
+      !same(remote.repos, cloudRepos) ||
+      !same(Object.keys(remote.exts), Object.keys(exts)) ||
+      JSON.stringify(remote.stamps) !== JSON.stringify(stamps);
     if (changed) await writeSlot(slot.mediaId, await encode(merged));
-    saveBase(user.id, merged);
     lastSig = signature();
-    const summary =
-      added || removed
-        ? `Synced: ${[added && `${added} extension${added > 1 ? 's' : ''} added`, removed && `${removed} removed`].filter(Boolean).join(', ')}`
-        : 'Repositories and extensions are in sync';
+    const summary = added ? `Synced: ${added} extension${added > 1 ? 's' : ''} added` : 'Repositories and extensions are in sync';
     setStatus(`Last synced ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`);
     return summary;
   } catch (e: any) {

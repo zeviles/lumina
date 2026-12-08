@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, setState, updateSettings, useAppState } from '../state';
-import { loadSubtitle, playableUrl, sortStreams, sourceStreams, vttBlobUrl } from '../lib/extensions';
+import { loadSubtitle, playableUrl, preferResponsive, sortStreams, sourceStreams, vttBlobUrl } from '../lib/extensions';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx, formatTime } from '../lib/util';
@@ -77,13 +77,19 @@ export function Player(props: PlayerProps) {
     const v = Number(localStorage.getItem('lumina.volume') ?? 1);
     return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
   });
-  const [muted, setMuted] = useState(false);
-  const [rate, setRate] = useState(1);
+  const [muted, setMuted] = useState(() => localStorage.getItem('lumina.muted') === '1');
+  const [rate, setRate] = useState(() => {
+    const r = Number(localStorage.getItem('lumina.rate') ?? 1);
+    return SPEEDS.includes(r) ? r : 1;
+  });
   const [subs, setSubs] = useState<SubTrack[]>([]);
   const [activeSub, setActiveSub] = useState(-1);
   const [showControls, setShowControls] = useState(true);
-  const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed'>('none');
-  const [fit, setFit] = useState<Fit>('contain');
+  const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed' | 'sleep'>('none');
+  const [fit, setFit] = useState<Fit>(() => {
+    const f = localStorage.getItem('lumina.fit') as Fit | null;
+    return f && f in FIT_LABEL ? f : 'contain';
+  });
   const [subDelay, setSubDelay] = useState(0);
   const [skips, setSkips] = useState<SkipRange[]>([]);
   const [brightness, setBrightness] = useState(1);
@@ -110,6 +116,11 @@ export function Player(props: PlayerProps) {
   /** Seconds left before the next episode starts (after the end), or null. */
   const [upNext, setUpNext] = useState<number | null>(null);
   const [pip, setPip] = useState(false);
+  /** What the player is waiting for, shown under the spinner. */
+  const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting'>('streams');
+  /** Sleep timer: pause at the end of this episode ('end'), at a time (ms), or never (null). */
+  const [sleep, setSleep] = useState<'end' | number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
   const streamsRef = useRef<{ list: ExtStream[] | null; idx: number }>({ list: null, idx: 0 });
   streamsRef.current = { list: streams, idx: streamIdx };
 
@@ -151,7 +162,16 @@ export function Player(props: PlayerProps) {
   }, [mediaId, epNumber]);
 
   // 1) Find streams for the episode (online), again when Sub/Dub changes.
+  const streamFor = useRef('');
   useEffect(() => {
+    // Same episode, other audio (Sub ⇄ Dub, from anywhere in the app): carry on from the exact same moment.
+    const key = `${props.kind === 'online' ? props.extId : ''}|${ep?.id ?? task?.id}`;
+    const v = videoRef.current;
+    if (streamFor.current === key && v && v.currentTime > 1) {
+      pendingSeek.current = v.currentTime;
+      savePosition();
+    }
+    streamFor.current = key;
     syncedRef.current = false;
     prefetched.current = false;
     skippedRef.current = new Set();
@@ -161,13 +181,18 @@ export function Player(props: PlayerProps) {
     setStreams(null);
     setError('');
     setLoading(true);
+    setPhase('streams');
     sourceStreams(props.extId, ep!.id, audio)
-      .then((list) => {
+      .then(async (list) => {
         if (!alive) return;
         const sorted = sortStreams(list ?? [], audio);
         if (!sorted.length) throw new Error('No playable streams found for this episode.');
         if (sorted[0].audio && sorted[0].audio !== audio) toast(`No ${audio.toUpperCase()} version found, playing ${sorted[0].audio.toUpperCase()}`);
-        setStreams(sorted);
+        // Start on a mirror that actually answers (all of the best ones are asked at once).
+        if (sorted.length > 1) setPhase('mirror');
+        const ranked = await preferResponsive(sorted).catch(() => sorted);
+        if (!alive) return;
+        setStreams(ranked);
         setStreamIdx(0);
       })
       .catch((e) => alive && (setError(e.message), setLoading(false)));
@@ -201,6 +226,7 @@ export function Player(props: PlayerProps) {
     let alive = true;
     const blobUrls: string[] = [];
     setLoading(true);
+    setPhase('connecting');
     setError('');
     (async () => {
       let src: string;
@@ -234,8 +260,13 @@ export function Player(props: PlayerProps) {
           if (!alive) return subList.forEach((s) => URL.revokeObjectURL(s.src));
           blobUrls.push(...subList.map((s) => s.src));
           setSubs(subList);
+          // The subtitle language you picked last time (or Off), else English, else the first.
+          const want = localStorage.getItem('lumina.subPick');
+          if (want === 'off') return setActiveSub(-1);
+          const norm = (x?: string) => (x ?? '').toLowerCase().replace(/[^a-z]/g, '');
+          const picked = want ? subList.findIndex((s) => norm(s.lang) === want || norm(s.label) === want) : -1;
           const english = subList.findIndex((s) => /^en/i.test(s.lang ?? '') || /english/i.test(s.label));
-          setActiveSub(subList.length ? (english >= 0 ? english : 0) : -1);
+          setActiveSub(picked >= 0 ? picked : subList.length ? (english >= 0 ? english : 0) : -1);
         },
         () => {},
       );
@@ -367,10 +398,13 @@ export function Player(props: PlayerProps) {
     v.volume = volume;
     v.muted = muted;
     localStorage.setItem('lumina.volume', String(volume));
+    localStorage.setItem('lumina.muted', muted ? '1' : '0');
   }, [volume, muted]);
+  useEffect(() => localStorage.setItem('lumina.fit', fit), [fit]);
   useEffect(() => {
     const v = videoRef.current;
     if (v) v.playbackRate = v.defaultPlaybackRate = rate;
+    localStorage.setItem('lumina.rate', String(rate));
   }, [rate, sourceKey]);
 
   // New source: clear end-of-episode and stall state.
@@ -386,16 +420,30 @@ export function Player(props: PlayerProps) {
       return;
     }
     const t = setTimeout(() => setStalled(true), 12_000);
-    // Nothing at all after 25 s: this stream won't start, so try the next one without waiting for a click.
+    // Nothing at all after 15 s: this stream won't start, so try the next one without waiting for a click.
     const giveUp = duration
       ? undefined
       : window.setTimeout(() => {
           const { list, idx } = streamsRef.current;
           if (list && idx < list.length - 1) failover('');
-        }, 25_000);
+        }, 15_000);
     return () => (clearTimeout(t), clearTimeout(giveUp));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, sourceKey]);
+
+  // Sleep timer: pause when the time is up.
+  useEffect(() => {
+    if (typeof sleep !== 'number') return;
+    const t = setInterval(() => {
+      setNow(Date.now());
+      if (Date.now() >= sleep) {
+        videoRef.current?.pause();
+        setSleep(null);
+        toast('Sleep timer: paused');
+      }
+    }, 1000);
+    return () => clearInterval(t);
+  }, [sleep]);
 
   // Up next: count down, then play the next episode.
   useEffect(() => {
@@ -442,7 +490,7 @@ export function Player(props: PlayerProps) {
       return;
     }
     const w = getState().watch[watchKey];
-    if (w && w.t > 15 && w.t < v.duration - 60) {
+    if (w && w.t > 5 && w.t < v.duration - 60) {
       v.currentTime = w.t;
       toast(`Resumed at ${formatTime(w.t)}`);
     }
@@ -497,6 +545,11 @@ export function Player(props: PlayerProps) {
 
   const onEnded = () => {
     savePosition();
+    if (sleep === 'end') {
+      setSleep(null);
+      toast('Sleep timer: stopped after this episode');
+      return;
+    }
     // In a party, guests wait for the host to start the next episode.
     const pt = getParty();
     if (pt.status === 'live' && pt.role === 'guest') return;
@@ -840,6 +893,17 @@ export function Player(props: PlayerProps) {
         <div className="player-center">
           <div className="player-loading">
             <Spinner size={46} />
+            <div className="loading-phase" key={duration ? 'buf' : phase}>
+              {duration
+                ? 'Buffering…'
+                : phase === 'streams'
+                  ? 'Finding streams…'
+                  : phase === 'mirror'
+                    ? 'Picking the fastest mirror…'
+                    : streams && streams.length > 1
+                      ? `Connecting to mirror ${streamIdx + 1} of ${streams.length}…`
+                      : 'Connecting…'}
+            </div>
             {stalled && (
               <div className="stall-hint glass strong">
                 <span>{duration ? 'Still buffering: this source is slow right now.' : 'This source is taking a while to start.'}</span>
@@ -1035,9 +1099,9 @@ export function Player(props: PlayerProps) {
             </button>
             {menu === 'subs' && (
               <div className="menu glass strong">
-                <button className={cx(activeSub === -1 && 'on')} onClick={() => (setActiveSub(-1), setMenu('none'))}>Off</button>
+                <button className={cx(activeSub === -1 && 'on')} onClick={() => (setActiveSub(-1), localStorage.setItem('lumina.subPick', 'off'), setMenu('none'))}>Off</button>
                 {subs.map((s, i) => (
-                  <button key={s.src} className={cx(activeSub === i && 'on')} onClick={() => (setActiveSub(i), setMenu('none'))}>
+                  <button key={s.src} className={cx(activeSub === i && 'on')} onClick={() => (setActiveSub(i), localStorage.setItem('lumina.subPick', (s.lang || s.label || '').toLowerCase().replace(/[^a-z]/g, '')), setMenu('none'))}>
                     {s.label}
                   </button>
                 ))}
@@ -1082,6 +1146,37 @@ export function Player(props: PlayerProps) {
               )}
             </div>
           )}
+          <div className="menu-wrap">
+            <button
+              className={cx('btn sm glass', sleep != null && 'on')}
+              onClick={() => setMenu(menu === 'sleep' ? 'none' : 'sleep')}
+              title="Sleep timer"
+            >
+              <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                <path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z" />
+              </svg>
+              {sleep === 'end' ? 'End' : typeof sleep === 'number' ? `${Math.max(1, Math.ceil((sleep - now) / 60000))}m` : ''}
+            </button>
+            {menu === 'sleep' && (
+              <div className="menu glass strong">
+                <div className="menu-title">Sleep timer</div>
+                {([['Off', null], ['End of episode', 'end'], ['15 minutes', 15], ['30 minutes', 30], ['45 minutes', 45], ['1 hour', 60]] as const).map(([label, v]) => (
+                  <button
+                    key={label}
+                    className={cx((v === null ? sleep === null : v === 'end' ? sleep === 'end' : false) && 'on')}
+                    onClick={() => {
+                      setSleep(v === null || v === 'end' ? v : Date.now() + v * 60_000);
+                      setNow(Date.now());
+                      setMenu('none');
+                      if (v) toast(v === 'end' ? 'Stops after this episode' : `Pauses in ${label}`);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
           <div className="menu-wrap">
             <button className="btn sm glass" onClick={() => setMenu(menu === 'speed' ? 'none' : 'speed')}>
               {rate}×

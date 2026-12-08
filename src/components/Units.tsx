@@ -1,7 +1,7 @@
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
-import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes } from '../lib/extensions';
+import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
 import { downloadChapter, downloadEpisode, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
@@ -124,6 +124,23 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
     };
   }, [t.extId, t.itemId, audio, reload]);
 
+  // Video links are fetched ahead of time: the next episode once the list is here, others when you point at
+  // them. Opening one then starts with the links already in hand.
+  const warmTimer = useRef<number | undefined>(undefined);
+  const warm = (ep: ExtEpisode | undefined, delay = 0) => {
+    clearTimeout(warmTimer.current);
+    if (!ep) return;
+    warmTimer.current = window.setTimeout(() => void sourceStreams(t.extId, ep.id, audio).catch(() => {}), delay);
+  };
+  useEffect(() => () => clearTimeout(warmTimer.current), []);
+  useEffect(() => {
+    if (!episodes?.length) return;
+    const next = episodes.find((e) => e.number > t.progress) ?? episodes[0];
+    const timer = setTimeout(() => void sourceStreams(t.extId, next.id, audio).catch(() => {}), 800);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [episodes, t.extId, audio]);
+
   const play = (index: number) => {
     if (!shown) return;
     openPlayer({
@@ -202,7 +219,7 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
           const watched = ep.number <= t.progress;
           const missingAudio = ep.audio && !ep.audio.includes(audio);
           return (
-            <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)}>
+            <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)} onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ep, 180)} onPointerLeave={() => clearTimeout(warmTimer.current)} onPointerDown={() => warm(ep)}>
               <EpThumb src={ep.thumbnail} art={t.art} n={ep.number} />
               <div className="ep-body">
                 <div className="ep-title" title={ep.title}>

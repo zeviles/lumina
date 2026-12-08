@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, net, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -1854,6 +1854,9 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', flushStore);
+// Closing the window, or Windows shutting down / logging off, saves right away (not 300 ms later).
+app.on('browser-window-created', (_e, w) => w.on('close', flushStore));
+void app.whenReady().then(() => powerMonitor.on('shutdown', flushStore));
 app.on('will-quit', () => bridge?.kill());
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
@@ -8,7 +8,7 @@ import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, t
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
-import { IExternal, IX } from '../components/icons';
+import { IExternal, ISearch, IX } from '../components/icons';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
 const isDesktop = () => ['win32', 'darwin', 'linux'].includes(window.lumina.platform);
@@ -17,9 +17,43 @@ export function Settings() {
   const s = useAppState((st) => st.settings);
   const pending = useAppState((st) => st.pendingSync);
   const seriesCount = useAppState((st) => Object.keys(st.readerSeries ?? {}).length);
+  const pageRef = useRef<HTMLDivElement>(null);
+  const [find, setFind] = useState('');
+  const [found, setFound] = useState(-1);
+  // Search: only the settings (and their sections) whose text matches stay on screen.
+  useEffect(() => {
+    const root = pageRef.current;
+    if (!root) return;
+    const words = find.toLowerCase().split(/s+/).filter(Boolean);
+    let count = 0;
+    for (const sec of root.querySelectorAll<HTMLElement>(':scope > section')) {
+      const head = (sec.querySelector('h2')?.textContent ?? '').toLowerCase();
+      const rows = [...sec.querySelectorAll<HTMLElement>('.setting-row')];
+      let any = false;
+      for (const r of rows) {
+        const hit = !words.length || words.every((w) => head.includes(w) || (r.textContent ?? '').toLowerCase().includes(w));
+        r.style.display = hit ? '' : 'none';
+        if (hit) (any = true), count++;
+      }
+      const secHit = !words.length || any || (!rows.length && words.every((w) => (sec.textContent ?? '').toLowerCase().includes(w)));
+      if (!rows.length && secHit && words.length) count++;
+      sec.style.display = secHit ? '' : 'none';
+    }
+    setFound(words.length ? count : -1);
+  }, [find]);
   return (
-    <div className="page settings">
+    <div className="page settings" ref={pageRef}>
       <h1>Settings</h1>
+      <div className="settings-find glass">
+        <ISearch size={16} />
+        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Search settings…" aria-label="Search settings" />
+        {find && (
+          <button className="icon-btn" onClick={() => setFind('')} title="Clear">
+            <IX size={14} />
+          </button>
+        )}
+      </div>
+      {found === 0 && <div className="muted center-pad">No settings match “{find}”.</div>}
       <Account />
 
       <section className="glass card-section">

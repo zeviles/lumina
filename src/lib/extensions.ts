@@ -339,6 +339,65 @@ export async function playableUrl(url: string, headers?: Record<string, string>)
 
 const qualityNum = (q?: string) => parseInt(q ?? '', 10) || 0;
 
+/** Asks a stream's host for its first bytes; resolves with how long it took, or rejects if it doesn't answer. */
+async function probeStream(s: ExtStream, timeoutMs: number): Promise<number> {
+  const started = performance.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    const url = await playableUrl(s.url, s.headers);
+    const res = await fetch(url, { signal: ctl.signal, headers: s.type === 'hls' ? {} : { Range: 'bytes=0-1023' } });
+    if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
+    if (s.type === 'hls') {
+      const text = await res.text();
+      if (!text.includes('#EXT')) throw new Error('not a playlist');
+    } else {
+      void res.body?.cancel().catch(() => {});
+    }
+    return performance.now() - started;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Puts a stream that answers quickly first. The best few (by audio and quality) are asked at once; the
+ * highest-ranked one that answers within a moment of the fastest wins, and ones that don't answer at all move
+ * to the back. Hosts that are down no longer cost a long wait before the next mirror is tried.
+ */
+export async function preferResponsive(sorted: ExtStream[], budgetMs = 6000): Promise<ExtStream[]> {
+  if (sorted.length < 2) return sorted;
+  const head = sorted.slice(0, 4);
+  const results: (number | null | undefined)[] = head.map(() => undefined);
+  await new Promise<void>((resolve) => {
+    let firstAt = 0;
+    let left = head.length;
+    const done = () => resolve();
+    const hard = setTimeout(done, budgetMs);
+    head.forEach((s, i) =>
+      probeStream(s, budgetMs)
+        .then((ms) => {
+          results[i] = ms;
+          // The top choice answered: no need to wait for the others.
+          if (i === 0 || results.slice(0, i).every((r) => r === null)) return (clearTimeout(hard), done());
+          if (!firstAt) {
+            firstAt = performance.now();
+            setTimeout(() => (clearTimeout(hard), done()), 700); // a moment for a better-ranked one to answer too
+          }
+        })
+        .catch(() => (results[i] = null))
+        .finally(() => {
+          if (--left === 0) (clearTimeout(hard), done());
+        }),
+    );
+  });
+  const ok = head.filter((_, i) => typeof results[i] === 'number');
+  const dead = head.filter((_, i) => results[i] === null);
+  const unknown = head.filter((_, i) => results[i] === undefined);
+  if (!ok.length) return sorted; // nothing answered in time: keep the normal order and let the player try
+  return [...ok, ...unknown, ...sorted.slice(4), ...dead];
+}
+
 export function sortStreams(streams: ExtStream[], audio: Audio): ExtStream[] {
   return [...streams].sort((a, b) => {
     const am = !a.audio || a.audio === audio ? 1 : 0;

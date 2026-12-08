@@ -151,7 +151,7 @@ addEventListener('message', async (e) => {
   try {
     let mod = mods[m.key];
     if (!mod) {
-      if (!m.code) throw new Error('The extension was unloaded. Try again.');
+      if (!m.code) throw new Error('__NOCODE__');
       const module = { exports: {} };
       new Function('module', 'exports', 'fetch', m.code)(module, module.exports, sfetch);
       mod = mods[m.key] = module.exports;
@@ -206,7 +206,8 @@ function ensureFrame() {
       frame = document.createElement('iframe');
       frame.setAttribute('sandbox', 'allow-scripts');
       frame.style.display = 'none';
-      frame.onload = () => resolve();
+      // A reload of the sandbox (Android can do that under memory pressure) forgets every loaded extension.
+      frame.onload = () => (loadedInFrame.clear(), resolve());
       frame.srcdoc = RUNNER;
       document.body.appendChild(frame);
       window.addEventListener('message', onFrameMessage);
@@ -232,7 +233,19 @@ function forgetExtCode(id: string) {
   for (const k of [...codeCache.keys()]) if (k.startsWith(id + '@')) codeCache.delete(k);
 }
 
-async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
+async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>): Promise<unknown> {
+  try {
+    return await callExtensionOnce(id, method, args, ctx);
+  } catch (e: any) {
+    // The sandbox didn't have the code (it was reset, or loading it failed last time): send it again, once.
+    if (String(e?.message) !== '__NOCODE__') throw e;
+    const meta = getState().installed[id];
+    if (meta) loadedInFrame.delete(`${id}@${meta.version}@${meta.installedAt}`);
+    return callExtensionOnce(id, method, args, ctx);
+  }
+}
+
+async function callExtensionOnce(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = getState().installed[id];
   if (!meta) throw new Error(`Extension "${id}" is not installed`);
   const key = `${id}@${meta.version}@${meta.installedAt}`;

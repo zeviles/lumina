@@ -10,6 +10,7 @@ import { navigate } from '../nav';
 import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind } from '../state';
 import { cx } from '../lib/util';
 import { useDownloads } from './Downloads';
+import { usePersisted } from '../lib/persist';
 
 const ORDER: ListStatus[] = ['CURRENT', 'REPEATING', 'PLANNING', 'PAUSED', 'COMPLETED', 'DROPPED'];
 type Filter = 'all' | 'downloaded' | 'ongoing' | 'completed' | 'tracked';
@@ -28,7 +29,7 @@ export function Library() {
   const [error, setError] = useState('');
   const [tab, setTab] = useState(auth ? 'st:CURRENT' : 'saved');
   const [text, setText] = useState('');
-  const [filter, setFilter] = useState<Filter>('all');
+  const [filter, setFilter] = usePersisted<Filter>('library.filter', 'all');
   const [manage, setManage] = useState(false);
   const [tasks] = useDownloads();
 

@@ -4,6 +4,7 @@ import { availableMap, refreshRepos, useRepoData, useReposLoading } from '../lib
 import { setShowAdult } from '../lib/pin';
 import { normalizeRepoInput } from '../lib/repoParse';
 import { isPbUrl } from '../lib/pbRepo';
+import { noteExtension, noteRepo } from '../lib/cloudSync';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { getState, setState, useAppState } from '../state';
@@ -11,6 +12,7 @@ import type { ContentType, ExtMeta, ExtSettingField, RepoResult } from '../types
 import { Modal, Segmented, Spinner, Toggle } from '../components/ui';
 import { SourceIcon, extIconCandidates, repoIconCandidates } from '../components/SourceIcon';
 import { IExternal, IPlus, IRefresh, ISettings, IShield, ITrash, IWarn } from '../components/icons';
+import { usePersisted } from '../lib/persist';
 
 type Tab = 'installed' | 'available' | 'repos';
 type TypeFilter = 'all' | 'anime' | 'manga';
@@ -29,7 +31,7 @@ export function Extensions() {
   const repoData = useRepoData();
   const loading = useReposLoading();
   const [tab, setTab] = useState<Tab>(Object.keys(installed).length ? 'installed' : 'available');
-  const [type, setType] = useState<TypeFilter>('all');
+  const [type, setType] = usePersisted<TypeFilter>('extensions.type', 'all');
   const [q, setQ] = useState('');
   const [lang, setLang] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
@@ -51,6 +53,7 @@ export function Extensions() {
     setBusy(meta.id);
     try {
       setState('installed', await window.lumina.ext.install(meta), false);
+      noteExtension(meta.id, true);
       toast(`${verb} ${meta.name}`, 'success');
     } catch (e: any) {
       toast(`Couldn't install ${meta.name}: ${String(e.message).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error');
@@ -62,6 +65,7 @@ export function Extensions() {
     setBusy(meta.id);
     try {
       setState('installed', await window.lumina.ext.uninstall(meta.id), false);
+      noteExtension(meta.id, false);
       setState('disabledExts', getState().disabledExts.filter((x) => x !== meta.id));
       toast(`Uninstalled ${meta.name}`);
     } catch (e: any) {
@@ -291,6 +295,7 @@ type AddResult = { ok: boolean; kind: 'extension' | 'repo'; message: string };
 async function addSingle(u: string): Promise<AddResult> {
   const r = await window.lumina.ext.addFrom(u);
   setState('installed', r.installed, false);
+  noteExtension(r.meta.id, true);
   return { ok: true, kind: 'extension', message: `Installed ${r.meta.name}` };
 }
 
@@ -317,12 +322,12 @@ async function addFromLink(u: string): Promise<AddResult> {
     }
     if (res?.error) {
       // Kept so it loads once the site is reachable; the message says why it didn't now.
-      setState('repos', [...getState().repos, u]);
+      (noteRepo(u, true), setState('repos', [...getState().repos, u]));
       return { ok: false, kind: 'repo', message: `Added, but it didn't load yet: ${res.error}` };
     }
     throw new Error('No extensions found at that link');
   }
-  setState('repos', [...getState().repos, u]);
+  (noteRepo(u, true), setState('repos', [...getState().repos, u]));
   const anime = res.extensions.filter((e) => e.type === 'anime' || e.type === 'multi').length;
   const manga = res.extensions.length - anime;
   const parts = [anime && `${anime} anime`, manga && `${manga} manga`].filter(Boolean).join(', ');
@@ -351,7 +356,10 @@ function Repos({ data }: { data: RepoResult[] | null }) {
       setBusy(false);
     }
   };
-  const remove = (u: string) => setState('repos', repos.filter((r) => r !== u));
+  const remove = (u: string) => {
+    noteRepo(u, false);
+    setState('repos', repos.filter((r) => r !== u));
+  };
   const pick = async () => {
     const p = await window.lumina.repos.pickFile?.();
     if (p) await add(p);

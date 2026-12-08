@@ -8,6 +8,7 @@ import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
 import { ISearch } from '../components/icons';
 import { updateSettings, useAppState, type MediaKind } from '../state';
+import { usePersisted } from '../lib/persist';
 
 const SORTS: [string, string][] = [
   ['POPULARITY_DESC', 'Popularity'],
@@ -27,8 +28,8 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const [season, setSeason] = useState('');
   const [year, setYear] = useState('');
   const [status, setStatus] = useState('');
-  const [sort, setSort] = useState('POPULARITY_DESC');
-  const [adult, setAdult] = useState<'safe' | 'all' | 'only'>('safe');
+  const [sort, setSort] = usePersisted<string>('discover.sort', 'POPULARITY_DESC');
+  const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
   const [results, setResults] = useState<Media[]>([]);
   const [page, setPage] = useState(1);
   const [hasNext, setHasNext] = useState(false);
