@@ -1,6 +1,7 @@
 ; Lumina Windows installer (compiled with makensis; no Wine needed)
 Unicode true
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
 !define APPNAME "Lumina"
 !ifndef VERSION
@@ -14,6 +15,8 @@ Unicode true
   !define SEP "/"
 !endif
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
+; While installing.lock exists in here, starting Lumina says "Lumina is updating" instead of opening the old copy.
+!define LOCKDIR "$TEMP\lumina-update"
 
 Name "${APPNAME}"
 OutFile "release/Lumina-${VERSION}-setup.exe"
@@ -33,26 +36,68 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !define MUI_ICON "build/icon.ico"
 !define MUI_UNICON "build/icon.ico"
 !define MUI_ABORTWARNING
+!define MUI_CUSTOMFUNCTION_ABORT OnCancel
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Lumina.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start Lumina"
 
+; An update started from inside Lumina (/UPDATE) shows only the progress page, titled "Updating Lumina", and
+; closes itself when done. It is never fully silent, even when started with /S as Lumina 0.7.6 and older do:
+; a silent update gave no sign that anything was happening, so Lumina got opened again mid-install, that old
+; copy offered the update again and kept its files locked, and the install failed (the "update loop").
+Var IsUpdate
+
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfUpdate
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfUpdate
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW InstFilesShow
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfUpdate
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+FileErrorText "Lumina couldn't replace a file that is still in use:$\r$\n$0$\r$\n$\r$\nClose Lumina if it is open, then click Retry."
+
 ; Closes a running copy so its files can be replaced, and the Aniyomi bridge's Java runtime, which runs from
-; Lumina's own folder and keeps those files locked (that is what made silent updates fail before 0.7.2).
+; Lumina's own folder and keeps those files locked. Waits (up to ~20 s) until they are really gone.
 !macro CloseLumina
   nsExec::Exec 'taskkill /F /IM Lumina.exe'
-  nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Process java,javaw -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' } | Stop-Process -Force"`
-  Sleep 1200
+  nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($$i = 0; $$i -lt 40; $$i++) { $$left = @(Get-Process Lumina -ErrorAction SilentlyContinue) + @(Get-Process java,javaw -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' }); if ($$left.Count -eq 0) { break }; $$left | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }"`
+  Sleep 500
 !macroend
 
+Function .onInit
+  StrCpy $IsUpdate 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  IfErrors not_update
+    StrCpy $IsUpdate 1
+    SetSilent normal
+  not_update:
+FunctionEnd
+
+Function SkipIfUpdate
+  StrCmp $IsUpdate 1 0 +2
+    Abort
+FunctionEnd
+
+Function InstFilesShow
+  StrCmp $IsUpdate 1 0 done
+    !insertmacro MUI_HEADER_TEXT "Updating Lumina to ${VERSION}" "Lumina opens again by itself when this is done."
+  done:
+FunctionEnd
+
 Section "Install"
+  StrCmp $IsUpdate 1 0 +2
+    SetAutoClose true
+  CreateDirectory "${LOCKDIR}"
+  FileOpen $1 "${LOCKDIR}\installing.lock" w
+  FileWrite $1 "${VERSION}"
+  FileClose $1
+
   !insertmacro CloseLumina
   SetOutPath "$INSTDIR"
   ; A file that is still being let go of: close everything again, wait, and retry a few times.
@@ -67,8 +112,13 @@ Section "Install"
     Goto retry_rm
   rm_done:
   SetOverwrite on
+  ClearErrors
   File /r "${SRC}${SEP}*"
   File "/oname=icon.ico" "build${SEP}icon.ico"
+  ; A file that couldn't be replaced (Ignore) leaves a half-updated copy: count the install as failed.
+  IfErrors 0 files_ok
+    Abort "Some of Lumina's files couldn't be replaced."
+  files_ok:
   WriteUninstaller "$INSTDIR\Uninstall Lumina.exe"
 
   CreateShortCut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\Lumina.exe" "" "$INSTDIR\icon.ico"
@@ -86,17 +136,29 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINST_KEY}" "EstimatedSize" 300000
 SectionEnd
 
-; After a silent update (started from inside Lumina), open Lumina again.
+; After an update started from inside Lumina, open Lumina again.
 Function .onInstSuccess
-  IfSilent 0 +2
+  Delete "${LOCKDIR}\installing.lock"
+  StrCmp $IsUpdate 1 run
+  IfSilent run done
+  run:
     Exec '"$INSTDIR\Lumina.exe"'
+  done:
 FunctionEnd
 
-; If it failed anyway, still open the copy that is there instead of leaving you with nothing.
+; If it failed anyway, still open the copy that is there (it says the update didn't finish) instead of leaving you with nothing.
 Function .onInstFailed
-  IfSilent 0 +3
-    IfFileExists "$INSTDIR\Lumina.exe" 0 +2
+  Delete "${LOCKDIR}\installing.lock"
+  StrCmp $IsUpdate 1 run
+  IfSilent run done
+  run:
+    IfFileExists "$INSTDIR\Lumina.exe" 0 done
       Exec '"$INSTDIR\Lumina.exe"'
+  done:
+FunctionEnd
+
+Function OnCancel
+  Delete "${LOCKDIR}\installing.lock"
 FunctionEnd
 
 Section "Uninstall"

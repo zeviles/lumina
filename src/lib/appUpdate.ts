@@ -10,6 +10,7 @@
 //     Relative URLs are resolved against the latest.json link.
 import { useSyncExternalStore } from 'react';
 import { getState, setState } from '../state';
+import { toast } from './toast';
 
 export const APP_VERSION = __APP_VERSION__;
 
@@ -139,6 +140,12 @@ export async function checkForAppUpdate(manual = false): Promise<AppUpdate | nul
   const latest = await fetchLatest(feed);
   if (compareVersions(latest.version, APP_VERSION) <= 0) return null;
   if (!manual && getState().skippedAppVersion === latest.version) return null;
+  // An update to this version was started last time and didn't install: say so, instead of offering it as new.
+  if (failedUpdate && failedUpdate === latest.version) {
+    failedUpdate = '';
+    set({ phase: 'error', update: latest, open: true, error: FAILED_MSG });
+    return latest;
+  }
   set({ phase: 'available', update: latest, open: true, error: undefined });
   return latest;
 }
@@ -167,6 +174,12 @@ export async function installUpdate() {
   try {
     const file = await api.download(u.url, u.sha256);
     set({ phase: 'installing' });
+    // Remember what we are installing, so the next start can tell whether it worked, and never offers
+    // the same update again as if nothing had happened. Saved before the app closes.
+    if (window.lumina.platform !== 'android') {
+      setState('pendingAppUpdate', u.version, false);
+      await window.lumina.store.set('pendingAppUpdate', u.version);
+    }
     await api.install(file);
     // Android: the system installer is now on screen. If the user backs out, let them try again.
     if (window.lumina.platform === 'android') set({ phase: 'available' });
@@ -177,8 +190,23 @@ export async function installUpdate() {
   }
 }
 
+const FAILED_MSG =
+  "The last update didn't finish installing, so you're still on the old version. Try again, or download the installer from the release page and run it yourself.";
+/** The version an update was started for, when that version is not the one running now. */
+let failedUpdate = '';
+
+/** Did the update started last time install? Runs once at start-up. */
+function checkPendingUpdate() {
+  const pending = getState().pendingAppUpdate;
+  if (!pending) return;
+  setState('pendingAppUpdate', '');
+  if (compareVersions(APP_VERSION, pending) >= 0) toast(`Updated to Lumina ${APP_VERSION}`);
+  else failedUpdate = pending;
+}
+
 /** Startup check after a short delay, then every 6 hours. Returns a cleanup function. */
 export function startAppUpdateChecks(): () => void {
+  checkPendingUpdate();
   const run = () => {
     if (!getState().settings.appUpdateCheck) return;
     checkForAppUpdate(false).catch(() => {

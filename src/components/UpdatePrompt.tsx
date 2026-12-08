@@ -25,7 +25,7 @@ export function UpdatePrompt() {
             <IDownload size={22} />
           </span>
           <div>
-            <h3 id="upd-title">Update available</h3>
+            <h3 id="upd-title">{st.phase === 'error' ? 'Update didn’t finish' : 'Update available'}</h3>
             <div className="muted small">
               Lumina {u.version} is out. You have {APP_VERSION}.
             </div>
@@ -50,7 +50,7 @@ export function UpdatePrompt() {
         {st.phase === 'installing' && (
           <div className="update-progress row-center">
             <Spinner size={18} />
-            <span className="small">{android ? 'Opening the installer… confirm the update there.' : 'Installing… Lumina will close and reopen.'}</span>
+            <span className="small">{android ? 'Opening the installer… confirm the update there.' : 'Installing… Lumina closes, an “Updating Lumina” window shows the progress, and Lumina opens again by itself.'}</span>
           </div>
         )}
         {st.phase === 'error' && <div className="err-text small">{st.error}</div>}
@@ -67,6 +67,11 @@ export function UpdatePrompt() {
           <button className="btn glass" onClick={() => dismissUpdate(false)}>
             {busy ? 'Hide' : 'Later'}
           </button>
+          {st.phase === 'error' && u.page && (
+            <button className="btn glass" onClick={() => void window.lumina.openExternal(u.page!)}>
+              Release page
+            </button>
+          )}
           {!busy && (
             <button className="btn primary" onClick={() => void installUpdate()}>
               {st.phase === 'error' ? 'Try again' : 'Update now'}

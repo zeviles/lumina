@@ -21,6 +21,7 @@ import {
 } from '../lib/anilist';
 import { autoMatch, clearSourceDown, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
+import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
@@ -162,6 +163,8 @@ export function AnimePage({ id }: { id: number }) {
 
       {auth && <Tracker media={media} entry={entry} onChange={setEntry} kind={kind} />}
 
+      {!manga && <SeasonPicker id={media.id} />}
+
       <SourcesPanel media={media} kind={kind} progress={progress} />
 
       {relations.length > 0 && (
@@ -210,6 +213,55 @@ export function AnimePage({ id }: { id: number }) {
         />
       )}
     </div>
+  );
+}
+
+// ───────────── Seasons ─────────────
+/** One show, every season: "Season 1 · Season 2 · …". Switching keeps you on the same page (no extra Back step). */
+function SeasonPicker({ id }: { id: number }) {
+  const [seasons, setSeasons] = useState<Season[]>([]);
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  const rowRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    let alive = true;
+    seasonsOf(id).then((s) => alive && setSeasons(s), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [id]);
+  // Bring the current season into view when the list is long (phones).
+  useEffect(() => {
+    rowRef.current?.querySelector<HTMLElement>('.season-tab.on')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+  }, [seasons]);
+  const list = seasons.filter((s) => showAdult || !s.isAdult);
+  if (list.length < 2) return null;
+  return (
+    <section className="seasons glass" aria-label="Seasons">
+      <div className="seasons-head">
+        <h3>Seasons</h3>
+        <span className="muted small">{list.length} seasons</span>
+      </div>
+      <div className="season-tabs" ref={rowRef} role="tablist">
+        {list.map((s) => (
+          <button
+            key={s.id}
+            role="tab"
+            aria-selected={s.id === id}
+            className={cx('season-tab', s.id === id && 'on')}
+            title={s.title}
+            onPointerEnter={() => s.id !== id && void fetchMedia(s.id).catch(() => {})}
+            onClick={() => s.id !== id && navigate({ name: 'anime', id: s.id }, true)}
+          >
+            <b>{s.label}</b>
+            <small>
+              {[s.year, s.episodes ? `${s.episodes} eps` : s.status === 'NOT_YET_RELEASED' ? 'Upcoming' : s.status === 'RELEASING' ? 'Airing' : null]
+                .filter(Boolean)
+                .join(' · ')}
+            </small>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
 

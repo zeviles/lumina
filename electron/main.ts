@@ -31,6 +31,7 @@ const storeFile = () => path.join(userDir(), 'lumina.json');
 
 // ───────────────────────── Persistent store ─────────────────────────
 let store: Record<string, any> = {};
+let storeLoaded = false;
 let saveTimer: NodeJS.Timeout | undefined;
 
 // The store is written to a temp file and renamed over the old one (never half-written, even if Lumina
@@ -57,11 +58,14 @@ function writeAtomic(file: string, text: string) {
 }
 function loadStore() {
   store = readJson(storeFile()) ?? readJson(`${storeFile()}.bak`) ?? {};
+  storeLoaded = true;
   const auth = readJson(authFile());
   if (auth && (auth.tokenEnc || auth.token)) store.auth = auth;
   else if (store.auth?.tokenEnc || store.auth?.token) saveAuth(); // logins from before auth.json existed
 }
 function writeStoreNow() {
+  // Never write before loading (e.g. quitting at start-up while an update installs): that would save an empty store.
+  if (!storeLoaded) return;
   try {
     writeAtomic(storeFile(), JSON.stringify(store));
   } catch (e) {
@@ -1803,7 +1807,29 @@ function createWindow() {
   else void win.loadFile(path.join(__dirname, '../dist/index.html'));
 }
 
+/** An update installer is running right now (it writes this file while it works, see installer.nsi). */
+function updateInstalling(): boolean {
+  try {
+    const st = fs.statSync(path.join(app.getPath('temp'), 'lumina-update', 'installing.lock'));
+    return Date.now() - st.mtimeMs < 5 * 60_000; // older: an installer that crashed; ignore it
+  } catch {
+    return false;
+  }
+}
+
 app.whenReady().then(() => {
+  // Opened while an update installs: don't start the old copy (it would offer the same update again and
+  // keep its files locked, so the install fails). The installer opens Lumina itself when it's done.
+  if (app.isPackaged && updateInstalling()) {
+    dialog.showMessageBoxSync({
+      type: 'info',
+      title: 'Lumina',
+      message: 'Lumina is updating',
+      detail: 'Lumina opens again by itself as soon as the update has finished installing.',
+    });
+    app.quit();
+    return;
+  }
   loadStore();
   if (!Array.isArray(store.repos)) store.repos = [BUILTIN_REPO];
   // Downloads cut off by closing the app can't be resumed: mark them.

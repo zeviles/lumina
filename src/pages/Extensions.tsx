@@ -12,7 +12,7 @@ import { getState, setState, useAppState } from '../state';
 import type { ContentType, ExtMeta, ExtSettingField, RepoResult } from '../types';
 import { Modal, Segmented, Spinner, Toggle } from '../components/ui';
 import { SourceIcon, extIconCandidates, repoIconCandidates } from '../components/SourceIcon';
-import { IExternal, IPlus, IRefresh, ISettings, IShield, ITrash, IWarn } from '../components/icons';
+import { ICheck, IExternal, IMore, IPlus, IRefresh, ISearch, ISettings, IShield, ITrash, IWarn } from '../components/icons';
 import { usePersisted } from '../lib/persist';
 
 type Tab = 'installed' | 'available' | 'repos';
@@ -40,6 +40,7 @@ export function Extensions() {
   const [settingsFor, setSettingsFor] = useState<ExtMeta | null>(null);
   const [logFor, setLogFor] = useState<ExtMeta | null>(null);
   const [adding, setAdding] = useState(false);
+  const [menuFor, setMenuFor] = useState<string | null>(null);
 
   useEffect(() => {
     void refreshRepos();
@@ -112,29 +113,22 @@ export function Extensions() {
     const hasUpdate = isInstalled && !!remote && compareVersions(remote.version, installed[e.id].version) > 0;
     const off = isInstalled && disabled.includes(e.id);
     return (
-      <div key={e.id} className={cx('ext-item glass', off && 'off')}>
+      <div key={e.id} className={cx('ext-item glass', off && 'off', menuFor === e.id && 'menu-open')}>
         <SourceIcon className="ext-icon" name={e.name} candidates={extIconCandidates(e, remote)} />
         <div className="ext-body">
           <div className="ext-name">
-            {e.name}
-            <span className={cx('chip inline type', e.type ?? 'anime')}>{TYPE_LABEL[e.type ?? 'anime']}</span>
+            <span className="ext-title">{e.name}</span>
             {e.nsfw && <span className="chip adult inline">18+</span>}
-            {e.apk && (
-              <span
-                className="chip inline"
-                title={runsApk(e) ? 'Android APK plugin, run through the extension bridge' : `Android APK plugin: it only runs inside ${e.apk}`}
-              >
-                {e.apk} APK
-              </span>
-            )}
-            {isInstalled && tab === 'available' && <span className="chip inline ok">✓ Installed</span>}
-            {off && <span className="chip inline">Disabled</span>}
+            {hasUpdate && <span className="chip inline ok">Update</span>}
+            {off && <span className="chip inline">Off</span>}
           </div>
-          <div className="muted small">
-            v{e.version} · {e.lang.toUpperCase()} · from {e.repoName ?? repoLabel(e.repo)}
-            {e.sha256 ? ' · verified checksum' : ''}
+          <div
+            className="ext-meta"
+            title={`From ${e.repoName ?? repoLabel(e.repo)}${e.apk ? ` · ${e.apk} APK` : ''}${e.sha256 ? ' · verified checksum' : ''}`}
+          >
+            {TYPE_LABEL[e.type ?? 'anime']} · {e.lang.toUpperCase()} · v{e.version}
           </div>
-          {e.description && <div className="ext-desc small">{e.description}</div>}
+          {tab === 'available' && e.description && <div className="ext-desc">{e.description}</div>}
         </div>
         <div className="ext-actions">
           {busy === e.id ? (
@@ -142,42 +136,50 @@ export function Extensions() {
           ) : isInstalled && tab === 'available' ? (
             hasUpdate ? (
               <button className="btn sm primary" onClick={() => install(remote!, 'Updated')}>
-                Update to v{remote!.version}
+                Update
               </button>
             ) : (
-              <button className="btn sm glass" disabled title="Manage it in the Installed tab">
-                Installed
-              </button>
+              <span className="ext-installed">
+                <ICheck size={15} /> Installed
+              </span>
             )
           ) : isInstalled ? (
             <>
               {hasUpdate && (
-                <button className="btn sm primary" onClick={() => install(remote!, 'Updated')}>
-                  Update to v{remote!.version}
+                <button className="btn sm primary" onClick={() => install(remote!, 'Updated')} title={`Update to v${remote!.version}`}>
+                  Update
                 </button>
               )}
-              <Toggle checked={!off} onChange={(v) => setEnabled(e.id, v)} label={off ? 'Enable' : 'Disable'} />
-              <button className="icon-btn" title="Error log" onClick={() => setLogFor(e)}>
-                <IWarn size={18} />
-              </button>
-              <button className="icon-btn" title="Extension settings" onClick={() => setSettingsFor(e)}>
-                <ISettings size={18} />
-              </button>
-              <button className="icon-btn danger" title="Uninstall" onClick={() => uninstall(e)}>
-                <ITrash size={18} />
-              </button>
+              <Toggle checked={!off} onChange={(v) => setEnabled(e.id, v)} label={off ? 'Turn on' : 'Turn off'} />
+              <div className="ext-menu-wrap">
+                <button className="icon-btn" title="More" aria-label={`More for ${e.name}`} onClick={() => setMenuFor(menuFor === e.id ? null : e.id)}>
+                  <IMore size={18} />
+                </button>
+                {menuFor === e.id && (
+                  <>
+                    <div className="ext-menu-backdrop" onClick={() => setMenuFor(null)} />
+                    <div className="ext-menu glass strong" role="menu">
+                      <button role="menuitem" onClick={() => (setMenuFor(null), setSettingsFor(e))}>
+                        <ISettings size={16} /> Settings
+                      </button>
+                      <button role="menuitem" onClick={() => (setMenuFor(null), setLogFor(e))}>
+                        <IWarn size={16} /> Error log
+                      </button>
+                      <button role="menuitem" className="danger" onClick={() => (setMenuFor(null), void uninstall(e))}>
+                        <ITrash size={16} /> Uninstall
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
             </>
           ) : e.apk && runsApk(e) ? (
-            <button className="btn sm primary" title="Runs the APK through Lumina's Java bridge" onClick={() => install(e)}>
+            <button className="btn sm primary" onClick={() => install(e)}>
               Install
             </button>
           ) : e.apk ? (
-            <button
-              className="btn sm glass"
-              title={`Lumina can't run APK plugins. Download it to install in ${e.apk}.`}
-              onClick={() => window.lumina.openExternal(e.script)}
-            >
-              <IExternal size={14} /> Download APK
+            <button className="btn sm glass" title={`Download it to install in ${e.apk}.`} onClick={() => window.lumina.openExternal(e.script)}>
+              <IExternal size={14} /> Download
             </button>
           ) : (
             <button className="btn sm primary" onClick={() => install(e)}>
@@ -205,7 +207,7 @@ export function Extensions() {
             </button>
           )}
           <button className="btn sm glass" onClick={() => setAdding(true)} title="Add one extension from a link or a file">
-            <IPlus size={16} /> Add extension
+            <IPlus size={16} /> Add
           </button>
           <button className="icon-btn glass" onClick={() => refreshRepos(true)} title="Check repositories for updates">
             {loading ? <Spinner size={18} /> : <IRefresh size={18} />}
@@ -215,40 +217,45 @@ export function Extensions() {
 
       <SyncBar />
 
-      <div className="ext-toolbar">
+      <div className="ext-tabs">
         <Segmented<Tab>
           value={tab}
           onChange={setTab}
           options={[
-            { value: 'installed', label: `Installed (${Object.keys(installed).length})` },
-            { value: 'available', label: 'Available' },
-            { value: 'repos', label: `Repositories (${repos.length})` },
+            { value: 'installed', label: `Installed · ${Object.keys(installed).length}` },
+            { value: 'available', label: 'Get more' },
+            { value: 'repos', label: `Repos · ${repos.length}` },
           ]}
         />
-        {tab !== 'repos' && (
-          <>
-            <Segmented<TypeFilter>
-              size="sm"
-              value={type}
-              onChange={setType}
-              options={[
-                { value: 'all', label: 'All' },
-                { value: 'anime', label: 'Anime' },
-                { value: 'manga', label: 'Manga' },
-              ]}
-            />
-            <input className="input glass" type="search" placeholder="Search extensions or sites…" value={q} onChange={(e) => setQ(e.target.value)} />
-            <select className="input glass" value={lang} onChange={(e) => setLang(e.target.value)}>
-              <option value="">All languages</option>
+      </div>
+      {tab !== 'repos' && (
+        <div className="ext-toolbar">
+          <label className="ext-search input glass">
+            <ISearch size={16} />
+            <input type="search" placeholder={tab === 'installed' ? 'Search your extensions' : 'Search extensions or sites'} value={q} onChange={(e) => setQ(e.target.value)} />
+          </label>
+          <Segmented<TypeFilter>
+            size="sm"
+            value={type}
+            onChange={setType}
+            options={[
+              { value: 'all', label: 'All' },
+              { value: 'anime', label: 'Anime' },
+              { value: 'manga', label: 'Manga' },
+            ]}
+          />
+          {langs.length > 1 && (
+            <select className="input glass ext-lang" value={lang} onChange={(e) => setLang(e.target.value)} aria-label="Language">
+              <option value="">Any language</option>
               {langs.map((l) => (
                 <option key={l} value={l}>
                   {l.toUpperCase()}
                 </option>
               ))}
             </select>
-          </>
-        )}
-      </div>
+          )}
+        </div>
+      )}
 
       {tab === 'repos' ? (
         <Repos data={repoData} />
@@ -259,27 +266,39 @@ export function Extensions() {
               <IWarn size={16} /> Some repositories couldn’t be loaded. See the Repositories tab for details.
             </div>
           )}
-          <h3 className="group-head">
-            General <span className="count">{general.length}</span>
-          </h3>
+          {(adult.length > 0 && showAdult) && (
+            <h3 className="group-head">
+              General <span className="count">{general.length}</span>
+            </h3>
+          )}
           {general.length ? (
             <LazyList key={`g-${tab}-${type}-${lang}-${query}`} items={general} render={renderItem} />
           ) : (
-            <div className="muted pad">{tab === 'available' && !loading ? 'Nothing to install yet: add a repository, or add an extension by link or file.' : 'None.'}</div>
+            <div className="ext-empty muted">
+              {words.length
+                ? 'No extensions match that search.'
+                : tab === 'installed'
+                  ? <>Nothing installed yet. <button className="link" onClick={() => setTab('available')}>Get extensions</button></>
+                  : !loading
+                    ? <>Nothing to install yet. <button className="link" onClick={() => setTab('repos')}>Add a repo</button> or add an extension by link.</>
+                    : 'Loading…'}
+            </div>
           )}
 
-          <h3 className="group-head">
-            <IShield size={16} /> 18+ <span className="count">{adult.length}</span>
-          </h3>
-          {showAdult ? (
-            adult.length ? <LazyList key={`a-${tab}-${type}-${lang}-${query}`} items={adult} render={renderItem} /> : <div className="muted pad">None.</div>
-          ) : (
-            <div className="adult-gate glass">
-              <div>
-                <b>{adult.length ? `${adult.length} 18+ extension${adult.length > 1 ? 's' : ''} hidden` : '18+ extensions are hidden'}</b>
-                <div className="muted small">Turn on “Show 18+ content” to see and use them. You can turn it off again any time.</div>
-              </div>
-              <Toggle checked={false} onChange={() => void setShowAdult(true)} label="Show 18+ content" />
+          {showAdult && adult.length > 0 && (
+            <>
+              <h3 className="group-head">
+                <IShield size={16} /> 18+ <span className="count">{adult.length}</span>
+              </h3>
+              <LazyList key={`a-${tab}-${type}-${lang}-${query}`} items={adult} render={renderItem} />
+            </>
+          )}
+          {!showAdult && adult.length > 0 && (
+            <div className="ext-adult-note muted small">
+              <IShield size={14} /> {adult.length} 18+ extension{adult.length > 1 ? 's' : ''} hidden.{' '}
+              <button className="link" onClick={() => void setShowAdult(true)}>
+                Show
+              </button>
             </div>
           )}
         </>

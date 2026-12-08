@@ -274,6 +274,8 @@ export interface AppState {
   lastUpdateCheck: number;
   /** A Lumina version the user chose to skip. */
   skippedAppVersion: string;
+  /** The Lumina version an update was started for (checked at the next start: did it install?). */
+  pendingAppUpdate: string;
   /** The AniList account last logged in on this device, for one-click "Continue as …". */
   lastAniUser: AniUser | null;
 }
@@ -298,11 +300,12 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   updates: [],
   lastUpdateCheck: 0,
   skippedAppVersion: '',
+  pendingAppUpdate: '',
   lastAniUser: null,
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'lastAniUser').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();

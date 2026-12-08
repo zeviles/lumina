@@ -28,44 +28,56 @@ const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5];
 type Fit = 'contain' | 'cover' | 'fill';
 const FIT_LABEL: Record<Fit, string> = { contain: 'Fit', cover: 'Zoom', fill: 'Stretch' };
 
-/** AniSkip opening / ending timestamps (https://aniskip.com). */
+/** AniSkip opening / ending timestamps (https://aniskip.com). The API answers with one submission per type, and
+ *  not always the same one, so it is asked a few times; the answer without a length filter is AniSkip's top-voted pick. */
 async function fetchSkipTimes(malId: number, episode: number, length: number): Promise<SkipRange[]> {
-  const url = `https://api.aniskip.com/v2/skip-times/${malId}/${episode}?types[]=op&types[]=ed&types[]=mixed-op&types[]=mixed-ed&episodeLength=${Math.round(length)}`;
-  const res = await fetch(await playableUrl(url));
-  if (!res.ok) return [];
-  const j = await res.json();
-  return pickSkips(j.results ?? [], length);
+  const url = (len: number) =>
+    `https://api.aniskip.com/v2/skip-times/${malId}/${episode}?types[]=op&types[]=ed&types[]=mixed-op&types[]=mixed-ed&episodeLength=${len}`;
+  const ask = async (u: string) => {
+    try {
+      const res = await fetch(await playableUrl(u));
+      return res.ok ? (((await res.json()).results ?? []) as any[]) : [];
+    } catch {
+      return [];
+    }
+  };
+  const [a, b, top] = await Promise.all([ask(url(Math.round(length))), ask(url(Math.round(length))), ask(url(0))]);
+  const seen = new Map<string, any>();
+  for (const r of [...top.map((x) => ({ ...x, top: true })), ...a, ...b]) {
+    const id = String(r.skipId ?? JSON.stringify(r.interval));
+    if (!seen.has(id)) seen.set(id, r);
+  }
+  return pickSkips([...seen.values()], length);
 }
 
-/** AniSkip times are crowd-submitted against one particular cut of the episode, and the API also returns
- *  submissions made on a different-length video (a few seconds of logo or recap more or less), plus the odd
- *  mislabelled one (an "ending" in the middle of the episode). Keep only the times that fit this video:
- *  submissions made on a video of this length (±4 s; an ending from another cut is lined up with the end),
- *  an opening in the first half, an ending in the last 4 minutes. */
+/** AniSkip times are crowd-submitted on one particular cut of the episode. Cuts differ a little in length
+ *  (usually extra seconds after the credits), and checked against real streams the times line up as they
+ *  are: they are not moved. Submissions on a cut within 40 s of this video's length count; the timing most
+ *  of them agree on wins (AniSkip's top-voted pick counts extra, then the closest length). Mislabelled ones
+ *  are dropped: an opening must start in the first half, an ending in the last 4 minutes. */
 export function pickSkips(results: any[], length: number): SkipRange[] {
   const out: SkipRange[] = [];
   for (const type of ['op', 'ed'] as const) {
     const fits = results
       .filter((r) => (String(r.skipType).includes('ed') ? 'ed' : 'op') === type)
-      .map((r) => ({ start: Number(r.interval?.startTime), end: Number(r.interval?.endTime), len: Number(r.episodeLength) }))
-      .map((r) => {
-        // An ending timed on another cut, that ran to (almost) the end of that video: line it up with this
-        // video's end instead. (Openings from other cuts can't be lined up: they move by any amount.)
-        const diff = length > 0 && r.len > 0 ? length - r.len : 0;
-        if (type === 'ed' && Math.abs(diff) > 4 && Math.abs(diff) <= 30 && r.len - r.end <= 30) {
-          return { start: r.start + diff, end: r.end + diff, len: length };
-        }
-        return r;
-      })
+      .map((r) => ({
+        start: Number(r.interval?.startTime),
+        end: Number(r.interval?.endTime),
+        d: length > 0 && Number(r.episodeLength) > 0 ? Math.abs(length - Number(r.episodeLength)) : 0,
+        weight: r.top ? 3 : 1,
+      }))
       .filter((r) => {
         if (!(r.end > r.start) || r.start < 0 || r.end - r.start < 10 || r.end - r.start > 200) return false;
         if (!(length > 0)) return true;
-        if (Number.isFinite(r.len) && r.len > 0 && Math.abs(r.len - length) > 4) return false; // another cut
-        if (r.end > length + 2) return false;
+        if (r.d > 40 || r.start >= length - 5) return false; // another version of the episode altogether
         return type === 'op' ? r.start < length * 0.5 : r.start > length * 0.5 && r.end >= length - 240;
-      })
-      .sort((a, b) => Math.abs(a.len - length) - Math.abs(b.len - length));
-    if (fits[0]) out.push({ type, start: fits[0].start, end: Math.min(fits[0].end, length || fits[0].end) });
+      });
+    if (!fits.length) continue;
+    // Submissions that agree (starts within 4 s) vote together.
+    const scored = fits.map((r) => ({ r, votes: fits.filter((o) => Math.abs(o.start - r.start) <= 4).reduce((n, o) => n + o.weight, 0) }));
+    scored.sort((x, y) => y.votes - x.votes || x.r.d - y.r.d);
+    const best = scored[0].r;
+    out.push({ type, start: best.start, end: length > 0 ? Math.min(best.end, length) : best.end });
   }
   return out;
 }
