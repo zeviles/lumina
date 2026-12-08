@@ -30,6 +30,8 @@ import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -438,16 +440,28 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
         if (!isUnsupported(t)) throw t
         return src.getVideoList(ep)
     }
-    val errors = mutableListOf<Throwable>()
-    val videos = hosters.flatMap { h ->
-        try {
-            (h.videoList ?: src.getVideoList(h)).mapNotNull { v ->
-                if (v.initialized || !v.videoUrl.isNullOrBlank()) v else runCatching { src.resolveVideo(v) }.getOrNull()
+    // All servers at once (they used to be asked one after another), each with its own time limit,
+    // so one slow server no longer holds up the rest. Order is kept.
+    val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+    val videos = kotlinx.coroutines.coroutineScope {
+        hosters.map { h ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    kotlinx.coroutines.withTimeoutOrNull(25_000) {
+                        (h.videoList ?: src.getVideoList(h)).let { list ->
+                            list.map { v ->
+                                async(kotlinx.coroutines.Dispatchers.IO) {
+                                    if (v.initialized || !v.videoUrl.isNullOrBlank()) v else runCatching { src.resolveVideo(v) }.getOrNull()
+                                }
+                            }.awaitAll().filterNotNull()
+                        }
+                    } ?: emptyList()
+                } catch (t: Throwable) {
+                    errors += t
+                    emptyList()
+                }
             }
-        } catch (t: Throwable) {
-            errors += t
-            emptyList()
-        }
+        }.awaitAll().flatten()
     }
     if (videos.isEmpty() && errors.isNotEmpty()) throw errors.first()
     return videos
@@ -481,7 +495,9 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String): JsonArray
             ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
         url?.let { v to it }
     }
-    val types = resolved.map { (v, url) -> streamType(src, url, v.headers ?: src.headers) }
+    val types = kotlinx.coroutines.coroutineScope {
+        resolved.map { (v, url) -> async(kotlinx.coroutines.Dispatchers.IO) { streamType(src, url, v.headers ?: src.headers) } }.awaitAll()
+    }
     return buildJsonArray {
         for ((i, pair) in resolved.withIndex()) {
             val (v, url) = pair

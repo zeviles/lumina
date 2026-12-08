@@ -4,8 +4,8 @@ import { fetchLibrary, loginAniList, statusLabel, titleOf, visible, type Library
 import { deleteCategory, moveCategory, createCategory, updateCategory } from '../lib/library';
 import { requirePin, usePinUnlocked, lockNow, pinEnabled } from '../lib/pin';
 import { AnimeCard } from '../components/AnimeCard';
-import { Empty, ErrorBox, Modal, Segmented, SkeletonCards } from '../components/ui';
-import { IChevronL, IChevronR, ILibrary, ILock, IRefresh, ISettings, ITrash } from '../components/icons';
+import { ErrorBox, Modal, Segmented, SkeletonCards, Toggle } from '../components/ui';
+import { IChevronL, IChevronR, ILock, IPlus, IRefresh, ISettings, ITrash } from '../components/icons';
 import { navigate } from '../nav';
 import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind } from '../state';
 import { cx } from '../lib/util';
@@ -27,7 +27,8 @@ export function Library() {
   useAppState((s) => s.settings.blockedTags);
   const [entries, setEntries] = useState<LibraryEntry[] | null>(null);
   const [error, setError] = useState('');
-  const [tab, setTab] = useState(auth ? 'st:CURRENT' : 'saved');
+  const hiddenTabs = useAppState((s) => s.settings.hiddenLibraryTabs) ?? [];
+  const [tab, setTab] = useState(() => (getState().settings.hiddenLibraryTabs ?? []).includes('st:CURRENT') ? 'saved' : 'st:CURRENT');
   const [text, setText] = useState('');
   const [filter, setFilter] = usePersisted<Filter>('library.filter', 'all');
   const [manage, setManage] = useState(false);
@@ -75,9 +76,9 @@ export function Library() {
   };
 
   const list = [...all.values()].filter((x) => {
-    if (tab.startsWith('st:')) return x.ani?.status === tab.slice(3);
+    if (tab.startsWith('st:')) return listOf(x) === tab.slice(3);
     if (tab.startsWith('list:')) return x.ani?.lists.includes(tab.slice(5));
-    if (tab === 'saved') return !!x.local;
+    if (tab === 'saved') return !!x.local && !listOf(x);
     if (tab.startsWith('cat:')) return (entryCats[x.key] ?? []).includes(tab.slice(4));
     return false;
   });
@@ -90,28 +91,12 @@ export function Library() {
     setTab(id);
   };
 
-  if (!auth && !localOfKind.length && !categories.length)
-    return (
-      <div className="page">
-        <KindSwitch kind={kind} />
-        <Empty title="Your library is empty" icon={<ILibrary size={34} />}>
-          Log in with AniList to sync your lists, or use “Add to library” on any title to save it here.
-          <div style={{ marginTop: 16 }}>
-            <button
-              className="btn primary"
-              onClick={() =>
-                loginAniList('window').then(
-                  (u) => toast(`Logged in as ${u.name}`, 'success'),
-                  (e) => toast(String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error'),
-                )
-              }
-            >
-              Log in with AniList
-            </button>
-          </div>
-        </Empty>
-      </div>
+  const login = () =>
+    loginAniList('window').then(
+      (u) => toast(`Logged in as ${u.name}`, 'success'),
+      (e) => toast(String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error'),
     );
+  const shows = (id: string) => !hiddenTabs.includes(id);
 
   return (
     <div className="page">
@@ -132,7 +117,7 @@ export function Library() {
               <ILock size={18} />
             </button>
           )}
-          <button className="icon-btn glass" onClick={() => setManage(true)} title="Manage categories">
+          <button className="icon-btn glass" onClick={() => setManage(true)} title="Manage lists">
             <ISettings size={18} />
           </button>
           {auth && (
@@ -143,27 +128,36 @@ export function Library() {
         </div>
       </div>
       <div className="tabs glass">
-        {auth &&
-          ORDER.map((st) => (
-            <button key={st} className={cx(tab === `st:${st}` && 'on')} onClick={() => openTab(`st:${st}`)}>
-              {statusLabel(st, kind)} <span className="count">{count((x) => x.ani?.status === st)}</span>
-            </button>
-          ))}
+        {ORDER.filter((st) => shows(`st:${st}`)).map((st) => (
+          <button key={st} className={cx(tab === `st:${st}` && 'on')} onClick={() => openTab(`st:${st}`)}>
+            {statusLabel(st, kind)} <span className="count">{count((x) => listOf(x) === st)}</span>
+          </button>
+        ))}
         {customLists.map((l) => (
           <button key={l} className={cx(tab === `list:${l}` && 'on')} onClick={() => openTab(`list:${l}`)}>
             {l} <span className="count">{count((x) => !!x.ani?.lists.includes(l))}</span>
           </button>
         ))}
-        <button className={cx(tab === 'saved' && 'on')} onClick={() => openTab('saved')}>
-          Saved <span className="count">{count((x) => !!x.local)}</span>
-        </button>
+        {shows('saved') && (
+          <button className={cx(tab === 'saved' && 'on')} onClick={() => openTab('saved')}>
+            Saved <span className="count">{count((x) => !!x.local && !listOf(x))}</span>
+          </button>
+        )}
         {categories.map((c) => (
           <button key={c.id} className={cx(tab === `cat:${c.id}` && 'on')} onClick={() => openTab(`cat:${c.id}`)}>
             {c.hidden && <ILock size={13} />} {c.name}
             {(!c.hidden || unlocked) && <span className="count">{count((x) => (entryCats[x.key] ?? []).includes(c.id))}</span>}
           </button>
         ))}
+        <button className="tab-add" onClick={() => setManage(true)} title="Add, hide or delete lists">
+          <IPlus size={15} /> <span>List</span>
+        </button>
       </div>
+      {!auth && (
+        <div className="lib-login muted small">
+          Your lists are saved on this device. <button className="link" onClick={() => void login()}>Log in with AniList</button> to sync them everywhere.
+        </div>
+      )}
       {error && <ErrorBox error={error} onRetry={() => load(true)} />}
       {auth && !entries && !error && tab.startsWith('st:') ? (
         <SkeletonCards count={12} />
@@ -178,12 +172,17 @@ export function Library() {
           )}
         </div>
       ) : (
-        <div className="center-pad muted">Nothing here yet.</div>
+        <div className="center-pad muted">
+          {f ? 'Nothing matches that filter.' : <>Nothing here yet. Use “Add to library” on any title to put it in a list.</>}
+        </div>
       )}
       {manage && <ManageCategories onClose={() => setManage(false)} />}
     </div>
   );
 }
+
+/** The list a title is in: its AniList status, or the list picked on this device. */
+const listOf = (x: { ani?: LibraryEntry; local?: LocalEntry }): ListStatus | undefined => x.ani?.status ?? x.local?.list;
 
 // Reads the current setting inside the filter callback (not a hook).
 const useAppStateSnapshot = () => getState().settings;
@@ -223,9 +222,23 @@ function LocalCard({ e }: { e: LocalEntry }) {
 function ManageCategories({ onClose }: { onClose: () => void }) {
   const categories = useAppState((s) => s.categories);
   const hasPin = !!useAppState((s) => s.settings.pinHash);
+  const kind = useAppState((s) => s.settings.kind);
+  const hidden = useAppState((s) => s.settings.hiddenLibraryTabs) ?? [];
   const [name, setName] = useState('');
+  const builtIn: { id: string; label: string }[] = [...ORDER.map((st) => ({ id: `st:${st}`, label: statusLabel(st, kind) })), { id: 'saved', label: 'Saved' }];
+  const toggle = (id: string, on: boolean) => updateSettings({ hiddenLibraryTabs: on ? hidden.filter((x) => x !== id) : [...new Set([...hidden, id])] });
   return (
-    <Modal title="Categories" onClose={onClose}>
+    <Modal title="Lists" onClose={onClose}>
+      <h4 className="lib-manage-head">Built-in lists</h4>
+      <div className="lib-builtin">
+        {builtIn.map((b) => (
+          <label key={b.id} className="lib-builtin-row">
+            <span>{b.label}</span>
+            <Toggle checked={!hidden.includes(b.id)} onChange={(v) => toggle(b.id, v)} label={hidden.includes(b.id) ? 'Show' : 'Hide'} />
+          </label>
+        ))}
+      </div>
+      <h4 className="lib-manage-head">Your lists</h4>
       <div className="cat-pick">
         {categories.map((c, i) => (
           <div key={c.id} className="cat-row glass">
@@ -252,7 +265,7 @@ function ManageCategories({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         ))}
-        {!categories.length && <div className="muted small">No categories yet.</div>}
+        {!categories.length && <div className="muted small">None yet. Add one below.</div>}
       </div>
       <form
         className="inline-form"
@@ -262,10 +275,10 @@ function ManageCategories({ onClose }: { onClose: () => void }) {
           setName('');
         }}
       >
-        <input className="input glass" placeholder="New category" value={name} onChange={(e) => setName(e.target.value)} />
+        <input className="input glass" placeholder="New list name" value={name} onChange={(e) => setName(e.target.value)} />
         <button className="btn primary">Add</button>
       </form>
-      <p className="muted small">Add titles to categories from their page (“Categories” button). Hidden categories need your PIN to open.</p>
+      <p className="muted small">Put titles in your own lists from their page (“Categories” button). A locked list needs your PIN to open.</p>
     </Modal>
   );
 }

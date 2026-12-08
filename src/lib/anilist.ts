@@ -192,7 +192,16 @@ export const unitCount = (m: Pick<Media, 'type' | 'episodes' | 'chapters'>) => (
 
 // ───────────── Queries ─────────────
 
-type HomeLists = { trending: { media: Media[] }; season: { media: Media[] }; popular: { media: Media[] }; top: { media: Media[] } };
+type HomeLists = {
+  trending: { media: Media[] };
+  season: { media: Media[] };
+  popular: { media: Media[] };
+  top: { media: Media[] };
+  /** Newer extra rows (missing in lists cached by older versions). */
+  upcoming?: { media: Media[] };
+  gems?: { media: Media[] };
+  movies?: { media: Media[] };
+};
 const homeKey = (kind: MediaKind) => `lumina.home.${kind}.${adultFilter('safe') ?? 'any'}`;
 
 /** The last Home lists loaded for this tab (kept between launches), so switching Anime ⇄ Manga shows something at once. */
@@ -221,16 +230,23 @@ async function fetchHomeRaw(kind: MediaKind) {
     kind === 'anime'
       ? `season: Page(perPage: 24) { media(type: ANIME, sort: POPULARITY_DESC, season: $season, seasonYear: $year, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`
       : `season: Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, status: RELEASING, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`;
+  const extra =
+    kind === 'anime'
+      ? `upcoming: Page(perPage: 20) { media(type: ANIME, sort: POPULARITY_DESC, status: NOT_YET_RELEASED, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+    movies: Page(perPage: 20) { media(type: ANIME, format: MOVIE, sort: TRENDING_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`
+      : '';
   const q = `query ($isAdult: Boolean${kind === 'anime' ? ', $season: MediaSeason, $year: Int' : ''}) {
     trending: Page(perPage: 24) { media(type: ${type}, sort: TRENDING_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
     ${seasonQ}
     popular: Page(perPage: 24) { media(type: ${type}, sort: POPULARITY_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
     top: Page(perPage: 24) { media(type: ${type}, sort: SCORE_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+    gems: Page(perPage: 20) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+    ${extra}
   }`;
   type P = { media: Media[] };
   const vars: Record<string, unknown> = { isAdult: adultFilter('safe') };
   if (kind === 'anime') Object.assign(vars, { season, year });
-  return gql<{ trending: P; season: P; popular: P; top: P }>(q, vars);
+  return gql<HomeLists>(q, vars);
 }
 
 export interface BrowseOptions {

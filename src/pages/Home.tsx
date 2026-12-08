@@ -88,6 +88,9 @@ export function Home() {
 
   const heroes = data.trending.media.filter((m) => m.bannerImage && visible(m)).slice(0, 6);
   const forYou = (recs?.media ?? []).filter(visible);
+  // Hidden gems: highly rated, not hugely popular, and not a sequel (those need the earlier seasons first).
+  const SEQUEL = /\b(season|part|cour)\s*\d|\b\d+(st|nd|rd|th)\s+season|\bfinal\b|\b(ii|iii|iv)\b|\s\d+$|movie|:\s/i;
+  const gems = (data.gems?.media ?? []).filter((m) => visible(m) && !SEQUEL.test(m.title.romaji ?? '') && !SEQUEL.test(m.title.english ?? ''));
 
   return (
     <div className="page home">
@@ -108,8 +111,29 @@ export function Home() {
         </Row>
       )}
       <Row title="Trending now">{data.trending.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      {(recs?.genres ?? []).slice(0, 1).map((g) => (
+        <Row key={g.genre} title={`Top ${g.genre} for you`} subtitle={`You ${kind === 'manga' ? 'read' : 'watch'} a lot of ${g.genre}`}>
+          {g.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}
+        </Row>
+      ))}
       <Row title={kind === 'manga' ? 'Publishing now' : 'Popular this season'}>{data.season.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      {gems.length >= 4 && (
+        <Row title="Hidden gems" subtitle="Loved by the people who found them">
+          {gems.map((m) => <AnimeCard key={m.id} media={m} />)}
+        </Row>
+      )}
+      {(recs?.genres ?? []).slice(1).map((g) => (
+        <Row key={g.genre} title={`More ${g.genre}`}>
+          {g.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}
+        </Row>
+      ))}
+      {kind === 'anime' && (data.upcoming?.media.length ?? 0) > 0 && (
+        <Row title="Coming soon">{data.upcoming!.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      )}
       <Row title="All-time popular">{data.popular.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      {kind === 'anime' && (data.movies?.media.length ?? 0) > 0 && (
+        <Row title="Movies everyone's watching">{data.movies!.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      )}
       <Row title="Top rated">{data.top.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
     </div>
   );

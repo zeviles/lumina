@@ -296,6 +296,18 @@ export function sourceStreams(id: string, episodeId: string, audio?: Audio): Pro
   const key = `${id}\u0000${episodeId}\u0000${a}`;
   const hit = streamCache.get(key);
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
+  // Many sources return sub and dub together: reuse the other audio's answer when it already has ours.
+  const other = streamCache.get(`${id}\u0000${episodeId}\u0000${a === 'dub' ? 'sub' : 'dub'}`);
+  if (other && Date.now() - other.at < 10 * 60_000) {
+    const fresh = () => callExt<ExtStream[]>(id, 'getStreams', [episodeId], a);
+    const p = other.p.then(
+      (list) => (list.some((x) => x.audio === a) ? list : fresh()),
+      () => fresh(),
+    );
+    streamCache.set(key, { at: Date.now(), p });
+    p.catch(() => streamCache.delete(key));
+    return p;
+  }
   const p = callExt<ExtStream[]>(id, 'getStreams', [episodeId], a);
   streamCache.set(key, { at: Date.now(), p });
   p.catch(() => streamCache.delete(key));

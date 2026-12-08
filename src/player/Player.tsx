@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, setState, updateSettings, useAppState } from '../state';
-import { loadSubtitle, playableUrl, preferResponsive, sortStreams, sourceStreams, vttBlobUrl } from '../lib/extensions';
-import { syncProgress } from '../lib/anilist';
+import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
+import { fetchMedia, syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx, formatTime } from '../lib/util';
 import type { ExtStream } from '../types';
@@ -176,7 +176,10 @@ export function Player(props: PlayerProps) {
   const [upNext, setUpNext] = useState<number | null>(null);
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
-  const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting'>('streams');
+  const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch'>('streams');
+  /** Set while moving to another source after this one failed: carry the exact moment over. */
+  const carryRef = useRef(false);
+  const switchingRef = useRef(false);
   /** Sleep timer: pause at the end of this episode ('end'), at a time (ms), or never (null). */
   const [sleep, setSleep] = useState<'end' | number | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -227,7 +230,9 @@ export function Player(props: PlayerProps) {
     // Same episode, other audio (Sub ⇄ Dub, from anywhere in the app): carry on from the exact same moment.
     const key = `${props.kind === 'online' ? props.extId : ''}|${ep?.id ?? task?.id}`;
     const v = videoRef.current;
-    if (streamFor.current === key && v && v.currentTime > 1) {
+    const carry = carryRef.current;
+    carryRef.current = false;
+    if ((streamFor.current === key || carry) && v && v.currentTime > 1) {
       beginSwap();
       savePosition();
     } else {
@@ -261,14 +266,67 @@ export function Player(props: PlayerProps) {
         setStreams(ranked);
         setStreamIdx(0);
       })
-      .catch((e) => alive && (setError(e.message), setLoading(false)));
+      .catch((e) => {
+        if (!alive) return;
+        // This source has nothing for the episode (or is down): look on the others before giving up.
+        void switchRef.current(e.message).then((ok) => !ok && !switchingRef.current && (setError((x) => x || e.message), setLoading(false)));
+      });
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio]);
 
-  /** A stream failed: move on to the next one (keeping the position), or show the error if none is left. */
+  /**
+   * Every stream of this source failed: find the same episode on another installed source and carry on from the
+   * same moment. All other sources are searched at once; the first one with a playable stream wins.
+   */
+  const switchSource = async (reason: string) => {
+    if (props.kind !== 'online' || mediaId <= 0 || switchingRef.current) return false;
+    switchingRef.current = true;
+    const from = props;
+    beginSwap();
+    savePosition();
+    setError('');
+    setLoading(true);
+    setPhase('switch');
+    try {
+      const st = getState();
+      const others = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => e.id !== from.extId && healthOf(e.id) !== 'down');
+      if (!others.length) return false;
+      const media = await fetchMedia(mediaId);
+      const n = Math.floor(epNumber);
+      const tryOne = async (extId: string) => {
+        for (const q of searchQueries(media).slice(0, 2)) {
+          const hit = autoMatch(await searchSource(extId, q).catch(() => []), media, audio);
+          if (!hit) continue;
+          const eps = await sourceEpisodes(extId, hit.id, audio);
+          const index = eps.findIndex((e) => Math.floor(e.number) === n);
+          if (index < 0) throw new Error('no episode');
+          const list = sortStreams((await sourceStreams(extId, eps[index].id, audio)) ?? [], audio);
+          if (!list.length) throw new Error('no streams');
+          return { extId, itemId: hit.id, episodes: eps, index };
+        }
+        throw new Error('not found');
+      };
+      const win = await Promise.any(others.map((e) => tryOne(e.id)));
+      const name = st.installed[win.extId]?.name ?? 'another source';
+      toast(`That source stopped working. Switched to ${name}, same spot.`, 'success');
+      carryRef.current = true;
+      openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
+      return true;
+    } catch {
+      setError(`${reason ? reason + ' ' : ''}No other installed source has this episode right now.`);
+      setLoading(false);
+      return false;
+    } finally {
+      switchingRef.current = false;
+    }
+  };
+  const switchRef = useRef(switchSource);
+  switchRef.current = switchSource;
+
+  /** A stream failed: move on to the next one (keeping the position); after the last, try another source. */
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
     if (list && idx < list.length - 1) {
@@ -276,8 +334,12 @@ export function Player(props: PlayerProps) {
       toast(`Stream ${idx + 1} didn't work, trying the next one…`);
       setStreamIdx(idx + 1);
     } else {
-      setError(reason);
-      setLoading(false);
+      void switchRef.current(reason).then((ok) => {
+        if (!ok && !switchingRef.current) {
+          setError((e) => e || reason || 'This episode could not be played.');
+          setLoading(false);
+        }
+      });
     }
   }, []);
 
@@ -997,7 +1059,9 @@ export function Player(props: PlayerProps) {
             <div className="loading-phase" key={duration ? 'buf' : phase}>
               {duration
                 ? 'Buffering…'
-                : phase === 'streams'
+                : phase === 'switch'
+                  ? 'Finding this episode on another source…'
+                  : phase === 'streams'
                   ? 'Finding streams…'
                   : phase === 'mirror'
                     ? 'Picking the fastest mirror…'

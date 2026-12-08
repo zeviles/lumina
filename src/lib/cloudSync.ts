@@ -9,7 +9,7 @@
 // all it does on your other devices is stop them from installing it again. A device that can't install an extension
 // (APK extensions on Android, a failed download) keeps it listed for the others.
 import { useSyncExternalStore } from 'react';
-import { getState, setState } from '../state';
+import { getState, setState, type WatchPos } from '../state';
 import { toast } from './toast';
 import type { ExtMeta } from '../types';
 import { gql, SYNC_MEDIA_IDS } from './anilist';
@@ -29,6 +29,18 @@ interface Snapshot {
   stamps?: Record<string, Stamp>;
   /** v3: each extension's settings with when they were last changed. Secrets (passwords, tokens, cookies) stay on the device. */
   settings?: Record<string, { at: number; v: ExtValues }>;
+  /** v4: where you stopped in recent episodes, keyed `${mediaId}:${ep}`. The newest position wins. */
+  watch?: Record<string, WatchPos>;
+}
+const WATCH_KEEP = 80;
+/** The most recent AniList-linked resume spots (source-only titles have no id other devices share). */
+function recentWatch(w: Record<string, WatchPos>): Record<string, WatchPos> {
+  return Object.fromEntries(
+    Object.entries(w)
+      .filter(([k, v]) => !k.startsWith('-') && v && v.at > 0)
+      .sort((a, b) => b[1].at - a[1].at)
+      .slice(0, WATCH_KEEP),
+  );
 }
 type ExtValues = Record<string, string | boolean>;
 
@@ -252,22 +264,36 @@ async function doSync(): Promise<string> {
       const e = nowInstalled[id] ? mini(nowInstalled[id]) : remote?.exts[id] ?? local.exts[id];
       if (e) exts[id] = e;
     }
-    const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps, settings };
+    // Resume spots: per episode, the newest one wins on both sides.
+    const localWatch = getState().watch;
+    const watch: Record<string, WatchPos> = { ...(remote?.watch ?? {}) };
+    for (const [k, v] of Object.entries(recentWatch(localWatch))) if (!watch[k] || v.at > watch[k].at) watch[k] = v;
+    const cloudWatch = recentWatch(watch);
+    const pulled: Record<string, WatchPos> = {};
+    for (const [k, v] of Object.entries(cloudWatch)) if (!localWatch[k] || v.at > localWatch[k].at) pulled[k] = v;
+    const watchPulled = Object.keys(pulled).length;
+    if (watchPulled && !getState().settings.incognito) setState('watch', { ...getState().watch, ...pulled });
+
+    const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps, settings, watch: cloudWatch };
     const changed =
       !remote ||
       !remote.stamps ||
       !same(remote.repos, cloudRepos) ||
       !same(Object.keys(remote.exts), Object.keys(exts)) ||
       JSON.stringify(remote.stamps) !== JSON.stringify(stamps) ||
-      JSON.stringify(remote.settings ?? {}) !== JSON.stringify(settings);
+      JSON.stringify(remote.settings ?? {}) !== JSON.stringify(settings) ||
+      JSON.stringify(remote.watch ?? {}) !== JSON.stringify(cloudWatch);
     if (changed) await writeSlot(slot.mediaId, await encode(merged));
     lastSig = signature();
+    lastSyncedAt = Date.now();
     lastAdded = added;
     const summary = added
       ? `Synced: ${added} extension${added > 1 ? 's' : ''} added from your other devices`
       : settingsChanged
         ? 'Synced: extension settings updated'
-        : 'Repositories and extensions are in sync';
+        : watchPulled
+          ? 'Synced: picked up where you left off on another device'
+          : 'Repositories, extensions and watch spots are in sync';
     setStatus(`Last synced ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}.`);
     return summary;
   } catch (e: any) {
@@ -279,9 +305,17 @@ async function doSync(): Promise<string> {
 // ───── automatic syncing ─────
 let lastSig = '';
 let lastAdded = 0;
+let lastSyncedAt = 0;
+const newestWatch = () => {
+  let n = 0;
+  for (const v of Object.values(getState().watch)) if (v.at > n) n = v.at;
+  return n;
+};
 const signature = () => {
   const s = getState();
-  return JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort(), s.extSettings]);
+  // Watch spots change every few seconds while playing: count them at most once every 2 minutes.
+  const newest = newestWatch();
+  return JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort(), s.extSettings, Math.floor(newest / 120_000)]);
 };
 const enabled = () => !!getState().auth && (getState().settings.aniCloudSync ?? true) && !getState().settings.incognito;
 
@@ -301,6 +335,8 @@ export function startCloudSync(): () => void {
   // Switching devices: when this one comes back to the front, catch up straight away (at most once a minute).
   const onBack = () => {
     if (document.visibilityState === 'visible' && Date.now() - lastRun > 60_000) quiet();
+    // Leaving: push the spot you stopped at so the next device starts there.
+    else if (document.visibilityState === 'hidden' && newestWatch() > lastSyncedAt && Date.now() - lastRun > 20_000) quiet();
   };
   document.addEventListener('visibilitychange', onBack);
   window.addEventListener('focus', onBack);

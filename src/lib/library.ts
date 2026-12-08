@@ -11,6 +11,11 @@ export const srcKey = (extId: string, itemId: string) => `src:${extId}:${itemId}
 export function addToLibrary(e: Omit<LocalEntry, 'addedAt'>) {
   setState('localLibrary', { ...getState().localLibrary, [e.key]: { ...e, addedAt: Date.now() } });
 }
+/** Puts a saved title in one of the lists (Watching, Plan to watch…) on this device. */
+export function setLocalList(key: string, list: LocalEntry['list']) {
+  const cur = getState().localLibrary[key];
+  if (cur) setState('localLibrary', { ...getState().localLibrary, [key]: { ...cur, list } });
+}
 export function removeFromLibrary(key: string) {
   const next = { ...getState().localLibrary };
   delete next[key];

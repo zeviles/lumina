@@ -20,7 +20,7 @@ import {
   type MediaDetail,
 } from '../lib/anilist';
 import { autoMatch, clearSourceDown, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
-import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
+import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
 import { cap, cx, timeUntil } from '../lib/util';
@@ -151,7 +151,7 @@ export function AnimePage({ id }: { id: number }) {
               </button>
             )}
             <button className={cx('btn glass', (inLib || entry) && 'on')} onClick={() => setLibOpen(true)}>
-              <ILibrary size={16} /> {entry && !entry.pending ? statusLabel(entry.status, kind) : entry ? `${statusLabel(entry.status, kind)} (syncing)` : inLib ? 'Saved' : 'Add to library'}
+              <ILibrary size={16} /> {entry && !entry.pending ? statusLabel(entry.status, kind) : entry ? `${statusLabel(entry.status, kind)} (syncing)` : inLib ? (lib[key]?.list ? statusLabel(lib[key].list!, kind) : 'Saved') : 'Add to library'}
             </button>
             <button className="btn glass" onClick={() => setCatOpen(true)}>
               <ITag size={16} /> Categories
@@ -464,6 +464,7 @@ function LibraryPicker({
   unsave: () => void;
 }) {
   const auth = useAppState((s) => s.auth);
+  const localList = useAppState((s) => s.localLibrary[alKey(media.id)]?.list);
   const [busy, setBusy] = useState('');
   const pick = async (status: ListStatus) => {
     setBusy(status);
@@ -507,12 +508,31 @@ function LibraryPicker({
           </div>
         </>
       ) : (
-        <p className="muted small">Log in with AniList (Settings) to sort titles into Watching, Planning, Completed… and sync them. Until then, titles are saved on this device.</p>
+        <>
+          <p className="muted small">Pick a list. It's saved on this device (log in with AniList to sync it everywhere).</p>
+          <div className="list-pick">
+            {LIST_ORDER.map((st) => (
+              <button
+                key={st}
+                className={cx('btn glass list-opt', localList === st && 'on')}
+                onClick={() => {
+                  if (!saved) save();
+                  setLocalList(alKey(media.id), st);
+                  toast(`Added to ${statusLabel(st, kind)}`, 'success');
+                  onClose();
+                }}
+              >
+                {localList === st ? <ICheck size={15} /> : <span className="list-dot" />}
+                {statusLabel(st, kind)}
+              </button>
+            ))}
+          </div>
+        </>
       )}
       <div className="list-pick-foot">
         {!auth && !saved && (
-          <button className="btn primary" onClick={() => (save(), toast('Saved to your library', 'success'), onClose())}>
-            <ILibrary size={15} /> Save on this device
+          <button className="btn glass" onClick={() => (save(), toast('Saved to your library', 'success'), onClose())}>
+            <ILibrary size={15} /> Just save it
           </button>
         )}
         {(entry || saved) && (

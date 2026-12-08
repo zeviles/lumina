@@ -25,6 +25,36 @@ function historyOf(kind: MediaKind): HistoryItem[] {
   return getState().history.filter((h) => h.kind === kind && h.mediaId > 0);
 }
 
+// Titles watched straight from a source (Sources tab) have no AniList id. Find it by name, once, so they
+// count for recommendations too. Cached on the device: title → id (0 = not found).
+const LINK_KEY = 'lumina.titleLinks.v1';
+function linkCache(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(LINK_KEY) || '{}');
+  } catch {
+    return {};
+  }
+}
+async function linkSourceTitles(kind: MediaKind): Promise<HistoryItem[]> {
+  const src = getState().history.filter((h) => h.kind === kind && h.mediaId < 0 && h.title);
+  if (!src.length) return [];
+  const cache = linkCache();
+  const norm = (t: string) => `${kind}:${t.trim().toLowerCase()}`;
+  const todo = [...new Set(src.map((h) => h.title))].filter((t) => !(norm(t) in cache)).slice(0, 12);
+  if (todo.length) {
+    const type = kind === 'manga' ? 'MANGA' : 'ANIME';
+    const q = `query { ${todo.map((t, i) => `t${i}: Media(search: ${JSON.stringify(t)}, type: ${type}) { id }`).join(' ')} }`;
+    const data = await gql<Record<string, { id: number } | null>>(q).catch(() => ({}) as Record<string, { id: number } | null>);
+    todo.forEach((t, i) => (cache[norm(t)] = data[`t${i}`]?.id ?? 0));
+    try {
+      localStorage.setItem(LINK_KEY, JSON.stringify(cache));
+    } catch {
+      /* only a cache */
+    }
+  }
+  return src.filter((h) => cache[norm(h.title)] > 0).map((h) => ({ ...h, mediaId: cache[norm(h.title)] }));
+}
+
 /** AniList's current list + local History, most recent first, without finished titles. */
 export async function continueList(kind: MediaKind, current: LibraryEntry[]): Promise<ContinueItem[]> {
   const out = new Map<number, ContinueItem>();
@@ -66,9 +96,11 @@ export interface Recommendations {
   media: Media[];
   /** Titles the list is mostly based on, for the "Because you watched …" line. */
   because: string[];
+  /** Your favourite genres, each with well-liked titles in it you haven't seen. */
+  genres?: { genre: string; media: Media[] }[];
 }
 
-const CACHE_KEY = (kind: MediaKind) => `lumina.recs.v1.${kind}.${getState().auth?.user.id ?? 'local'}.${getState().settings.showAdult ? 1 : 0}`;
+const CACHE_KEY = (kind: MediaKind) => `lumina.recs.v2.${kind}.${getState().auth?.user.id ?? 'local'}.${getState().settings.showAdult ? 1 : 0}`;
 const REC_TTL = 6 * 3600_000;
 
 export function peekRecommendations(kind: MediaKind): Recommendations | null {
@@ -91,11 +123,21 @@ async function seedsFor(kind: MediaKind): Promise<{ seeds: Seed[]; seen: Set<num
     weights.set(id, { id, title: cur?.title || title, weight: (cur?.weight ?? 0) + w });
   };
 
-  for (const h of historyOf(kind)) {
+  const linked = await linkSourceTitles(kind).catch(() => [] as HistoryItem[]);
+  for (const h of [...historyOf(kind), ...linked]) {
     seen.add(h.mediaId);
     // Recent activity matters most; how far you got adds a little.
     const recency = 1 / (1 + (now - h.at) / (7 * DAY));
     add(h.mediaId, 1.2 * recency + Math.min(0.6, h.number / 40), h.title);
+  }
+
+  // Lists kept on this device (when not using AniList).
+  for (const e of Object.values(getState().localLibrary)) {
+    if (e.kind !== kind || e.mediaId <= 0) continue;
+    seen.add(e.mediaId);
+    const w = e.list === 'DROPPED' ? 0 : e.list === 'COMPLETED' || e.list === 'REPEATING' ? 1 : e.list === 'CURRENT' ? 1 : e.list === 'PAUSED' ? 0.3 : 0.4;
+    if (e.list === 'DROPPED') dropped.add(e.mediaId);
+    if (w > 0) add(e.mediaId, w * (0.4 + 0.6 / (1 + (now - e.addedAt) / (60 * DAY))), e.title);
   }
 
   if (getState().auth) {
@@ -191,7 +233,26 @@ export async function recommendFor(kind: MediaKind, fresh = false): Promise<Reco
   }
   const ranked = [...scored.values()].sort((a, b) => b.score - a.score).slice(0, 24);
   const because = seeds.slice(0, 3).map((s) => s.title).filter(Boolean);
-  const recs: Recommendations = { media: ranked.map((c) => c.m), because };
+
+  // Your top genres (by taste weight), each a row of well-liked titles in it you haven't seen yet.
+  const topGenres = [...genreW.entries()].filter(([, w]) => w > 0).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([g]) => g);
+  let genres: Recommendations['genres'] = [];
+  if (topGenres.length) {
+    const type = kind === 'manga' ? 'MANGA' : 'ANIME';
+    const gq = `query ($isAdult: Boolean) { ${topGenres
+      .map((g, i) => `g${i}: Page(perPage: 30) { media(type: ${type}, genre: ${JSON.stringify(g)}, sort: [SCORE_DESC, POPULARITY_DESC], popularity_greater: 8000, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`)
+      .join(' ')} }`;
+    const gd = await gql<Record<string, { media: Media[] }>>(gq, { isAdult: getState().settings.showAdult ? null : false }).catch(() => ({}) as Record<string, { media: Media[] }>);
+    const used = new Set(ranked.map((c) => c.m.id));
+    genres = topGenres
+      .map((genre, i) => ({
+        genre,
+        media: (gd[`g${i}`]?.media ?? []).filter((m) => !seen.has(m.id) && !m.mediaListEntry && !used.has(m.id) && visible(m)).slice(0, 20),
+      }))
+      .filter((r) => r.media.length >= 4);
+    for (const r of genres) for (const m of r.media.slice(0, 6)) used.add(m.id); // fewer repeats across rows
+  }
+  const recs: Recommendations = { media: ranked.map((c) => c.m), because, genres };
   try {
     localStorage.setItem(CACHE_KEY(kind), JSON.stringify({ at: Date.now(), sig, recs }));
   } catch {

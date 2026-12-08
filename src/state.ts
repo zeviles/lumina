@@ -111,11 +111,14 @@ export interface Settings {
   incognito: boolean;
   /** Your name in watch parties when not logged in to AniList. */
   partyName: string;
+  /** Library tabs you chose to hide (e.g. "st:DROPPED", "saved"). */
+  hiddenLibraryTabs: string[];
 }
 
 export const defaultSettings: Settings = {
   incognito: false,
   partyName: "",
+  hiddenLibraryTabs: [],
   showAdult: false,
   audio: 'sub',
   mangaLang: 'english',
@@ -202,6 +205,8 @@ export interface LocalEntry {
   extId?: string;
   itemId?: string;
   status?: string; // RELEASING / FINISHED when known
+  /** Which list it is in (Watching, Plan to watch…) when not using AniList. */
+  list?: import('./lib/anilist').ListStatus;
   nsfw?: boolean;
   addedAt: number;
 }
