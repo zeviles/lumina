@@ -34,11 +34,40 @@ async function fetchSkipTimes(malId: number, episode: number, length: number): P
   const res = await fetch(await playableUrl(url));
   if (!res.ok) return [];
   const j = await res.json();
-  return (j.results ?? []).map((r: any) => ({
-    type: String(r.skipType).includes('ed') ? 'ed' : 'op',
-    start: r.interval.startTime,
-    end: r.interval.endTime,
-  }));
+  return pickSkips(j.results ?? [], length);
+}
+
+/** AniSkip times are crowd-submitted against one particular cut of the episode, and the API also returns
+ *  submissions made on a different-length video (a few seconds of logo or recap more or less), plus the odd
+ *  mislabelled one (an "ending" in the middle of the episode). Keep only the times that fit this video:
+ *  submissions made on a video of this length (±4 s; an ending from another cut is lined up with the end),
+ *  an opening in the first half, an ending in the last 4 minutes. */
+export function pickSkips(results: any[], length: number): SkipRange[] {
+  const out: SkipRange[] = [];
+  for (const type of ['op', 'ed'] as const) {
+    const fits = results
+      .filter((r) => (String(r.skipType).includes('ed') ? 'ed' : 'op') === type)
+      .map((r) => ({ start: Number(r.interval?.startTime), end: Number(r.interval?.endTime), len: Number(r.episodeLength) }))
+      .map((r) => {
+        // An ending timed on another cut, that ran to (almost) the end of that video: line it up with this
+        // video's end instead. (Openings from other cuts can't be lined up: they move by any amount.)
+        const diff = length > 0 && r.len > 0 ? length - r.len : 0;
+        if (type === 'ed' && Math.abs(diff) > 4 && Math.abs(diff) <= 30 && r.len - r.end <= 30) {
+          return { start: r.start + diff, end: r.end + diff, len: length };
+        }
+        return r;
+      })
+      .filter((r) => {
+        if (!(r.end > r.start) || r.start < 0 || r.end - r.start < 10 || r.end - r.start > 200) return false;
+        if (!(length > 0)) return true;
+        if (Number.isFinite(r.len) && r.len > 0 && Math.abs(r.len - length) > 4) return false; // another cut
+        if (r.end > length + 2) return false;
+        return type === 'op' ? r.start < length * 0.5 : r.start > length * 0.5 && r.end >= length - 240;
+      })
+      .sort((a, b) => Math.abs(a.len - length) - Math.abs(b.len - length));
+    if (fits[0]) out.push({ type, start: fits[0].start, end: Math.min(fits[0].end, length || fits[0].end) });
+  }
+  return out;
 }
 
 export function Player(props: PlayerProps) {
@@ -109,6 +138,7 @@ export function Player(props: PlayerProps) {
   });
   const [subDelay, setSubDelay] = useState(0);
   const [skips, setSkips] = useState<SkipRange[]>([]);
+  const skipLen = useRef(0); // the video length the skip times were fetched for
   const [brightness, setBrightness] = useState(1);
   const [gesture, setGesture] = useState<{ kind: 'vol' | 'bright'; value: number } | null>(null);
   const subScale = useAppState((s) => s.settings.subScale);
@@ -195,7 +225,11 @@ export function Player(props: PlayerProps) {
     syncedRef.current = false;
     prefetched.current = false;
     skippedRef.current = new Set();
-    setSkips([]);
+    if (!swapRef.current) {
+      // A new episode. (A Sub/Dub swap keeps them, and fetches again if the new stream is another length.)
+      setSkips([]);
+      skipLen.current = 0;
+    }
     if (props.kind !== 'online') return;
     let alive = true;
     setStreams(null);
@@ -500,8 +534,13 @@ export function Player(props: PlayerProps) {
   const onLoadedMetadata = () => {
     const v = videoRef.current!;
     setDuration(v.duration);
-    if (malId && !skips.length) {
-      fetchSkipTimes(malId, Math.floor(epNumber), v.duration).then(setSkips, () => setSkips([]));
+    // Skip times belong to one cut of the episode: fetch again when a new stream (sub/dub, server) is another length.
+    if (malId && Number.isFinite(v.duration) && Math.abs(skipLen.current - v.duration) > 2) {
+      const len = (skipLen.current = v.duration);
+      fetchSkipTimes(malId, Math.floor(epNumber), len).then(
+        (s) => skipLen.current === len && setSkips(s),
+        () => skipLen.current === len && setSkips([]),
+      );
     }
     if (swapRef.current) {
       // A swapped stream: same moment (in a party, where the others are now), same play/pause state.
