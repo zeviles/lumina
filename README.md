@@ -10,7 +10,8 @@ Your progress syncs between devices through your AniList account.
 - **Library.** Categories (with hidden ones behind your PIN), filters, an Updates tab for new episodes and chapters, and a History tab.
 - **18+ filter.** One switch hides adult titles and 18+ extensions everywhere. Turning it on can require a PIN. You can blur adult covers and hide any genre or tag.
 - **Extensions and repositories.** Add a repository by link, then install, update, disable or uninstall extensions. They're grouped into **General** and **18+**. Each has an error log.
-- **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters.
+- **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters. Interrupted downloads resume where they stopped, nothing downloads twice, and failed ones can be retried one by one, per title, or all at once.
+- **Sync without a server.** Logged in to AniList, repositories and extensions follow you to every device. **Sync with another device** (Settings) copies library, history, progress, categories, extensions and optionally settings straight between two devices with a one-time, end-to-end encrypted code.
 - **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
 - **Appearance.** Pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
 - **Update prompts.** When a new version is published, Lumina asks whether to update now, later, or skip that version. Updates are checksum-verified before they install.
@@ -20,7 +21,7 @@ Your progress syncs between devices through your AniList account.
 ## Install
 
 - **Windows:** run `Lumina-0.1.0-setup.exe`. It installs for your user (no admin needed) and adds Start-menu and desktop shortcuts. You can uninstall it from Windows Settings → Apps. `Lumina-0.1.0-portable.exe` runs without installing.
-- **Android 8+:** copy `Lumina-0.1.0.apk` to your phone, open it, and allow "Install unknown apps" for your browser or file manager when asked.
+- **Android 8+:** download `Lumina-<version>.apk` from [Releases](https://github.com/zeviles/lumina/releases/latest) on your phone, open it, and allow "Install unknown apps" for your browser or file manager when asked.
 
 On Android:
 - A long-press on an anime shows the preview.
