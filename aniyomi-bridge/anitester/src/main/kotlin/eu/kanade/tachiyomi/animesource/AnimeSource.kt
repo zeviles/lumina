@@ -1,6 +1,10 @@
 package eu.kanade.tachiyomi.animesource
 
+import eu.kanade.tachiyomi.animesource.model.AnimeRelation
+import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.SAnime
+import eu.kanade.tachiyomi.animesource.model.SAnimeEpisodeUpdate
+import eu.kanade.tachiyomi.animesource.model.SAnimeSeasonUpdate
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import rx.Observable
@@ -59,6 +63,51 @@ interface AnimeSource {
     @Suppress("DEPRECATION")
     suspend fun getVideoList(episode: SEpisode): List<Video> {
         return fetchVideoList(episode).awaitSingle()
+    }
+
+    // ───── extensions-lib 16 and app-specific additions (Animiru, Anikku) ─────
+
+    /** Seasons of an anime, for sources that split a show into season entries. */
+    suspend fun getSeasonList(anime: SAnime): List<SAnime> = emptyList()
+
+    /** The servers ("hosters") an episode is available on. */
+    suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+        throw UnsupportedOperationException("This source has no hosters")
+
+    /** Videos of one hoster. */
+    suspend fun getVideoList(hoster: Hoster): List<Video> =
+        throw UnsupportedOperationException("This source has no hosters")
+
+    suspend fun getAnimeEpisodeUpdate(
+        anime: SAnime,
+        episodes: List<SEpisode>,
+        fetchDetails: Boolean,
+        fetchEpisodes: Boolean,
+    ): SAnimeEpisodeUpdate = SAnimeEpisodeUpdate(
+        if (fetchDetails) getAnimeDetails(anime) else anime,
+        if (fetchEpisodes) getEpisodeList(anime) else episodes,
+    )
+
+    suspend fun getAnimeSeasonUpdate(
+        anime: SAnime,
+        seasons: List<SAnime>,
+        fetchDetails: Boolean,
+        fetchSeasons: Boolean,
+    ): SAnimeSeasonUpdate = SAnimeSeasonUpdate(
+        if (fetchDetails) getAnimeDetails(anime) else anime,
+        if (fetchSeasons) getSeasonList(anime) else seasons,
+    )
+
+    val supportsRelatedAnime: Boolean get() = false
+
+    suspend fun getRelatedAnimeList(anime: SAnime): List<AnimeRelation> = emptyList()
+
+    suspend fun getRelatedAnimeList(
+        anime: SAnime,
+        exceptionHandler: (Throwable) -> Unit,
+        pushResults: suspend (relatedAnime: Pair<String, List<SAnime>>, completed: Boolean) -> Unit,
+    ) {
+        pushResults("" to emptyList(), true)
     }
 
     @Deprecated(

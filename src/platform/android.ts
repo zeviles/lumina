@@ -5,6 +5,7 @@ import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
 import { EXT_METHODS, indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../lib/repoParse';
+import { base64Bytes } from '../lib/pbRepo';
 import { handleBack } from '../nav';
 import { getState } from '../state';
 
@@ -92,6 +93,19 @@ async function httpText(url: string, headers?: Record<string, string>): Promise<
   return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
 }
 
+async function httpBytes(url: string): Promise<Uint8Array> {
+  if (!/^https?:\/\//.test(url)) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+  const r = await CapacitorHttp.get({ url, responseType: 'arraybuffer' });
+  if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${url}`);
+  if (typeof r.data === 'string') return base64Bytes(r.data); // the native layer sends binary as base64
+  if (r.data instanceof ArrayBuffer) return new Uint8Array(r.data);
+  return new TextEncoder().encode(JSON.stringify(r.data));
+}
+
 // ───────────── Repositories ─────────────
 function resolveRepoUrl(u: string): string {
   u = u.trim();
@@ -101,7 +115,7 @@ function resolveRepoUrl(u: string): string {
 
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
-    return await loadRepo(indexCandidates(resolveRepoUrl(url)), httpText, url);
+    return await loadRepo(indexCandidates(resolveRepoUrl(url)), httpText, url, httpBytes);
   } catch (e: any) {
     return { url, name: url, error: String(e?.message ?? e), extensions: [] };
   }
@@ -265,7 +279,9 @@ export async function installAndroidBridge() {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
         if (meta.apk) throw new Error(`it's an Android APK plugin that only runs inside ${meta.apk}`);
         const code = await httpText(meta.script);
-        if (meta.sha256 && (await sha256Hex(code)) !== meta.sha256.toLowerCase()) {
+        const want = meta.sha256?.toLowerCase();
+        // Line-ending conversion (\r\n ↔ \n) by a checkout or host is the only difference accepted.
+        if (want && (await sha256Hex(code)) !== want && (await sha256Hex(code.replace(/\r\n/g, '\n'))) !== want) {
           throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
         }
         await Preferences.set({ key: `extcode:${meta.id}`, value: code });
@@ -277,6 +293,19 @@ export async function installAndroidBridge() {
         delete next[id];
         return setInstalled(next);
       },
+      // Android: a direct link to a Lumina .js extension (APK extensions don't run here yet).
+      addFrom: async (source) => {
+        const url = source.trim();
+        if (!/^https?:\/\/.+\.js(\?.*)?$/i.test(url)) throw new Error('On Android, enter a direct https:// link to a Lumina .js extension');
+        const file = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? 'extension.js').replace(/\.js$/i, '');
+        const id = `custom.${file.replace(/[^\w.-]+/g, '-').toLowerCase()}`;
+        const meta: ExtMeta = { id, name: file, version: '1.0.0', lang: 'all', type: 'anime', nsfw: false, script: url, repo: 'custom', repoName: 'Added by you' };
+        const code = await httpText(url);
+        await Preferences.set({ key: `extcode:${id}`, value: code });
+        const installed = await setInstalled({ ...getState().installed, [id]: { ...meta, installedAt: Date.now() } });
+        return { installed, meta };
+      },
+      pickFile: async () => '',
       call: (id, method, args, ctx) => callExtension(id, method, args, (ctx ?? {}) as Record<string, unknown>),
     },
     net: { register: async (headers) => (await Native.registerHeaders({ headers: headers ?? {} })).key },

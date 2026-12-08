@@ -5,13 +5,29 @@ import { navigate } from '../nav';
 import { useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
+import { Cover } from './Cover';
 import { playableUrl } from '../lib/extensions';
 import type { ExtSearchItem } from '../types';
 
-const HOVER_DELAY = 450;
-const TRAILER_DELAY = 1100;
+const HOVER_DELAY = 300;
+/** The trailer starts loading (hidden) as soon as the preview opens and fades in once YouTube is playing. */
+const TRAILER_REVEAL = 700;
 
-export function AnimeCard({ media, progress, badge }: { media: Media; progress?: number; badge?: string }) {
+// Warm up the connections to YouTube once, so the first trailer doesn't wait for DNS + TLS.
+let ytWarm = false;
+function warmYouTube() {
+  if (ytWarm) return;
+  ytWarm = true;
+  for (const href of ['https://www.youtube-nocookie.com', 'https://www.youtube.com', 'https://i.ytimg.com']) {
+    const l = document.createElement('link');
+    l.rel = 'preconnect';
+    l.href = href;
+    l.crossOrigin = '';
+    document.head.appendChild(l);
+  }
+}
+
+export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; progress?: number; badge?: string; typeTag?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [touchPreview, setTouchPreview] = useState(false);
@@ -22,6 +38,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
   const blur = useAppState((s) => s.settings.blurAdult) && media.isAdult;
 
   const enter = () => {
+    if (media.trailer?.site === 'youtube') warmYouTube();
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());
@@ -71,7 +88,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
       }}
     >
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        <img src={media.coverImage.extraLarge ?? media.coverImage.large ?? ''} alt="" loading="lazy" draggable={false} />
+        <Cover media={media} loading="lazy" draggable={false} />
         <div className="card-shine" />
         {media.averageScore ? (
           <span className="chip score">
@@ -80,6 +97,7 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
         ) : null}
         {media.isAdult && <span className="chip adult">18+</span>}
         {badge && <span className="chip badge">{badge}</span>}
+        {typeTag && <span className={isManga(media) ? 'chip type manga' : 'chip type'}>{isManga(media) ? formatLabel(media.format) || 'Manga' : 'Anime'}</span>}
         {progress !== undefined && (
           <div className="card-progress">
             <span style={{ width: `${total ? Math.min(100, (progress / total) * 100) : 0}%` }} />
@@ -107,13 +125,14 @@ export function AnimeCard({ media, progress, badge }: { media: Media; progress?:
 function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | null; onOpen?: () => void }) {
   const trailersOn = useAppState((s) => s.settings.trailerPreviews);
   const [showTrailer, setShowTrailer] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const yt = media.trailer?.site === 'youtube' ? media.trailer.id : null;
 
   useEffect(() => {
-    if (!trailersOn || !yt) return;
-    const t = setTimeout(() => setShowTrailer(true), TRAILER_DELAY);
+    if (!loaded) return;
+    const t = setTimeout(() => setShowTrailer(true), TRAILER_REVEAL);
     return () => clearTimeout(t);
-  }, [trailersOn, yt]);
+  }, [loaded]);
 
   const W = 360;
   const margin = 14;
@@ -134,14 +153,15 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
       onClick={(e) => e.stopPropagation()}
     >
       <div className="hp-media">
-        {showTrailer && yt ? (
+        <img src={media.bannerImage ?? media.coverImage.extraLarge ?? ''} alt="" />
+        {trailersOn && yt && (
           <iframe
             title="Trailer"
+            className={showTrailer ? 'on' : ''}
             src={`https://www.youtube-nocookie.com/embed/${yt}?autoplay=1&mute=1&controls=0&modestbranding=1&playsinline=1&rel=0&loop=1&playlist=${yt}&start=4`}
             allow="autoplay; encrypted-media"
+            onLoad={() => setLoaded(true)}
           />
-        ) : (
-          <img src={media.bannerImage ?? media.coverImage.extraLarge ?? ''} alt="" />
         )}
         <div className="hp-fade" />
         {yt && trailersOn && !showTrailer && <span className="hp-trailer-hint">Trailer loading…</span>}

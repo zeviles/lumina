@@ -13,14 +13,16 @@ import {
 import { searchMedia, titleOf, visible, formatLabel, type Media } from '../lib/anilist';
 import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
 import { toast } from '../lib/toast';
-import { cx } from '../lib/util';
+import { cleanSourceDescription, cx } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, sourceMediaId, useAppState } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtSearchItem } from '../types';
 import { SourceCard, SourceImg } from '../components/AnimeCard';
+import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
+import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
-import { Empty, ErrorBox, Modal, Segmented, Spinner, Toggle } from '../components/ui';
-import { ICompass, ILibrary, ILink, IPuzzle, ISearch } from '../components/icons';
+import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
+import { ICompass, ILibrary, ILink, ISearch } from '../components/icons';
 
 const TYPE_LABEL = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' } as const;
 
@@ -30,6 +32,8 @@ export function Browse() {
   useAppState((s) => s.disabledExts);
   const [q, setQ] = useState('');
   const sources = usableExtensions(installed, showAdult);
+  const repoData = useRepoData();
+  const available = useMemo(() => availableMap(repoData), [repoData]);
   const groups: [string, ExtMeta[]][] = [
     ['Anime', sources.filter((s) => supports(s, 'anime'))],
     ['Manga', sources.filter((s) => supports(s, 'manga'))],
@@ -71,7 +75,7 @@ export function Browse() {
             <div className="ext-list">
               {list.map((s) => (
                 <button key={s.id} className="ext-item glass source-row" onClick={() => navigate({ name: 'source', extId: s.id })}>
-                  {s.icon ? <img className="ext-icon" src={s.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
+                  <SourceIcon className="ext-icon" name={s.name} candidates={extIconCandidates(s, available.get(s.id))} />
                   <div className="ext-body">
                     <div className="ext-name">
                       {s.name}
@@ -225,7 +229,7 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
         ))}
       </div>
       <div ref={sentinel} />
-      {loading && <div className="center-pad"><Spinner /></div>}
+      {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={12} />)}
       {!loading && !shown.length && !error && (
         <div className="center-pad muted">{mode === 'search' && !submitted ? 'Type something to search this source.' : 'Nothing found.'}</div>
       )}
@@ -317,7 +321,9 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
   const [details, setDetails] = useState<ExtDetails | null>(null);
   const [error, setError] = useState('');
   const [linking, setLinking] = useState(false);
+  const [descOpen, setDescOpen] = useState(false);
   const linked = linkedMediaId(extId, itemId);
+  const description = useMemo(() => cleanSourceDescription(details?.description), [details?.description]);
 
   useEffect(() => {
     if (!meta) return;
@@ -384,7 +390,11 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
               ))}
             </div>
           ) : null}
-          {details.description && <p className="desc open">{details.description}</p>}
+          {description && (
+            <p className={cx('desc', descOpen && 'open')} onClick={() => setDescOpen(!descOpen)} title={descOpen ? undefined : 'Show more'}>
+              {description}
+            </p>
+          )}
           {error && <div className="small err-text">Details: {error}</div>}
           <div className="anime-actions">
             {linked ? (

@@ -1,0 +1,295 @@
+// Title search that forgives typos, extra words and nicknames.
+//
+// AniList's own search only matches close spellings: "solo levling", "demon slayer season 4", "jujutsu
+// kaisen manga" or "tbate" find nothing. So the first page merges three lookups and re-ranks them:
+//   1. AniList with the query as typed,
+//   2. AniList with the query cleaned up (nicknames expanded, "manga", "season 4", "dub"… dropped),
+//   3. Kitsu, whose search is typo-tolerant, mapped back to AniList (and MyAnimeList) ids.
+// Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
+import { adultFilter, browse, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
+import { refreshTitleIndex, titleIndex } from './titleIndex';
+
+type Page = { media: Media[]; pageInfo: { hasNextPage: boolean } };
+
+/** Common fan nicknames → the title to search. Lower-case, words only. */
+const NICKNAMES: Record<string, string> = {
+  aot: 'attack on titan',
+  snk: 'shingeki no kyojin',
+  jjk: 'jujutsu kaisen',
+  mha: 'my hero academia',
+  bnha: 'boku no hero academia',
+  opm: 'one punch man',
+  kny: 'demon slayer',
+  csm: 'chainsaw man',
+  fmab: 'fullmetal alchemist brotherhood',
+  fma: 'fullmetal alchemist',
+  hxh: 'hunter x hunter',
+  jojo: 'jojos bizarre adventure',
+  tbate: 'the beginning after the end',
+  orv: 'omniscient reader',
+  sl: 'solo leveling',
+  tog: 'tower of god',
+  dbz: 'dragon ball z',
+  dbs: 'dragon ball super',
+  eva: 'neon genesis evangelion',
+  nge: 'neon genesis evangelion',
+  sao: 'sword art online',
+  rezero: 're zero',
+  konosuba: 'kono subarashii sekai ni shukufuku wo',
+  danmachi: 'dungeon ni deai wo motomeru',
+  oshinoko: 'oshi no ko',
+  mob: 'mob psycho 100',
+  aharen: 'aharen san wa hakarenai',
+  spyfamily: 'spy x family',
+  bsd: 'bungo stray dogs',
+  sxf: 'spy x family',
+  tpn: 'the promised neverland',
+  kaguya: 'kaguya sama love is war',
+  mushoku: 'mushoku tensei',
+  slime: 'that time i got reincarnated as a slime',
+  tensura: 'tensei shitara slime datta ken',
+};
+
+/** Words that describe the medium or audio rather than the title. */
+const NOISE = /\b(anime|manga|manhwa|manhua|webtoon|comic|comics|light novel|novel|ln|wn|ova|ona|movie|film|series|tv|dub|dubbed|sub|subbed|english|eng|raw|raws|full|online|free|watch|read|episodes?|chapters?|ep|ch)\b/g;
+
+const norm = (t: string) =>
+  t
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/['’`]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9぀-ヿ一-鿿가-힯]+/g, ' ')
+    .trim();
+
+/** The query with nicknames expanded and noise / season words removed; '' if nothing changed. */
+export function cleanQuery(q: string): string {
+  let s = norm(q);
+  const whole = s.replace(/ /g, '');
+  if (NICKNAMES[whole]) return NICKNAMES[whole];
+  s = s
+    .split(' ')
+    .map((w) => NICKNAMES[w] ?? w)
+    .join(' ');
+  s = s
+    .replace(NOISE, ' ')
+    .replace(/\b(season|part|cour|s)\s*\d+\b/g, ' ')
+    .replace(/\b\d+(st|nd|rd|th)\s+(season|part|cour)\b/g, ' ')
+    .replace(/\b(final|last)\s+season\b/g, ' final season')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return s && s !== norm(q) ? s : '';
+}
+
+function edits(a: string, b: string, max: number): number {
+  if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    let best = i;
+    for (let j = 1; j <= b.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      best = Math.min(best, cur[j]);
+    }
+    if (best > max) return max + 1;
+    prev = cur;
+  }
+  return prev[b.length];
+}
+
+const allowed = (w: string) => (w.length >= 8 ? 2 : w.length >= 4 ? 1 : 0);
+
+/** How well one title matches the query words, 0..1. */
+function titleScore(qWords: string[], title: string): number {
+  const t = norm(title);
+  if (!t) return 0;
+  const tw = t.split(' ');
+  const qj = qWords.join('');
+  const tj = tw.join('');
+  if (qj === tj || qj === tw.filter((w) => !STOP.has(w)).join('')) return 1;
+  if (qj.length >= 4 && tj.startsWith(qj)) return 0.92;
+  if (qj.length >= 6 && edits(qj, tj, allowed(qj)) <= allowed(qj)) return 0.9;
+  // Long words count more than short ones, so "after" and "end" can't stand in for "beginning".
+  let hit = 0;
+  let total = 0;
+  const used = new Set<number>();
+  for (const q of qWords) {
+    let best = 0;
+    let at = -1;
+    tw.forEach((w, i) => {
+      const s = w === q ? 1 : q.length >= 3 && w.startsWith(q) ? 0.85 : edits(q, w, allowed(q)) <= allowed(q) ? 0.8 : 0;
+      if (s > best) [best, at] = [s, i];
+    });
+    const weight = Math.max(2, q.length);
+    hit += best * weight;
+    total += weight;
+    if (at >= 0) used.add(at);
+  }
+  const coverage = hit / total;
+  return coverage * 0.85 + 0.15 * (used.size / tw.length);
+}
+
+/** Words that say little on their own; dropped from matching when the query has others. */
+const STOP = new Set(['the', 'a', 'an', 'of', 'to', 'and', 'in', 'on', 'no', 'wa', 'ga', 'wo', 'ni', 'de', 'x']);
+
+/** The season or part the query asks for ("season 4", "4th season", "s4", "part 2"), if any. */
+function seasonOf(q: string): number | null {
+  const s = norm(q);
+  const m = /\b(?:season|part|cour|s)\s*(\d{1,2})\b/.exec(s) ?? /\b(\d{1,2})(?:st|nd|rd|th)\s+(?:season|part|cour)\b/.exec(s);
+  return m ? Number(m[1]) : null;
+}
+const ORDINAL = ['', 'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth'];
+function namesSeason(m: Media, n: number): boolean {
+  const re = new RegExp(`\\b(?:season|part|cour|s)\\s*${n}\\b|\\b${n}(?:st|nd|rd|th)\\s+(?:season|part|cour)\\b|\\b${ORDINAL[n] ?? '_'}\\s+season\\b`);
+  return [m.title.english, m.title.romaji, ...(m.synonyms ?? [])].some((t) => t && re.test(norm(t)));
+}
+
+function matchScore(q: string, m: Media): number {
+  const all = norm(q).split(' ').filter(Boolean);
+  const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
+  if (!qWords.length) return 0;
+  const titles = [m.title.english, m.title.romaji, m.title.native, m.title.userPreferred, ...(m.synonyms ?? [])].filter(Boolean) as string[];
+  let best = 0;
+  for (const t of titles) best = Math.max(best, titleScore(qWords, t));
+  return best;
+}
+
+const withTimeout = <T,>(p: Promise<T>, ms: number, fallback: T) =>
+  Promise.race([p.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
+
+const kitsuCache = new Map<string, Promise<{ al: number[]; mal: number[] }>>();
+
+/** Forget cached lookups (after the new-titles index refreshes, so new releases show up). */
+export function clearSearchCaches() {
+  kitsuCache.clear();
+  clearAniCache();
+}
+/** Kitsu's typo-tolerant search → AniList and MyAnimeList ids, best match first. */
+export function kitsuIds(q: string, kind: 'anime' | 'manga'): Promise<{ al: number[]; mal: number[] }> {
+  const key = `${kind}:${q.toLowerCase()}`;
+  if (!kitsuCache.has(key)) {
+    const p = (async () => {
+      const url =
+        `https://kitsu.app/api/edge/${kind}?filter[text]=${encodeURIComponent(q)}&page[limit]=10` +
+        `&include=mappings&fields[mappings]=externalSite,externalId&fields[${kind}]=canonicalTitle,mappings`;
+      const r = await fetch(url, { headers: { Accept: 'application/vnd.api+json' } });
+      if (!r.ok) throw new Error(`Kitsu HTTP ${r.status}`);
+      const j = await r.json();
+      const maps = new Map<string, { externalSite: string; externalId: string }>();
+      for (const m of j.included ?? []) if (m.type === 'mappings') maps.set(m.id, m.attributes);
+      const al: number[] = [];
+      const mal: number[] = [];
+      for (const d of j.data ?? []) {
+        const ms = (d.relationships?.mappings?.data ?? []).map((x: { id: string }) => maps.get(x.id)).filter(Boolean);
+        const a = ms.find((m: any) => m.externalSite === `anilist/${kind}`);
+        const b = ms.find((m: any) => m.externalSite === `myanimelist/${kind}`);
+        if (a && +a.externalId) al.push(+a.externalId);
+        else if (b && +b.externalId) mal.push(+b.externalId);
+      }
+      return { al, mal };
+    })();
+    kitsuCache.set(key, p);
+    p.catch(() => kitsuCache.delete(key));
+    if (kitsuCache.size > 200) kitsuCache.delete(kitsuCache.keys().next().value!);
+  }
+  return kitsuCache.get(key)!;
+}
+
+/**
+ * AniList browse with a forgiving search on the first page. Later pages continue AniList's own
+ * results (the caller drops ones already shown).
+ */
+/**
+ * Matches in the local index of new, airing and upcoming titles (refreshed from AniList every few hours),
+ * by title words or by an abbreviation worked out from the title. Best first, with their scores.
+ */
+export function localMatches(q: string, kind: 'anime' | 'manga', adult: BrowseOptions['adult']): { id: number; score: number }[] {
+  const all = norm(q).split(' ').filter(Boolean);
+  if (!all.length) return [];
+  const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
+  const joined = all.join('');
+  const allowAdult = adultFilter(adult);
+  const out: { id: number; score: number; start: number }[] = [];
+  for (const e of titleIndex()) {
+    if (e.kind !== kind) continue;
+    if (allowAdult === false && e.isAdult) continue;
+    if (allowAdult === true && !e.isAdult) continue;
+    let score = joined.length >= 2 && e.abbr.includes(joined) ? 0.9 : 0;
+    for (const t of e.titles) if (score < 1) score = Math.max(score, titleScore(qWords, t));
+    if (score >= 0.6) out.push({ id: e.id, score, start: e.start });
+  }
+  return out.sort((a, b) => b.score - a.score || b.start - a.start).slice(0, 8);
+}
+
+export async function smartBrowse(o: BrowseOptions): Promise<Page> {
+  void refreshTitleIndex(); // no-op unless the index is a few hours old
+  const q = (o.search ?? '').trim();
+  if (!q || (o.page ?? 1) > 1) return browse(o);
+  const kind = o.kind === 'manga' ? 'manga' : 'anime';
+  const cleaned = cleanQuery(q);
+  const season = seasonOf(q);
+  // Kitsu understands "season 4" itself, so it gets the query with nicknames expanded but seasons kept.
+  const kq = season ? norm(q).split(' ').map((w) => NICKNAMES[w] ?? w).join(' ') : cleaned || q;
+  const [first, kitsu] = await Promise.all([
+    (cleaned ? browseWithAlt(o, cleaned) : browse(o).then((main) => ({ main, alt: [] as Media[] }))).catch((e) => e as Error),
+    withTimeout(kitsuIds(kq, kind), 4000, { al: [] as number[], mal: [] as number[] }),
+  ]);
+  const rawList = first instanceof Error ? [] : first.main.media;
+  const clean = first instanceof Error ? [] : first.alt;
+  const have = new Set([...rawList, ...clean].map((m) => m.id));
+  const haveMal = new Set([...rawList, ...clean].map((m) => m.idMal).filter(Boolean));
+  const local = localMatches(cleaned || q, kind, o.adult);
+  if (cleaned) for (const l of localMatches(q, kind, o.adult)) if (!local.some((x) => x.id === l.id)) local.push(l);
+  const needAl = [...new Set([...kitsu.al, ...local.map((l) => l.id)])].filter((id) => !have.has(id));
+  const needMal = kitsu.mal.filter((id) => !haveMal.has(id));
+  const fromKitsu =
+    !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), 6000, [] as Media[]) : [];
+  if (first instanceof Error && !fromKitsu.length) throw first;
+  const localScore = new Map(local.map((l) => [l.id, l.score]));
+
+  const kRank = (m: Media) => {
+    const i = kitsu.al.indexOf(m.id);
+    const j = m.idMal ? kitsu.mal.indexOf(m.idMal) : -1;
+    return i >= 0 ? i : j >= 0 ? kitsu.al.length + j : 99;
+  };
+  // Each title's best placing in the three lookups, as a bonus; and whether a lookup placed it high
+  // enough to keep even if its titles don't look like the query (AniList also matches synonyms we lack).
+  const media = new Map<number, Media>();
+  const bonus = new Map<number, number>();
+  const trusted = new Set<number>();
+  const add = (m: Media, b: number, trust: boolean) => {
+    media.set(m.id, m);
+    bonus.set(m.id, Math.max(bonus.get(m.id) ?? 0, b));
+    if (trust) trusted.add(m.id);
+  };
+  rawList.forEach((m, i) => add(m, 0.6 * (1 - i / 30), i < 8));
+  clean.forEach((m, i) => add(m, 0.4 * (1 - i / 20), i < 3));
+  fromKitsu.forEach((m) => add(m, 0.6 * Math.max(0, 1 - kRank(m) / 10), (localScore.get(m.id) ?? 0) >= 0.6));
+  // New and upcoming titles have little popularity to rank by: a local-index hit makes up for it.
+  for (const m of media.values()) {
+    const l = localScore.get(m.id);
+    if (l) {
+      bonus.set(m.id, (bonus.get(m.id) ?? 0) + 0.8 * l);
+      trusted.add(m.id);
+    }
+  }
+  for (const m of media.values()) {
+    const k = kRank(m);
+    if (k < 10) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 0.3 * (1 - k / 10));
+    // Kitsu's first pick for "<title> season N" is usually the right season even when it's named by arc.
+    if (season && k === 0) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 1.2);
+    if (season && namesSeason(m, season)) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 1.2);
+  }
+
+  const ranked = [...media.values()]
+    .map((m) => {
+      const match = Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0);
+      const pop = Math.log10((m.popularity ?? 0) + 1);
+      return { m, match, s: 3 * match + 0.25 * pop + (bonus.get(m.id) ?? 0) };
+    })
+    .filter((x) => x.match >= 0.5 || trusted.has(x.m.id))
+    .sort((a, b) => b.s - a.s)
+    .map((x) => x.m);
+  return { media: ranked, pageInfo: { hasNextPage: first instanceof Error ? false : first.main.pageInfo.hasNextPage } };
+}

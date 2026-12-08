@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchLibrary, statusLabel, titleOf, visible, type LibraryEntry, type ListStatus } from '../lib/anilist';
+import { toast } from '../lib/toast';
+import { fetchLibrary, loginAniList, statusLabel, titleOf, visible, type LibraryEntry, type ListStatus } from '../lib/anilist';
 import { deleteCategory, moveCategory, createCategory, updateCategory } from '../lib/library';
 import { requirePin, usePinUnlocked, lockNow, pinEnabled } from '../lib/pin';
 import { AnimeCard } from '../components/AnimeCard';
-import { Empty, ErrorBox, Modal, Segmented, Spinner } from '../components/ui';
+import { Empty, ErrorBox, Modal, Segmented, SkeletonCards } from '../components/ui';
 import { IChevronL, IChevronR, ILibrary, ILock, IRefresh, ISettings, ITrash } from '../components/icons';
 import { navigate } from '../nav';
 import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind } from '../state';
@@ -95,7 +96,15 @@ export function Library() {
         <Empty title="Your library is empty" icon={<ILibrary size={34} />}>
           Log in with AniList to sync your lists, or use “Add to library” on any title to save it here.
           <div style={{ marginTop: 16 }}>
-            <button className="btn primary" onClick={() => navigate({ name: 'settings' })}>
+            <button
+              className="btn primary"
+              onClick={() =>
+                loginAniList('window').then(
+                  (u) => toast(`Logged in as ${u.name}`, 'success'),
+                  (e) => toast(String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error'),
+                )
+              }
+            >
               Log in with AniList
             </button>
           </div>
@@ -156,7 +165,7 @@ export function Library() {
       </div>
       {error && <ErrorBox error={error} onRetry={() => load(true)} />}
       {auth && !entries && !error && tab.startsWith('st:') ? (
-        <div className="center-fill"><Spinner /></div>
+        <SkeletonCards count={12} />
       ) : shown.length ? (
         <div className="grid">
           {shown.map((x) =>

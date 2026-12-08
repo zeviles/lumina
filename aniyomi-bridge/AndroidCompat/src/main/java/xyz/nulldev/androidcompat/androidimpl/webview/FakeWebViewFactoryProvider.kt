@@ -138,13 +138,15 @@ class FakeWebViewFactoryProvider(private val view: WebView) : WebViewFactoryProv
     }
 
     override val browser by lazy {
+        // Lumina: a WebView needs Playwright's browser, which is off unless explicitly enabled.
+        if (!PlaywrightStatics.enabled) throw UnsupportedOperationException("This extension needs a WebView, which Lumina doesn't support yet")
         PlaywrightStatics.playwrightInstance.browser().launch(browserOptions)
     }
 
     override val page by lazy {
         browser.newPage(pageOptions).also {
             it.onDOMContentLoaded { pageObj ->
-                webViewClient.onPageStarted(view, pageObj.url())
+                webViewClient.onPageStarted(view, pageObj.url(), null)
             }
             it.onLoad { pageObj ->
                 webViewClient.onPageFinished(view, pageObj.url())

@@ -27,5 +27,8 @@ data class SAnimeImpl(
     override var is_thumbnail_loading: Boolean = false,
 
     override var initialized: Boolean = false,
+    override var background_url: String? = null,
+    override var fetch_type: FetchType = FetchType.Episodes,
+    override var season_number: Double = -1.0,
 
 ) : SAnime

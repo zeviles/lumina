@@ -21,9 +21,27 @@ public class Html {
         return new FakeSpanned(Jsoup.clean(source, Safelist.none()));
     }
 
+    // Lumina: the flag and image/tag hooks are accepted; the text is the same plain text.
     public static Spanned fromHtml(String source, Html.ImageGetter imageGetter, Html.TagHandler tagHandler) {
-        throw new RuntimeException("Stub!");
+        return fromHtml(source);
     }
+
+    public static Spanned fromHtml(String source, int flags) {
+        return fromHtml(source);
+    }
+
+    public static Spanned fromHtml(String source, int flags, Html.ImageGetter imageGetter, Html.TagHandler tagHandler) {
+        return fromHtml(source);
+    }
+
+    public static String toHtml(Spanned text, int option) {
+        return text.toString();
+    }
+
+    public static final int FROM_HTML_MODE_LEGACY = 0;
+    public static final int FROM_HTML_MODE_COMPACT = 63;
+    public static final int TO_HTML_PARAGRAPH_LINES_CONSECUTIVE = 0;
+    public static final int TO_HTML_PARAGRAPH_LINES_INDIVIDUAL = 1;
 
     public static String toHtml(Spanned text) {
         return text.toString();

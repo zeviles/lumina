@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.animesource
 
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.SAnime
 import rx.Observable
 import tachiyomi.core.util.lang.awaitSingle
 
@@ -16,6 +17,47 @@ interface AnimeCatalogueSource : AnimeSource {
      * Whether the source has support for latest updates.
      */
     val supportsLatest: Boolean
+
+    // ───── Related anime (Anikku API) ─────
+    val supportsRelatedAnimes: Boolean get() = false
+    val disableRelatedAnimesBySearch: Boolean get() = false
+    val disableRelatedAnimes: Boolean get() = false
+
+    override suspend fun getRelatedAnimeList(
+        anime: SAnime,
+        exceptionHandler: (Throwable) -> Unit,
+        pushResults: suspend (relatedAnime: Pair<String, List<SAnime>>, completed: Boolean) -> Unit,
+    ) {
+        if (supportsRelatedAnimes && !disableRelatedAnimes) {
+            runCatching { getRelatedAnimeListByExtension(anime, pushResults) }.onFailure(exceptionHandler)
+        }
+        if (!disableRelatedAnimesBySearch) {
+            runCatching { getRelatedAnimeListBySearch(anime, pushResults) }.onFailure(exceptionHandler)
+        }
+    }
+
+    suspend fun getRelatedAnimeListByExtension(
+        anime: SAnime,
+        pushResults: suspend (relatedAnime: Pair<String, List<SAnime>>, completed: Boolean) -> Unit,
+    ) {
+        pushResults("" to fetchRelatedAnimeList(anime), false)
+    }
+
+    suspend fun fetchRelatedAnimeList(anime: SAnime): List<SAnime> = throw UnsupportedOperationException("Unsupported!")
+
+    fun String.stripKeywordForRelatedAnimes(): List<String> =
+        replace(Regex("""\(.*?\)|\[.*?]|[^\p{L}\p{N}\s]"""), " ")
+            .split(Regex("""\s+""")).filter { it.length > 1 }
+
+    suspend fun getRelatedAnimeListBySearch(
+        anime: SAnime,
+        pushResults: suspend (relatedAnime: Pair<String, List<SAnime>>, completed: Boolean) -> Unit,
+    ) {
+        val words = anime.title.stripKeywordForRelatedAnimes().take(3)
+        if (words.isEmpty()) return
+        val found = getSearchAnime(1, words.joinToString(" "), getFilterList()).animes.filter { it.url != anime.url }
+        pushResults(words.joinToString(" ") to found, true)
+    }
 
     /**
      * Get a page with a list of anime.

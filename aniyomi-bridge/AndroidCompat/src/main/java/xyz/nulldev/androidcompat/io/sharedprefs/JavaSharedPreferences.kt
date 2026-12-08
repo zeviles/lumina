@@ -20,7 +20,52 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.builtins.serializer
 import java.util.prefs.PreferenceChangeListener
+import java.security.MessageDigest
 import java.util.prefs.Preferences
+
+// Lumina: java.util.prefs (the Windows registry) refuses keys over 80 and values over 8192 characters,
+// but extensions cache whole chapter lists and tokens in their SharedPreferences. Long keys are hashed
+// and long strings are stored in chunks, with a marker in the key's own slot.
+private const val CHUNK = 8000
+private const val MARK = "~~lumina-chunks~~:"
+
+private fun storeKey(key: String): String =
+    if (key.length <= Preferences.MAX_KEY_LENGTH) {
+        key
+    } else {
+        "~" + MessageDigest.getInstance("SHA-1").digest(key.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+private fun chunkKey(key: String, i: Int) = storeKey(key).take(60) + "~c$i"
+
+private fun isChunkKey(k: String) = Regex("~c\\d+$").containsMatchIn(k)
+
+internal fun PreferencesSettings.readString(key: String): String? {
+    val raw = getStringOrNull(storeKey(key)) ?: return null
+    if (!raw.startsWith(MARK)) return raw
+    val n = raw.removePrefix(MARK).toIntOrNull() ?: return null
+    return buildString { for (i in 0 until n) append(getStringOrNull(chunkKey(key, i)) ?: return null) }
+}
+
+internal fun PreferencesSettings.writeString(key: String, value: String) {
+    removeString(key)
+    if (value.length <= CHUNK && !value.startsWith(MARK)) {
+        putString(storeKey(key), value)
+        return
+    }
+    val parts = value.chunked(CHUNK)
+    parts.forEachIndexed { i, p -> putString(chunkKey(key, i), p) }
+    putString(storeKey(key), MARK + parts.size)
+}
+
+internal fun PreferencesSettings.removeString(key: String) {
+    val raw = getStringOrNull(storeKey(key))
+    if (raw != null && raw.startsWith(MARK)) {
+        val n = raw.removePrefix(MARK).toIntOrNull() ?: 0
+        for (i in 0 until n) remove(chunkKey(key, i))
+    }
+    remove(storeKey(key))
+}
 
 @OptIn(ExperimentalSettingsImplementation::class, ExperimentalSerializationApi::class, ExperimentalSettingsApi::class)
 class JavaSharedPreferences(key: String) : SharedPreferences {
@@ -29,15 +74,11 @@ class JavaSharedPreferences(key: String) : SharedPreferences {
     private val listeners = mutableMapOf<SharedPreferences.OnSharedPreferenceChangeListener, PreferenceChangeListener>()
 
     override fun getAll(): MutableMap<String, *> {
-        return preferences.keys.associateWith(preferences::getStringOrNull).toMutableMap()
+        return preferences.keys.filterNot(::isChunkKey).associateWith { preferences.readString(it) }.toMutableMap()
     }
 
     override fun getString(key: String, defValue: String?): String? {
-        return if (defValue != null) {
-            preferences.getString(key, defValue)
-        } else {
-            preferences.getStringOrNull(key)
-        }
+        return runCatching { preferences.readString(key) }.getOrNull() ?: defValue
     }
 
     override fun getStringSet(key: String, defValues: Set<String>?): Set<String>? {
@@ -69,7 +110,7 @@ class JavaSharedPreferences(key: String) : SharedPreferences {
     }
 
     override fun contains(key: String): Boolean {
-        return key in preferences.keys
+        return storeKey(key) in preferences.keys
     }
 
     override fun edit(): SharedPreferences.Editor {
@@ -122,7 +163,7 @@ class JavaSharedPreferences(key: String) : SharedPreferences {
 
         override fun remove(key: String): SharedPreferences.Editor {
             itemsToAdd.remove(key)
-            preferences.remove(key)
+            preferences.removeString(key)
             return this
         }
 
@@ -146,7 +187,7 @@ class JavaSharedPreferences(key: String) : SharedPreferences {
                 @Suppress("UNCHECKED_CAST")
                 when (value) {
                     is Set<*> -> preferences.encodeValue(SetSerializer(String.serializer()), key, value as Set<String>)
-                    is String -> preferences.putString(key, value)
+                    is String -> preferences.writeString(key, value)
                     is Int -> preferences.putInt(key, value)
                     is Long -> preferences.putLong(key, value)
                     is Float -> preferences.putFloat(key, value)

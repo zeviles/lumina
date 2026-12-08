@@ -37,6 +37,33 @@ abstract class WebSettings {
 
     abstract var cacheMode: Int
 
+    // Lumina: settings extensions set in passing; kept so they can be read back.
+    open var blockNetworkImage: Boolean = false
+    open var loadsImagesAutomatically: Boolean = true
+    open var mixedContentMode: Int = MIXED_CONTENT_NEVER_ALLOW
+    open var allowFileAccess: Boolean = false
+    open var allowContentAccess: Boolean = true
+    open var allowFileAccessFromFileURLs: Boolean = false
+    open var allowUniversalAccessFromFileURLs: Boolean = false
+    open var javaScriptCanOpenWindowsAutomatically: Boolean = false
+    open var mediaPlaybackRequiresUserGesture: Boolean = true
+    open var builtInZoomControls: Boolean = false
+    open var displayZoomControls: Boolean = true
+    open var textZoom: Int = 100
+    open var defaultTextEncodingName: String = "UTF-8"
+    open var offscreenPreRaster: Boolean = false
+    open var safeBrowsingEnabled: Boolean = true
+    private var multipleWindows = false
+    private var zoom = true
+
+    fun setSupportMultipleWindows(support: Boolean) { multipleWindows = support }
+    fun supportMultipleWindows() = multipleWindows
+    fun setSupportZoom(support: Boolean) { zoom = support }
+    fun supportZoom() = zoom
+    @Suppress("UNUSED_PARAMETER") fun setGeolocationEnabled(flag: Boolean) {}
+    @Suppress("UNUSED_PARAMETER") fun setAppCacheEnabled(flag: Boolean) {}
+    @Suppress("UNUSED_PARAMETER") fun setRenderPriority(priority: Any?) {}
+
     companion object {
         @JvmStatic
         @Suppress("UNUSED_PARAMETER")
@@ -49,5 +76,9 @@ abstract class WebSettings {
         const val LOAD_CACHE_ELSE_NETWORK = 1
         const val LOAD_NO_CACHE = 2
         const val LOAD_CACHE_ONLY = 3
+
+        const val MIXED_CONTENT_ALWAYS_ALLOW = 0
+        const val MIXED_CONTENT_NEVER_ALLOW = 1
+        const val MIXED_CONTENT_COMPATIBILITY_MODE = 2
     }
 }

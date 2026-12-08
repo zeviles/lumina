@@ -1,11 +1,14 @@
 import { SourcePicker } from '../components/SourcePicker';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cleanDescription,
   deleteEntry,
+  entryLists,
+  fetchCustomLists,
   fetchMedia,
   formatLabel,
   isManga,
+  saveCustomLists,
   saveEntry,
   statusLabel,
   titleOf,
@@ -16,8 +19,8 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, healthOf, searchSource, usableExtensions } from '../lib/extensions';
-import { addToLibrary, alKey, createCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
+import { autoMatch, clearSourceDown, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
+import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
@@ -26,8 +29,9 @@ import type { ExtSearchItem } from '../types';
 import { AnimeCard } from '../components/AnimeCard';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
-import { AudioToggle, ErrorBox, Modal, Spinner } from '../components/ui';
-import { IFilm, ILibrary, IPuzzle, ISearch, IStar, ITag } from '../components/icons';
+import { AudioToggle, ErrorBox, LangToggle, Modal, Spinner, usePageKind } from '../components/ui';
+import { Cover } from '../components/Cover';
+import { ICheck, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
 
 const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
 
@@ -38,6 +42,7 @@ export function AnimePage({ id }: { id: number }) {
   const [showTrailer, setShowTrailer] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [catOpen, setCatOpen] = useState(false);
+  const [libOpen, setLibOpen] = useState(false);
   const auth = useAppState((s) => s.auth);
   const lib = useAppState((s) => s.localLibrary);
   const cats = useAppState((s) => s.entryCategories[alKey(id)]);
@@ -45,6 +50,7 @@ export function AnimePage({ id }: { id: number }) {
   useAppState((s) => s.settings.titleLang);
   useAppState((s) => s.settings.showAdult);
   useAppState((s) => s.settings.blockedTags);
+  usePageKind(media ? (isManga(media) ? 'manga' : 'anime') : null);
 
   const load = useCallback(
     (fresh = false) => {
@@ -59,6 +65,14 @@ export function AnimePage({ id }: { id: number }) {
     },
     [id],
   );
+  useEffect(() => {
+    const on = (ev: Event) => {
+      const d = (ev as CustomEvent<{ mediaId: number; entry: ListEntry | null }>).detail;
+      if (d?.mediaId === id && d.entry) setEntry(d.entry);
+    };
+    window.addEventListener('lumina:entry', on);
+    return () => window.removeEventListener('lumina:entry', on);
+  }, [id]);
   useEffect(() => {
     setMedia(null);
     load();
@@ -94,7 +108,7 @@ export function AnimePage({ id }: { id: number }) {
       </div>
 
       <div className="anime-head glass strong">
-        <img className="anime-cover" src={media.coverImage.extraLarge ?? media.coverImage.large ?? ''} alt="" />
+        <Cover className="anime-cover" media={media} />
         <div className="anime-info">
           <h1>{titleOf(media)}</h1>
           {media.title.native && <div className="muted">{media.title.native}</div>}
@@ -135,22 +149,12 @@ export function AnimePage({ id }: { id: number }) {
                 <IFilm size={16} /> Trailer
               </button>
             )}
-            <button
-              className={cx('btn glass', inLib && 'on')}
-              onClick={() => {
-                if (inLib) {
-                  removeFromLibrary(key);
-                  toast('Removed from library');
-                } else {
-                  addToLibrary({ key, kind, title: titleOf(media), cover: media.coverImage.large ?? undefined, mediaId: media.id, status: media.status ?? undefined, nsfw: media.isAdult });
-                  toast('Added to library', 'success');
-                }
-              }}
-            >
-              <ILibrary size={16} /> {inLib ? 'In library' : 'Add to library'}
+            <button className={cx('btn glass', (inLib || entry) && 'on')} onClick={() => setLibOpen(true)}>
+              <ILibrary size={16} /> {entry && !entry.pending ? statusLabel(entry.status, kind) : entry ? `${statusLabel(entry.status, kind)} (syncing)` : inLib ? 'Saved' : 'Add to library'}
             </button>
             <button className="btn glass" onClick={() => setCatOpen(true)}>
-              <ITag size={16} /> Categories{cats?.length ? ` (${cats.length})` : ''}
+              <ITag size={16} /> Categories
+              {auth ? (entryLists(entry).length ? ` (${entryLists(entry).length})` : '') : cats?.length ? ` (${cats.length})` : ''}
             </button>
           </div>
         </div>
@@ -163,7 +167,7 @@ export function AnimePage({ id }: { id: number }) {
       {relations.length > 0 && (
         <Row title="Related">
           {relations.map((e) => (
-            <AnimeCard key={e.node.id} media={e.node} badge={cap(e.relationType)} />
+            <AnimeCard key={e.node.id} media={e.node} badge={cap(e.relationType)} typeTag={isManga(e.node) !== isManga(media)} />
           ))}
         </Row>
       )}
@@ -187,7 +191,20 @@ export function AnimePage({ id }: { id: number }) {
           </div>
         </Modal>
       )}
-      {catOpen && (
+      {libOpen && (
+        <LibraryPicker
+          media={media}
+          kind={kind}
+          entry={entry}
+          saved={inLib}
+          onEntry={setEntry}
+          onClose={() => setLibOpen(false)}
+          save={() => addToLibrary({ key, kind, title: titleOf(media), cover: media.coverImage.large ?? undefined, mediaId: media.id, status: media.status ?? undefined, nsfw: media.isAdult })}
+          unsave={() => removeFromLibrary(key)}
+        />
+      )}
+      {catOpen && auth && <AniListCategories media={media} kind={kind} entry={entry} onEntry={setEntry} onClose={() => setCatOpen(false)} />}
+      {catOpen && !auth && (
         <CategoryPicker
           entryKey={key}
           onClose={() => setCatOpen(false)}
@@ -339,11 +356,21 @@ export function CategoryPicker({ entryKey, onClose, ensure }: { entryKey: string
     <Modal title="Categories" onClose={onClose}>
       <div className="cat-pick">
         {categories.map((c) => (
-          <label key={c.id} className="cat-row glass">
-            <input type="checkbox" checked={current.includes(c.id)} onChange={() => toggle(c.id)} />
-            <span>{c.name}</span>
-            {c.hidden && <span className="chip inline">Hidden</span>}
-          </label>
+          <div key={c.id} className="cat-row glass">
+            <label>
+              <input type="checkbox" checked={current.includes(c.id)} onChange={() => toggle(c.id)} />
+              <span>{c.name}</span>
+              {c.hidden && <span className="chip inline">Hidden</span>}
+            </label>
+            <div className="spacer" />
+            <button
+              className="icon-btn"
+              title={`Delete “${c.name}”`}
+              onClick={() => confirm(`Delete the category “${c.name}”? Titles in it stay in your library.`) && deleteCategory(c.id)}
+            >
+              <ITrash size={15} />
+            </button>
+          </div>
         ))}
         {!categories.length && <div className="muted small">No categories yet. Create one below.</div>}
       </div>
@@ -365,27 +392,239 @@ export function CategoryPicker({ entryKey, onClose, ensure }: { entryKey: string
   );
 }
 
+// ───────────── Library picker / AniList categories ─────────────
+const LIST_ORDER: ListStatus[] = ['CURRENT', 'PLANNING', 'REPEATING', 'PAUSED', 'COMPLETED', 'DROPPED'];
+const errText = (e: any) => String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+
+/** "Add to library": pick which list it goes in (synced with AniList), or keep it on this device only. */
+function LibraryPicker({
+  media,
+  kind,
+  entry,
+  saved,
+  onEntry,
+  onClose,
+  save,
+  unsave,
+}: {
+  media: MediaDetail;
+  kind: MediaKind;
+  entry: ListEntry | null;
+  saved: boolean;
+  onEntry: (e: ListEntry | null) => void;
+  onClose: () => void;
+  save: () => void;
+  unsave: () => void;
+}) {
+  const auth = useAppState((s) => s.auth);
+  const [busy, setBusy] = useState('');
+  const pick = async (status: ListStatus) => {
+    setBusy(status);
+    try {
+      const e = await saveEntry(media.id, { status }, entry);
+      onEntry(e);
+      toast(`${e.pending ? 'Will sync: ' : ''}Added to ${statusLabel(status, kind)}`, 'success');
+      onClose();
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      setBusy('');
+    }
+  };
+  const remove = async () => {
+    setBusy('remove');
+    try {
+      if (entry?.id) await deleteEntry(entry.id);
+      onEntry(null);
+      unsave();
+      toast('Removed from library');
+      onClose();
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      setBusy('');
+    }
+  };
+  return (
+    <Modal title={entry || saved ? 'In your library' : 'Add to library'} onClose={onClose}>
+      {auth ? (
+        <>
+          <p className="muted small">Pick a list. It's saved to your AniList account, so it shows up on every device.</p>
+          <div className="list-pick">
+            {LIST_ORDER.map((st) => (
+              <button key={st} className={cx('btn glass list-opt', entry?.status === st && 'on')} disabled={!!busy} onClick={() => pick(st)}>
+                {busy === st ? <Spinner size={14} /> : entry?.status === st ? <ICheck size={15} /> : <span className="list-dot" />}
+                {statusLabel(st, kind)}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <p className="muted small">Log in with AniList (Settings) to sort titles into Watching, Planning, Completed… and sync them. Until then, titles are saved on this device.</p>
+      )}
+      <div className="list-pick-foot">
+        {!auth && !saved && (
+          <button className="btn primary" onClick={() => (save(), toast('Saved to your library', 'success'), onClose())}>
+            <ILibrary size={15} /> Save on this device
+          </button>
+        )}
+        {(entry || saved) && (
+          <button className="btn danger" disabled={!!busy} onClick={remove}>
+            {busy === 'remove' ? <Spinner size={14} /> : <ITrash size={15} />} Remove from library
+          </button>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** Categories when logged in: your AniList custom lists. Create, delete, and tick which ones this title is in. */
+function AniListCategories({
+  media,
+  kind,
+  entry,
+  onEntry,
+  onClose,
+}: {
+  media: MediaDetail;
+  kind: MediaKind;
+  entry: ListEntry | null;
+  onEntry: (e: ListEntry | null) => void;
+  onClose: () => void;
+}) {
+  const [lists, setLists] = useState<string[] | null>(null);
+  const [error, setError] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [mine, setMine] = useState<string[]>(entryLists(entry));
+  useEffect(() => {
+    fetchCustomLists(kind, true).then(setLists, (e) => setError(errText(e)));
+  }, [kind]);
+
+  const setEntryLists = async (next: string[]) => {
+    setBusy(true);
+    try {
+      // A title has to be on one of your lists to be in a category: new ones go to Planning.
+      const e = await saveEntry(media.id, { customLists: next, ...(entry ? {} : { status: 'PLANNING' as ListStatus }) }, entry);
+      onEntry(e);
+      setMine(next);
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const create = async () => {
+    const n = name.trim();
+    if (!n || !lists) return;
+    if (lists.some((l) => l.toLowerCase() === n.toLowerCase())) return toast('You already have a category with that name', 'error');
+    setBusy(true);
+    try {
+      setLists(await saveCustomLists(kind, [...lists, n]));
+      setName('');
+      setBusy(false);
+      await setEntryLists([...mine, n]);
+    } catch (e) {
+      toast(errText(e), 'error');
+      setBusy(false);
+    }
+  };
+  const remove = async (n: string) => {
+    if (!lists || !confirm(`Delete the category “${n}”? Titles in it stay in your library.`)) return;
+    setBusy(true);
+    try {
+      setLists(await saveCustomLists(kind, lists.filter((l) => l !== n)));
+      setMine((m) => m.filter((x) => x !== n));
+      toast(`Deleted “${n}”`);
+    } catch (e) {
+      toast(errText(e), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="Categories" onClose={onClose}>
+      <p className="muted small">Categories are your AniList custom lists, so they sync everywhere. Tick the ones this title belongs in.</p>
+      {error && <ErrorBox error={error} />}
+      {!lists && !error && <div className="center-pad"><Spinner /></div>}
+      <div className="cat-pick">
+        {lists?.map((l) => (
+          <div key={l} className="cat-row glass">
+            <label>
+              <input type="checkbox" disabled={busy} checked={mine.includes(l)} onChange={() => setEntryLists(mine.includes(l) ? mine.filter((x) => x !== l) : [...mine, l])} />
+              <span>{l}</span>
+            </label>
+            <div className="spacer" />
+            <button className="icon-btn" title={`Delete “${l}”`} disabled={busy} onClick={() => remove(l)}>
+              <ITrash size={15} />
+            </button>
+          </div>
+        ))}
+        {lists && !lists.length && <div className="muted small">No categories yet. Create one below.</div>}
+      </div>
+      <form
+        className="inline-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void create();
+        }}
+      >
+        <input className="input glass" placeholder="New category name" value={name} onChange={(e) => setName(e.target.value)} />
+        <button className="btn primary" disabled={busy || !name.trim()}>
+          Create
+        </button>
+      </form>
+    </Modal>
+  );
+}
+
 // ───────────── Sources ─────────────
 function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: MediaKind; progress: number }) {
   const installed = useAppState((s) => s.installed);
   const showAdult = useAppState((s) => s.settings.showAdult);
   const mappings = useAppState((s) => s.mappings);
   useAppState((s) => s.disabledExts);
-  const sources = useMemo(() => usableExtensions(installed, showAdult, kind), [installed, showAdult, kind]);
+  const mangaLang = useAppState((s) => s.settings.mangaLang);
+  const sources = useMemo(() => {
+    const list = usableExtensions(installed, showAdult, kind);
+    if (kind !== 'manga') return list;
+    // Manga: sources in the chosen language (English or the original) come first.
+    return list
+      .map((e, i) => ({ e, i, r: langRank(e, mangaLang, media.countryOfOrigin) }))
+      .sort((a, b) => a.r - b.r || a.i - b.i)
+      .map((x) => x.e);
+  }, [installed, showAdult, kind, mangaLang, media.countryOfOrigin]);
 
-  const [extId, setExtId] = useState(() => {
+  const pickSource = () => {
     const pref = getState().preferredSource[media.id];
-    // Your choice for this title, else the first source that isn't failing.
-    return sources.find((s) => s.id === pref)?.id ?? (sources.find((s) => healthOf(s.id) !== 'down') ?? sources[0])?.id ?? '';
-  });
+    const best = sources.find((s) => healthOf(s.id) !== 'down') ?? sources[0];
+    const p = sources.find((s) => s.id === pref);
+    // Your choice for this title (for manga: only while it fits the language switch), else the first source that isn't failing.
+    if (p && (kind !== 'manga' || !best || langRank(p, mangaLang, media.countryOfOrigin) <= langRank(best, mangaLang, media.countryOfOrigin))) return p.id;
+    return best?.id ?? '';
+  };
+  const [extId, setExtId] = useState(pickSource);
   useEffect(() => {
     if (!sources.find((s) => s.id === extId)) setExtId(sources[0]?.id ?? '');
   }, [sources, extId]);
+  // Flipping Original / English switches to a source in that language.
+  const firstLang = useRef(true);
+  useEffect(() => {
+    if (firstLang.current) {
+      firstLang.current = false;
+      return;
+    }
+    if (kind === 'manga') setExtId(pickSource());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mangaLang]);
 
   const mapping = extId ? mappings[`${media.id}:${extId}`] : undefined;
   const [matcher, setMatcher] = useState(false);
   const [autoState, setAutoState] = useState<'idle' | 'searching' | 'failed'>('idle');
   const [autoError, setAutoError] = useState('');
+  const [autoRetry, setAutoRetry] = useState(0);
+  const [suggest, setSuggest] = useState<ExtSearchItem[]>([]);
 
   const saveMapping = useCallback(
     (item: ExtSearchItem) => {
@@ -403,25 +642,35 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     let alive = true;
     setAutoState('searching');
     setAutoError('');
-    const query = media.title.english || media.title.romaji || '';
-    searchSource(extId, query)
-      .then((results) => {
+    setSuggest([]);
+    (async () => {
+      // All titles are searched at once; the first one (English, then romaji, …) with a close match wins.
+      let lastError = '';
+      const pool = new Map<string, ExtSearchItem>();
+      const searches = searchQueries(media)
+        .slice(0, 4)
+        .map((q) => searchSource(extId, q).then((r) => ({ r }), (e) => ({ r: [] as ExtSearchItem[], e: String(e?.message ?? e) })));
+      for (const s of searches) {
+        const { r, e } = (await s) as { r: ExtSearchItem[]; e?: string };
         if (!alive) return;
-        const hit = autoMatch(results ?? [], media);
+        if (e) lastError = e;
+        for (const x of r) pool.set(x.id, x);
+        const hit = autoMatch(r, media, getState().settings.audio);
         if (hit) {
           saveMapping(hit);
           setAutoState('idle');
-        } else setAutoState('failed');
-      })
-      .catch((e) => {
-        if (!alive) return;
-        setAutoState('failed');
-        setAutoError(e.message);
-      });
+          return;
+        }
+      }
+      // No sure match: offer the closest results to pick with one click.
+      setSuggest(rankMatches([...pool.values()], media, getState().settings.audio).slice(0, 4).map((x) => x.item));
+      setAutoState('failed');
+      setAutoError(pool.size ? '' : lastError);
+    })();
     return () => {
       alive = false;
     };
-  }, [extId, mapping, media, saveMapping]);
+  }, [extId, mapping, media, saveMapping, autoRetry]);
 
   if (!sources.length) {
     return (
@@ -457,9 +706,20 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
             setState('preferredSource', { ...getState().preferredSource, [media.id]: id });
           }}
         />
-        {kind === 'anime' && <AudioToggle size="sm" />}
+        {kind === 'anime' ? <AudioToggle size="sm" /> : <LangToggle size="sm" origin={media.countryOfOrigin} />}
       </div>
 
+      {kind === 'manga' && sources.length > 0 && langRank(sources[0], mangaLang, media.countryOfOrigin) > 0 && (
+        <div className="match-line lang-hint">
+          <span className="muted">
+            No {mangaLang === 'english' ? 'English' : ({ KR: 'Korean', CN: 'Chinese', TW: 'Chinese' } as Record<string, string>)[media.countryOfOrigin ?? ''] ?? 'Japanese'} source installed, so
+            {' '}{sources[0].name} is used.
+          </span>
+          <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })}>
+            Find one
+          </button>
+        </div>
+      )}
       <div className="match-line">
         {mapping ? (
           <>
@@ -468,12 +728,32 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         ) : autoState === 'searching' ? (
           <span className="muted">Searching {installed[extId]?.name}…</span>
         ) : (
-          <span className="muted">Couldn't match this title automatically.{autoError ? ` (${autoError})` : ''}</span>
+          <span className="muted">
+            {suggest.length ? 'Not sure which one this is. Is it one of these?' : `Couldn't match this title automatically.${autoError ? ` (${autoError})` : ''}`}
+          </span>
+        )}
+        {!mapping && autoState === 'failed' && autoError && (
+          <button className="btn sm glass" onClick={() => (clearSourceDown(extId), setAutoRetry((x) => x + 1))}>
+            <IRefresh size={14} /> Retry
+          </button>
         )}
         <button className="btn sm glass" onClick={() => setMatcher(true)}>
           <ISearch size={14} /> {mapping ? 'Wrong match?' : 'Search manually'}
         </button>
       </div>
+      {!mapping && autoState === 'failed' && suggest.length > 0 && (
+        <div className="match-suggest">
+          {suggest.map((r) => (
+            <button key={r.id} className="match-item glass" onClick={() => saveMapping(r)} title="Use this one">
+              {r.cover ? <img src={r.cover} alt="" referrerPolicy="no-referrer" /> : <div className="match-ph" />}
+              <span>
+                {r.title}
+                {r.year ? <span className="muted"> · {r.year}</span> : null}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
 
       {mapping && (
         <>
@@ -491,6 +771,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
                 title: titleOf(media),
                 cover: media.coverImage.large ?? undefined,
                 total: media.episodes,
+                art: media.bannerImage ?? media.coverImage.extraLarge ?? media.coverImage.large ?? undefined,
                 progress,
               }}
             />
@@ -503,6 +784,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           extId={extId}
           extName={installed[extId]?.name ?? extId}
           initial={media.title.english || media.title.romaji || ''}
+          alts={searchQueries(media)}
           onPick={saveMapping}
           onClose={() => setMatcher(false)}
         />
@@ -515,12 +797,15 @@ function Matcher({
   extId,
   extName,
   initial,
+  alts = [],
   onPick,
   onClose,
 }: {
   extId: string;
   extName: string;
   initial: string;
+  /** Other names for the title, offered as one-tap searches. */
+  alts?: string[];
   onPick: (i: ExtSearchItem) => void;
   onClose: () => void;
 }) {
@@ -545,6 +830,15 @@ function Matcher({
         <input className="input glass" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
         <button className="btn primary">Search</button>
       </form>
+      {alts.length > 1 && (
+        <div className="alt-titles">
+          {alts.map((a) => (
+            <button key={a} type="button" className={cx('btn sm', a === q ? 'primary' : 'ghost')} onClick={() => (setQ(a), run(a))}>
+              {a}
+            </button>
+          ))}
+        </div>
+      )}
       {error && <ErrorBox error={error} />}
       {!results && !error && <div className="center-pad"><Spinner /></div>}
       {results && !results.length && <div className="center-pad muted">No results on this source.</div>}

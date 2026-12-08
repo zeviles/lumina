@@ -50,8 +50,15 @@ object PlaywrightStatics {
             }
         }
 
+    /** Lumina: Playwright (and its browser download) only runs when the bridge starts with -Dlumina.cf=playwright. */
+    val enabled get() = System.getProperty("lumina.cf") == "playwright"
+
     val userAgent by lazy {
         val logger = KotlinLogging.logger {}
+        // Lumina: don't launch a browser just to read its User-Agent.
+        // Lumina passes its own Chromium User-Agent, so Cloudflare sees one browser in its window and here.
+        System.getProperty("lumina.ua")?.takeIf { it.isNotBlank() }?.let { return@lazy it }
+        if (!enabled) return@lazy if (useChromium) CHROMIUM_UA else FIREFOX_UA
         try {
             playwrightInstance.browser().launch(launchOptions.setHeadless(true)).use { browser ->
                 browser.newPage().use { page ->

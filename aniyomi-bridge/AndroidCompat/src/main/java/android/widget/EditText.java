@@ -8,14 +8,16 @@ package android.widget;
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. 
  */
 
-public class EditText {
-    public EditText(android.content.Context context) { throw new RuntimeException("Stub!"); }
+// Lumina: extends TextView like Android's EditText, so extension code that calls TextView methods on
+// an EditText (preference dialogs) passes the JVM verifier. Settings dialogs never build one here.
+public class EditText extends TextView {
+    public EditText(android.content.Context context) { super(context); throw new RuntimeException("Stub!"); }
 
-    public EditText(android.content.Context context, android.util.AttributeSet attrs) { throw new RuntimeException("Stub!"); }
+    public EditText(android.content.Context context, android.util.AttributeSet attrs) { super(context, attrs); throw new RuntimeException("Stub!"); }
 
-    public EditText(android.content.Context context, android.util.AttributeSet attrs, int defStyleAttr) { throw new RuntimeException("Stub!"); }
+    public EditText(android.content.Context context, android.util.AttributeSet attrs, int defStyleAttr) { super(context, attrs, defStyleAttr); throw new RuntimeException("Stub!"); }
 
-    public EditText(android.content.Context context, android.util.AttributeSet attrs, int defStyleAttr, int defStyleRes) { throw new RuntimeException("Stub!"); }
+    public EditText(android.content.Context context, android.util.AttributeSet attrs, int defStyleAttr, int defStyleRes) { super(context, attrs, defStyleAttr, defStyleRes); throw new RuntimeException("Stub!"); }
 
     public boolean getFreezesText() { throw new RuntimeException("Stub!"); }
 

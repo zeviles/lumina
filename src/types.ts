@@ -88,6 +88,10 @@ export interface ExtEpisode {
   audio?: Audio[];
   season?: number;
   date?: number;
+  /** Short plot summary of the episode. */
+  summary?: string;
+  /** Filler (non-canon) episode. */
+  filler?: boolean;
 }
 
 export interface ExtChapter {

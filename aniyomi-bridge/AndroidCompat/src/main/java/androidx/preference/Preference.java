@@ -67,8 +67,24 @@ public class Preference {
         this.summary = summary;
     }
 
+    // Lumina: kept so settings screens can read them back.
+    private boolean enabled = true;
+    private boolean visible = true;
+
     public void setEnabled(boolean enabled) {
-        throw new RuntimeException("Stub!");
+        this.enabled = enabled;
+    }
+
+    public boolean isEnabled() {
+        return enabled;
+    }
+
+    public void setVisible(boolean visible) {
+        this.visible = visible;
+    }
+
+    public boolean isVisible() {
+        return visible;
     }
 
     public String getKey() {

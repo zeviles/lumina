@@ -26,4 +26,6 @@ dependencies {
 
     // XML
     compileOnly(androidcompat.xmlpull)
+    // Lumina: extensions get a real XmlPullParser (org.xmlpull API + kXML) at run time.
+    implementation(androidcompat.kxml2)
 }

@@ -1,6 +1,7 @@
-import type { ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { getState, updateSettings, useAppState } from '../state';
 import type { Audio } from '../types';
+import type { MangaLang } from '../state';
 import { cx } from '../lib/util';
 
 export function Segmented<T extends string>({
@@ -47,6 +48,48 @@ export function AudioToggle({ size = 'md', onChange }: { size?: 'sm' | 'md'; onC
   );
 }
 
+const ORIGIN_LANG: Record<string, string> = { JP: 'JAPANESE', KR: 'KOREAN', CN: 'CHINESE', TW: 'CHINESE' };
+
+/** The global manga language switch: the original release or the English one. Picks sources and covers. */
+export function LangToggle({ size = 'md', origin }: { size?: 'sm' | 'md'; origin?: string | null }) {
+  const lang = useAppState((s) => s.settings.mangaLang);
+  return (
+    <Segmented<MangaLang>
+      size={size}
+      value={lang}
+      options={[
+        { value: 'original', label: (origin && ORIGIN_LANG[origin]) || 'ORIGINAL' },
+        { value: 'english', label: 'ENGLISH' },
+      ]}
+      onChange={(l) => l !== getState().settings.mangaLang && updateSettings({ mangaLang: l })}
+    />
+  );
+}
+
+// A title page says what it is (anime or manga), so the top-bar switch matches the page, not the last Home tab.
+let pageKind: 'anime' | 'manga' | null = null;
+const pageKindListeners = new Set<() => void>();
+export function usePageKind(kind: 'anime' | 'manga' | null) {
+  useEffect(() => {
+    pageKind = kind;
+    pageKindListeners.forEach((l) => l());
+    return () => {
+      pageKind = null;
+      pageKindListeners.forEach((l) => l());
+    };
+  }, [kind]);
+}
+
+/** Sub / Dub on the anime side, Original / English on the manga side. */
+export function KindToggle({ size = 'md' }: { size?: 'sm' | 'md' }) {
+  const tab = useAppState((s) => s.settings.kind);
+  const page = useSyncExternalStore(
+    (l) => (pageKindListeners.add(l), () => pageKindListeners.delete(l)),
+    () => pageKind,
+  );
+  return (page ?? tab) === 'manga' ? <LangToggle size={size} /> : <AudioToggle size={size} />;
+}
+
 export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label?: string }) {
   return (
     <button
@@ -63,6 +106,36 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
 
 export function Spinner({ size = 28 }: { size?: number }) {
   return <span className="spinner" style={{ width: size, height: size }} />;
+}
+
+/** Shimmering placeholder cards shown while a grid or row is loading. */
+export function SkeletonCards({ count = 12, row = false }: { count?: number; row?: boolean }) {
+  return (
+    <div className={row ? 'row-scroll skel-row' : 'grid'} aria-busy="true" aria-label="Loading">
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i} className="skel-card" style={{ animationDelay: `${i * 40}ms` }}>
+          <div className="skel skel-img" />
+          <div className="skel skel-line" />
+          <div className="skel skel-line short" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** Home-page placeholder: a hero block followed by card rows. */
+export function SkeletonHome() {
+  return (
+    <>
+      <div className="skel skel-hero" />
+      {[0, 1].map((r) => (
+        <section key={r}>
+          <div className="skel skel-title" />
+          <SkeletonCards count={8} row />
+        </section>
+      ))}
+    </>
+  );
 }
 
 export function Empty({ title, children, icon }: { title: string; children?: ReactNode; icon?: ReactNode }) {

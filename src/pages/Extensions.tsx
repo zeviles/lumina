@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { clearExtLog, compareVersions, useExtLog } from '../lib/extensions';
 import { availableMap, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
 import { setShowAdult } from '../lib/pin';
+import { normalizeRepoInput } from '../lib/repoParse';
+import { isPbUrl } from '../lib/pbRepo';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { getState, setState, useAppState } from '../state';
 import type { ContentType, ExtMeta, ExtSettingField, RepoResult } from '../types';
 import { Modal, Segmented, Spinner, Toggle } from '../components/ui';
-import { IExternal, IPlus, IPuzzle, IRefresh, ISettings, IShield, ITrash, IWarn } from '../components/icons';
+import { SourceIcon, extIconCandidates, repoIconCandidates } from '../components/SourceIcon';
+import { IExternal, IPlus, IRefresh, ISettings, IShield, ITrash, IWarn } from '../components/icons';
 
 type Tab = 'installed' | 'available' | 'repos';
 type TypeFilter = 'all' | 'anime' | 'manga';
@@ -15,8 +18,8 @@ type TypeFilter = 'all' | 'anime' | 'manga';
 const BUILTIN = 'builtin:sample-repo';
 const repoLabel = (url: string) => (url === BUILTIN ? 'Built-in sample repository' : url);
 const TYPE_LABEL: Record<ContentType, string> = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' };
-/** Aniyomi (anime) APKs run on the desktop through the Java bridge; Mihon APKs and Android don't yet. */
-const runsApk = (e: ExtMeta) => e.apk === 'Aniyomi' && window.lumina.platform !== 'android';
+/** Aniyomi (anime) and Mihon (manga) APKs run on the desktop through the Java bridge; not on Android yet. */
+const runsApk = (e: ExtMeta) => !!e.apk && window.lumina.platform !== 'android';
 
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
@@ -32,6 +35,7 @@ export function Extensions() {
   const [busy, setBusy] = useState<string | null>(null);
   const [settingsFor, setSettingsFor] = useState<ExtMeta | null>(null);
   const [logFor, setLogFor] = useState<ExtMeta | null>(null);
+  const [adding, setAdding] = useState(false);
 
   useEffect(() => {
     void refreshRepos();
@@ -69,16 +73,26 @@ export function Extensions() {
   const setEnabled = (id: string, on: boolean) =>
     setState('disabledExts', on ? disabled.filter((x) => x !== id) : [...new Set([...disabled, id])]);
 
+  // Search matches every word against the name, site addresses, package id, language and repository.
+  const query = useDeferredValue(q);
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const haystack = (e: ExtMeta) => `${e.name} ${e.id} ${e.lang} ${e.description ?? ''} ${e.repoName ?? ''}`.toLowerCase();
   const filterFn = (e: ExtMeta) =>
     (!lang || e.lang === lang) &&
     (type === 'all' || (e.type ?? 'anime') === type || e.type === 'multi') &&
-    (!q.trim() || e.name.toLowerCase().includes(q.trim().toLowerCase()));
+    (!words.length || words.every((w) => haystack(e).includes(w)));
+  // Best matches first: names that start with the query, then names that contain it, then the rest.
+  const rank = (e: ExtMeta) => {
+    if (!words.length) return 0;
+    const n = e.name.toLowerCase();
+    return n.startsWith(words.join(' ')) ? 0 : words.every((w) => n.includes(w)) ? 1 : 2;
+  };
 
   const list =
     tab === 'installed'
       ? Object.values(installed).filter(filterFn)
-      : [...available.values()].filter((e) => !installed[e.id]).filter(filterFn);
-  list.sort((a, b) => a.name.localeCompare(b.name));
+      : [...available.values()].filter(filterFn);
+  list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
   const general = list.filter((e) => !e.nsfw);
   const adult = list.filter((e) => e.nsfw);
   const updates = Object.values(installed).filter((e) => {
@@ -93,7 +107,7 @@ export function Extensions() {
     const off = isInstalled && disabled.includes(e.id);
     return (
       <div key={e.id} className={cx('ext-item glass', off && 'off')}>
-        {e.icon ? <img className="ext-icon" src={e.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
+        <SourceIcon className="ext-icon" name={e.name} candidates={extIconCandidates(e, remote)} />
         <div className="ext-body">
           <div className="ext-name">
             {e.name}
@@ -102,11 +116,12 @@ export function Extensions() {
             {e.apk && (
               <span
                 className="chip inline"
-                title={runsApk(e) ? 'Android APK plugin, run through the Aniyomi bridge' : `Android APK plugin: it only runs inside ${e.apk}`}
+                title={runsApk(e) ? 'Android APK plugin, run through the extension bridge' : `Android APK plugin: it only runs inside ${e.apk}`}
               >
                 {e.apk} APK
               </span>
             )}
+            {isInstalled && tab === 'available' && <span className="chip inline ok">✓ Installed</span>}
             {off && <span className="chip inline">Disabled</span>}
           </div>
           <div className="muted small">
@@ -118,6 +133,16 @@ export function Extensions() {
         <div className="ext-actions">
           {busy === e.id ? (
             <Spinner size={20} />
+          ) : isInstalled && tab === 'available' ? (
+            hasUpdate ? (
+              <button className="btn sm primary" onClick={() => install(remote!, 'Updated')}>
+                Update to v{remote!.version}
+              </button>
+            ) : (
+              <button className="btn sm glass" disabled title="Manage it in the Installed tab">
+                Installed
+              </button>
+            )
           ) : isInstalled ? (
             <>
               {hasUpdate && (
@@ -173,6 +198,9 @@ export function Extensions() {
               Update all ({updates.length})
             </button>
           )}
+          <button className="btn sm glass" onClick={() => setAdding(true)} title="Add one extension from a link or a file">
+            <IPlus size={16} /> Add extension
+          </button>
           <button className="icon-btn glass" onClick={() => refreshRepos(true)} title="Check repositories for updates">
             {loading ? <Spinner size={18} /> : <IRefresh size={18} />}
           </button>
@@ -201,7 +229,7 @@ export function Extensions() {
                 { value: 'manga', label: 'Manga' },
               ]}
             />
-            <input className="input glass" placeholder="Filter…" value={q} onChange={(e) => setQ(e.target.value)} />
+            <input className="input glass" type="search" placeholder="Search extensions or sites…" value={q} onChange={(e) => setQ(e.target.value)} />
             <select className="input glass" value={lang} onChange={(e) => setLang(e.target.value)}>
               <option value="">All languages</option>
               {langs.map((l) => (
@@ -227,16 +255,16 @@ export function Extensions() {
             General <span className="count">{general.length}</span>
           </h3>
           {general.length ? (
-            <div className="ext-list">{general.map(renderItem)}</div>
+            <LazyList key={`g-${tab}-${type}-${lang}-${query}`} items={general} render={renderItem} />
           ) : (
-            <div className="muted pad">{tab === 'available' && !loading ? 'Nothing new to install from your repositories.' : 'None.'}</div>
+            <div className="muted pad">{tab === 'available' && !loading ? 'Nothing to install yet: add a repository, or add an extension by link or file.' : 'None.'}</div>
           )}
 
           <h3 className="group-head">
             <IShield size={16} /> 18+ <span className="count">{adult.length}</span>
           </h3>
           {showAdult ? (
-            adult.length ? <div className="ext-list">{adult.map(renderItem)}</div> : <div className="muted pad">None.</div>
+            adult.length ? <LazyList key={`a-${tab}-${type}-${lang}-${query}`} items={adult} render={renderItem} /> : <div className="muted pad">None.</div>
           ) : (
             <div className="adult-gate glass">
               <div>
@@ -251,25 +279,109 @@ export function Extensions() {
 
       {settingsFor && <ExtSettings meta={settingsFor} onClose={() => setSettingsFor(null)} />}
       {logFor && <ExtLog meta={logFor} onClose={() => setLogFor(null)} />}
+      {adding && <AddExtension onClose={() => setAdding(false)} onAdded={() => setTab('installed')} />}
     </div>
   );
+}
+
+const cleanIpcError = (e: any) => String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '').replace(/^REPO_LINK: /, '');
+
+type AddResult = { ok: boolean; kind: 'extension' | 'repo'; message: string };
+
+async function addSingle(u: string): Promise<AddResult> {
+  const r = await window.lumina.ext.addFrom(u);
+  setState('installed', r.installed, false);
+  return { ok: true, kind: 'extension', message: `Installed ${r.meta.name}` };
+}
+
+/**
+ * Adds whatever a link points to: a repository (any index format, GitHub / Gitea / jsDelivr link, deep link)
+ * or a single extension (.apk / .js, also without a telling file name).
+ */
+async function addFromLink(u: string): Promise<AddResult> {
+  if (!u) throw new Error('Paste a link first');
+  if (!/^(https?:\/\/|file:|[a-zA-Z]:[\\/]|\/|\\\\|builtin:)/.test(u)) throw new Error('Enter a link (https://…, github.com/…, aniyomi://add-repo…) or a folder path');
+  const fileLike = /\.(apk|js)(?:$|[?#])/i.test(u) && !/\.json(?:$|[?#])/i.test(u);
+  if (fileLike) return addSingle(u);
+  if (getState().repos.includes(u)) throw new Error('That repository is already added');
+  const [res] = await window.lumina.repos.fetch([u]);
+  if (res?.error || !res?.extensions.length) {
+    // Not a repository: perhaps a direct download of one extension (download?id=…, a short link).
+    if (/^https?:/i.test(u)) {
+      try {
+        const one = await addSingle(u);
+        return { ...one, message: `That link was a single extension: ${one.message.replace(/^Installed/, 'installed')}` };
+      } catch {
+        /* not an extension either: the repository's own error says more */
+      }
+    }
+    if (res?.error) {
+      // Kept so it loads once the site is reachable; the message says why it didn't now.
+      setState('repos', [...getState().repos, u]);
+      return { ok: false, kind: 'repo', message: `Added, but it didn't load yet: ${res.error}` };
+    }
+    throw new Error('No extensions found at that link');
+  }
+  setState('repos', [...getState().repos, u]);
+  const anime = res.extensions.filter((e) => e.type === 'anime' || e.type === 'multi').length;
+  const manga = res.extensions.length - anime;
+  const parts = [anime && `${anime} anime`, manga && `${manga} manga`].filter(Boolean).join(', ');
+  return { ok: true, kind: 'repo', message: `Added ${res.name}: ${parts || res.extensions.length} extensions` };
 }
 
 function Repos({ data }: { data: RepoResult[] | null }) {
   const repos = useAppState((s) => s.repos);
   const [url, setUrl] = useState('');
-  const add = () => {
-    const u = url.trim();
+  const [busy, setBusy] = useState(false);
+  const [dropping, setDropping] = useState(false);
+  const desktop = window.lumina.platform !== 'android';
+  const add = async (value = url) => {
+    const u = normalizeRepoInput(value);
     if (!u) return;
     if (repos.includes(u)) return toast('That repository is already added');
-    if (!/^(https?:\/\/|[a-zA-Z]:[\\/]|\/|\\\\|builtin:)/.test(u)) return toast('Enter a full link starting with https://, or a folder path', 'error');
-    setState('repos', [...repos, u]);
-    setUrl('');
-    toast('Repository added', 'success');
+    if (!/^(https?:\/\/|file:|[a-zA-Z]:[\\/]|\/|\\\\|builtin:)/.test(u)) return toast('Enter a link (https://…, github.com/…, mihon://add-repo…) or a folder path', 'error');
+    setBusy(true);
+    try {
+      const r = await addFromLink(u);
+      setUrl('');
+      toast(r.message, r.ok ? 'success' : 'error');
+    } catch (e: any) {
+      toast(`Couldn't add it: ${cleanIpcError(e)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
   };
   const remove = (u: string) => setState('repos', repos.filter((r) => r !== u));
+  const pick = async () => {
+    const p = await window.lumina.repos.pickFile?.();
+    if (p) await add(p);
+  };
+  // Drop a .pb (or index.json) file anywhere on the list to add it.
+  const onDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDropping(false);
+    const f = e.dataTransfer.files?.[0];
+    const p = f && window.lumina.repos.pathForFile?.(f);
+    if (p) void add(p);
+    else {
+      const text = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
+      if (text) void add(text.split(/\r?\n/)[0]);
+    }
+  };
   return (
-    <>
+    <div
+      className={cx('repos-pane', dropping && 'dropping')}
+      onDragOver={(e) => {
+        if (!desktop) return;
+        e.preventDefault();
+        setDropping(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node)) setDropping(false);
+      }}
+      onDrop={desktop ? onDrop : undefined}
+    >
+      {dropping && <div className="drop-hint glass strong">Drop a .pb or index.json file to add it as a repository</div>}
       <form
         className="inline-form"
         onSubmit={(e) => {
@@ -279,20 +391,30 @@ function Repos({ data }: { data: RepoResult[] | null }) {
       >
         <input
           className="input glass"
-          placeholder="Repository link: any .json (Lumina or Aniyomi/Mihon), a GitHub repo link, or a local folder"
+          placeholder="Paste any repository or extension link (GitHub, jsDelivr, Gitea, aniyomi://, .apk, .pb…)"
           value={url}
           onChange={(e) => setUrl(e.target.value)}
+          disabled={busy}
         />
-        <button className="btn primary">
-          <IPlus size={16} /> Add
+        <button className="btn primary" disabled={busy || !url.trim()}>
+          {busy ? <Spinner size={16} /> : <IPlus size={16} />} Add
         </button>
+        {desktop && (
+          <button type="button" className="btn glass" onClick={pick} disabled={busy} title="Add a .pb or index.json file from this PC">
+            Choose file…
+          </button>
+        )}
       </form>
       <div className="ext-list">
         {repos.map((u) => {
           const d = data?.find((r) => r.url === u);
           return (
             <div key={u} className={cx('ext-item glass', d?.error && 'has-error')}>
-              {d?.icon ? <img className="ext-icon" src={d.icon} alt="" /> : <div className="ext-icon ph"><IPuzzle size={20} /></div>}
+              {u === BUILTIN ? (
+                <div className="ext-icon src-icon builtin" title="Built-in"><span className="logo-mark" /></div>
+              ) : (
+                <SourceIcon className="ext-icon" name={d && !d.error ? d.name : repoLabel(u)} candidates={repoIconCandidates(u, d?.icon)} />
+              )}
               <div className="ext-body">
                 <div className="ext-name">{d && !d.error ? d.name : repoLabel(u)}</div>
                 <div className="muted small break">
@@ -305,8 +427,8 @@ function Repos({ data }: { data: RepoResult[] | null }) {
                 ) : d?.apk ? (
                   <div className="small muted">
                     {d.extensions.length} Android APK plugins for {d.apk} ·{' '}
-                    {d.apk === 'Aniyomi' && window.lumina.platform !== 'android'
-                      ? 'run through the Aniyomi bridge'
+                    {window.lumina.platform !== 'android'
+                      ? 'run through the extension bridge'
                       : 'listed for reference, they can’t run in Lumina'}{' '}
                     ·{' '}
                     {d.extensions.filter((e) => e.nsfw).length} marked 18+
@@ -339,13 +461,30 @@ function Repos({ data }: { data: RepoResult[] | null }) {
         </button>
       )}
       <div className="help glass small">
-        <b>What links work?</b> Lumina repositories are an <code>index.json</code> that lists JavaScript extensions (see the
-        README for the format). You can also add Aniyomi, Mihon or Tachiyomi repositories (their <code>index.min.json</code>):
-        their plugins are listed with an APK tag and a Download APK button, but they’re Android APKs that only run inside those
-        apps, so Lumina can’t install or play from them. Extensions run in a sandbox, but only add repositories you trust.
-        Lumina hosts no content.
+        <b>What links work?</b> Almost any:
+        <ul>
+          <li>
+            Lumina repositories (an <code>index.json</code> of JavaScript extensions), and Aniyomi, Mihon or Tachiyomi
+            repositories in either index format (<code>index.min.json</code> or the newer <code>index.json</code>).
+          </li>
+          <li>
+            A GitHub, GitLab or Codeberg repository link (any branch or folder), a GitHub <i>releases</i> page, or an app link
+            like <code>mihon://add-repo?url=…</code>.
+          </li>
+          <li>A web page or folder listing that links to an index or to <code>.apk</code> files.</li>
+          <li>
+            A Protocol Buffers file (<code>.pb</code>, <code>.pb.gz</code>, or a Mihon / Aniyomi backup), by link
+            {desktop ? ', from this PC, or dropped here' : ''}. Lumina loads every repository and extension it lists and
+            keeps them up to date from it.
+          </li>
+          <li>A direct link to one <code>.apk</code> or <code>.js</code> file installs that extension.</li>
+        </ul>
+        {window.lumina.platform !== 'android'
+          ? 'APK plugins run on PC through the extension bridge. '
+          : 'APK plugins are listed for reference on Android: they only run in the PC app. '}
+        Only add repositories you trust. Lumina hosts no content.
       </div>
-    </>
+    </div>
   );
 }
 
@@ -421,5 +560,94 @@ function ExtLog({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) {
         </>
       )}
     </Modal>
+  );
+}
+
+/** Adds one extension without a repository: a direct link or a local file (Aniyomi or Mihon .apk, or Lumina .js). */
+function AddExtension({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
+  const [src, setSrc] = useState('');
+  const [busy, setBusy] = useState(false);
+  const desktop = window.lumina.platform !== 'android';
+  const add = async (value = src) => {
+    const v = value.trim();
+    if (!v) return;
+    setBusy(true);
+    try {
+      // A local file is always one extension; a link may also be a whole repository.
+      const local = /^([a-zA-Z]:[\\/]|\/|\\\\)/.test(v);
+      const r = local ? await addSingle(v) : await addFromLink(normalizeRepoInput(v));
+      toast(r.message, r.ok ? 'success' : 'error');
+      if (r.kind === 'extension') onAdded();
+      onClose();
+    } catch (e: any) {
+      toast(`Couldn't add it: ${cleanIpcError(e)}`, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const pick = async () => {
+    const p = await window.lumina.ext.pickFile();
+    if (p) {
+      setSrc(p);
+      await add(p);
+    }
+  };
+  return (
+    <Modal title="Add an extension" onClose={onClose}>
+      <p className="muted small">
+        Paste any link and Lumina works out what it is:
+        {desktop
+          ? ' an Aniyomi or Mihon .apk, a Lumina .js extension, or a whole repository (GitHub, jsDelivr, Gitea, aniyomi://add-repo…). You can also choose a file.'
+          : ' a Lumina .js extension or a whole repository.'}{' '}
+        A plain website link won't work: Lumina needs an extension that knows how that site lists episodes and finds its
+        videos.
+      </p>
+      <form
+        className="inline-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void add();
+        }}
+      >
+        <input
+          className="input glass"
+          autoFocus
+          placeholder="Extension or repository link"
+          value={src}
+          onChange={(e) => setSrc(e.target.value)}
+          disabled={busy}
+        />
+        <button className="btn primary" disabled={busy || !src.trim()}>
+          {busy ? <Spinner size={16} /> : <IPlus size={16} />} Add
+        </button>
+      </form>
+      {desktop && (
+        <button className="btn glass" onClick={pick} disabled={busy}>
+          Choose a file…
+        </button>
+      )}
+      <p className="muted small">Only add extensions you trust: they run with full network access.</p>
+    </Modal>
+  );
+}
+
+/** Renders a long extension list in batches as you scroll, so big repositories stay quick. */
+function LazyList({ items, render }: { items: ExtMeta[]; render: (e: ExtMeta) => ReactNode }) {
+  const [limit, setLimit] = useState(60);
+  const sentinel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = sentinel.current;
+    if (!el) return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((x) => x.isIntersecting)) setLimit((n) => n + 60);
+    }, { rootMargin: '600px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [limit >= items.length]);
+  return (
+    <>
+      <div className="ext-list">{items.slice(0, limit).map(render)}</div>
+      {limit < items.length && <div ref={sentinel} className="muted pad small">Loading more… ({items.length - limit} left)</div>}
+    </>
   );
 }

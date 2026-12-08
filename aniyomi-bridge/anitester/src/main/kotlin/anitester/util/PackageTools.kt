@@ -30,6 +30,10 @@ object PackageTools {
 
     const val EXTENSION_FEATURE = "tachiyomi.animeextension"
     const val METADATA_SOURCE_CLASS = "tachiyomi.animeextension.class"
+
+    // Mihon / Tachiyomi manga extensions
+    const val MANGA_EXTENSION_FEATURE = "tachiyomi.extension"
+    const val MANGA_METADATA_SOURCE_CLASS = "tachiyomi.extension.class"
     const val LIB_VERSION_MIN = 12
     const val LIB_VERSION_MAX = 14
 

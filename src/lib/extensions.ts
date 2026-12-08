@@ -111,9 +111,80 @@ function toPage(r: unknown): ExtPage {
   return { items: Array.isArray(o.items) ? o.items : [], hasNextPage: !!o.hasNextPage };
 }
 
-export const searchSourcePage = async (id: string, query: string, page = 1, filters: Record<string, unknown> = {}) =>
-  toPage(await callExt(id, 'search', [query, page, filters]));
-export const searchSource = async (id: string, query: string) => (await searchSourcePage(id, query)).items;
+/** One slow or broken site shouldn't hold up a search across many sources. */
+const SEARCH_TIMEOUT_MS = 15_000;
+
+/**
+ * Sites that are down (no DNS, 5xx, Cloudflare block, too slow) are remembered for 10 minutes, and searches on
+ * them fail at once instead of making every search wait for the same dead site again.
+ */
+const DOWN_MS = 10 * 60_000;
+const downUntil = new Map<string, { until: number; why: string }>();
+const DOWN_ERROR = /no such host|enotfound|eai_again|econnrefused|econnreset|etimedout|http error 5\d\d|\b5(?:02|03|04|20|21|22|23|24|30)\b|blocking lumina|took too long|timed out|the check took/i;
+export function sourceDown(id: string): string | null {
+  const d = downUntil.get(id);
+  if (!d) return null;
+  if (Date.now() > d.until) return (downUntil.delete(id), null);
+  return d.why;
+}
+/** Forget that a source was down (the user pressed Retry). */
+export function clearSourceDown(id: string) {
+  downUntil.delete(id);
+  for (const k of [...searchPageCache.keys()]) if (k.startsWith(id + '\u0000')) searchPageCache.delete(k);
+}
+const withTimeout = <T,>(p: Promise<T>, ms: number, what: string) =>
+  Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error(`${what} took too long (over ${ms / 1000} s)`)), ms))]);
+// First pages of plain searches are cached briefly, so searching again (or from another page) is instant.
+const searchPageCache = new Map<string, { at: number; p: Promise<ExtPage> }>();
+export function searchSourcePage(id: string, query: string, page = 1, filters: Record<string, unknown> = {}): Promise<ExtPage> {
+  const plain = page === 1 && !Object.keys(filters).length;
+  const key = `${id}\u0000${query.trim().toLowerCase()}`;
+  const hit = plain ? searchPageCache.get(key) : undefined;
+  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
+  const down = sourceDown(id);
+  if (down) return Promise.reject(new Error(`Skipped: this site was down a moment ago (${down}). Retry to check again.`));
+  const p = withTimeout(callExt(id, 'search', [query, page, filters]), SEARCH_TIMEOUT_MS, 'The search')
+    .then(toPage)
+    .catch((e: Error) => {
+      if (DOWN_ERROR.test(e.message)) downUntil.set(id, { until: Date.now() + DOWN_MS, why: e.message.slice(0, 90) });
+      throw e;
+    });
+  if (plain) {
+    searchPageCache.set(key, { at: Date.now(), p });
+    p.catch(() => searchPageCache.delete(key));
+  }
+  return p;
+}
+
+/**
+ * Loads installed extensions in the background shortly after start, so the first search on each one doesn't
+ * wait for it to load (Android APK extensions are converted and started on first use). Two at a time, no network.
+ */
+export function warmExtensions() {
+  const s = getState();
+  const list = Object.values(s.installed).filter((e) => !s.disabledExts.includes(e.id));
+  let i = 0;
+  const next = (): Promise<void> | void => {
+    const e = list[i++];
+    if (!e) return;
+    return callExt(e.id, 'getFilters', []).catch(() => {}).then(next);
+  };
+  setTimeout(() => {
+    void next();
+    void next();
+  }, 5000);
+}
+// Searches are cached for 10 minutes, so the manual finder and a second visit reuse the automatic search.
+const searchCache = new Map<string, { at: number; p: Promise<ExtSearchItem[]> }>();
+export function searchSource(id: string, query: string): Promise<ExtSearchItem[]> {
+  const key = id + '\u0000' + query.trim().toLowerCase();
+  const hit = searchCache.get(key);
+  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
+  const p = searchSourcePage(id, query).then((r) => r.items ?? []);
+  p.catch(() => searchCache.delete(key));
+  searchCache.set(key, { at: Date.now(), p });
+  return p;
+}
 export const popularPage = async (id: string, page = 1) => toPage(await callExt(id, 'getPopular', [page]));
 export const latestPage = async (id: string, page = 1) => toPage(await callExt(id, 'getLatest', [page]));
 export const sourceFilters = (id: string) => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]);
@@ -121,7 +192,18 @@ export const sourceDetails = (id: string, itemId: string) => callExt<ExtDetails>
 export const sourceEpisodes = (id: string, itemId: string, audio?: Audio) =>
   callExt<ExtEpisode[]>(id, 'getEpisodes', [itemId], audio);
 export const sourceChapters = (id: string, itemId: string) => callExt<ExtChapter[]>(id, 'getChapters', [itemId]);
-export const sourcePages = (id: string, chapterId: string) => callExt<ExtPageImage[]>(id, 'getPages', [chapterId]);
+// Page lists are cached so the next chapter can be fetched while you read the current one.
+const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
+export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
+  const key = `${id}\u0000${chapterId}`;
+  const hit = pageCache.get(key);
+  if (hit && Date.now() - hit.at < 15 * 60_000) return hit.p;
+  const p = callExt<ExtPageImage[]>(id, 'getPages', [chapterId]);
+  pageCache.set(key, { at: Date.now(), p });
+  p.catch(() => pageCache.delete(key));
+  if (pageCache.size > 40) pageCache.delete(pageCache.keys().next().value!);
+  return p;
+}
 
 /** Which optional methods an installed extension implements (cached). */
 const methodCache = new Map<string, Promise<string[]>>();
@@ -164,9 +246,18 @@ export function usableExtensions(installed: Record<string, ExtMeta>, showAdult: 
 }
 
 /** URL the player / reader can load: goes through the local proxy, which adds headers and CORS. */
+const headerKeys = new Map<string, Promise<string>>();
 export async function playableUrl(url: string, headers?: Record<string, string>) {
   if (!/^https?:\/\//.test(url)) return url;
-  const key = await window.lumina.net.register(headers ?? {});
+  // One IPC round trip per distinct header set, not per page image.
+  const hk = JSON.stringify(headers ?? {});
+  let kp = headerKeys.get(hk);
+  if (!kp) {
+    kp = window.lumina.net.register(headers ?? {});
+    headerKeys.set(hk, kp);
+    kp.catch(() => headerKeys.delete(hk));
+  }
+  const key = await kp;
   return `${window.lumina.proxyBase}?k=${key}&u=${encodeURIComponent(url)}`;
 }
 
@@ -181,17 +272,95 @@ export function sortStreams(streams: ExtStream[], audio: Audio): ExtStream[] {
   });
 }
 
-export const normalizeTitle = (t: string) =>
-  t
-    .toLowerCase()
-    .replace(/\b(season|the|tv|dub|sub)\b/g, '')
-    .replace(/[^a-z0-9]+/g, '');
+const ORD: Record<string, string> = { first: '1', second: '2', third: '3', fourth: '4', fifth: '5', sixth: '6', seventh: '7', eighth: '8', ninth: '9', tenth: '10' };
+const ROMAN: Record<string, string> = { ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
 
-export function autoMatch(results: ExtSearchItem[], media: Media): ExtSearchItem | undefined {
-  const names = [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])]
-    .filter(Boolean)
-    .map((t) => normalizeTitle(t!));
-  return results.find((r) => names.includes(normalizeTitle(r.title)));
+/** Lower-case words with seasons written one way: "2nd Season", "Season 2", "Second Season", "S2", "II" → "s2". */
+function words(t: string) {
+  let s = t.toLowerCase().replace(/&/g, ' and ').replace(/['’`]/g, '');
+  s = s.replace(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b/g, (w) => ORD[w]);
+  s = s.replace(/\b(\d+)(st|nd|rd|th)\b/g, '$1');
+  s = s.replace(/[^a-z0-9]+/g, ' ');
+  s = s.replace(/\b(season|part|cour) (\d+)\b/g, 's$2').replace(/\b(\d+) (season|cour|part)\b/g, 's$1').replace(/\bs (\d+)\b/g, 's$1');
+  s = s.replace(/\b(ii|iii|iv|vi)\b/g, (w) => 's' + ROMAN[w]);
+  return s.replace(/\b(the|tv|season|uncensored)\b/g, ' ').split(' ').filter(Boolean);
+}
+
+const isDub = (t: string) => /[([]\s*(eng(lish)?\s*)?dub(bed)?\s*[)\]]|\bdub(bed)?\b/i.test(t);
+const stripAudio = (t: string) => t.replace(/[([]\s*(eng(lish)?\s*)?(dub(bed)?|sub(bed)?)\s*[)\]]/gi, ' ').replace(/\b(english )?(dub(bed)?|sub(bed)?)\b/gi, ' ');
+
+export const normalizeTitle = (t: string) => words(stripAudio(t)).join('').replace(/^s1$|s1$/, '');
+
+/** How alike two titles are, 0..1. Season numbers must agree. */
+function similarity(a: string, b: string) {
+  const wa = words(stripAudio(a));
+  const wb = words(stripAudio(b));
+  const sa = wa.filter((w) => /^s\d+$/.test(w) && w !== 's1');
+  const sb = wb.filter((w) => /^s\d+$/.test(w) && w !== 's1');
+  if (sa.join() !== sb.join()) return 0;
+  const ja = wa.filter((w) => w !== 's1').join('');
+  const jb = wb.filter((w) => w !== 's1').join('');
+  if (ja === jb) return 1;
+  const A = new Set(wa.filter((w) => w !== 's1'));
+  const B = new Set(wb.filter((w) => w !== 's1'));
+  let common = 0;
+  for (const w of A) if (B.has(w)) common++;
+  return (2 * common) / (A.size + B.size || 1) * 0.9;
+}
+
+/** A title reduced to letters and digits in any script, for exact native-title matches. */
+const nativeKey = (t: string) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+
+/**
+ * How well a manga source fits the language switch (lower is better).
+ * English: English sources, then multi-language ones. Original: sources in the title's own language first.
+ */
+export function langRank(e: Pick<ExtMeta, 'lang'>, mode: 'original' | 'english', country?: string | null): number {
+  const l = (e.lang || '').toLowerCase();
+  const multi = l === 'all' || l === 'multi' || l === '';
+  if (mode === 'english') return l === 'en' ? 0 : multi ? 1 : 2;
+  const own = country === 'KR' ? ['ko'] : country === 'CN' || country === 'TW' ? ['zh', 'zh-hans', 'zh-hant', 'zh-tw', 'zh-cn'] : ['ja'];
+  return own.includes(l) ? 0 : multi ? 1 : l === 'en' ? 3 : 2;
+}
+
+/** Every result scored against the show (0..1+), best first. */
+export function rankMatches(results: ExtSearchItem[], media: Media, audio?: Audio): { item: ExtSearchItem; score: number }[] {
+  const names = [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter(
+    (t): t is string => !!t,
+  );
+  const native = media.title.native ? nativeKey(media.title.native) : '';
+  const year = media.seasonYear ?? undefined;
+  const out: { item: ExtSearchItem; score: number }[] = [];
+  for (const r of results) {
+    let s = Math.max(0, ...names.map((n) => similarity(n, r.title)));
+    // Raw (original-language) sources list titles in Japanese/Korean/Chinese script.
+    if (native && nativeKey(r.title) === native) s = Math.max(s, 1);
+    if (s <= 0) continue;
+    // Prefer the version matching the audio setting (sub by default) when a site lists sub and dub separately.
+    if (isDub(r.title) === (audio === 'dub')) s += 0.02;
+    // Same year as AniList: a small nudge between remakes / same-name shows.
+    if (year && r.year) s += r.year === year ? 0.03 : -0.03;
+    out.push({ item: r, score: s });
+  }
+  return out.sort((x, y) => y.score - x.score);
+}
+
+/** Best result for this show, or undefined if nothing is close enough to pick without asking. */
+export function autoMatch(results: ExtSearchItem[], media: Media, audio?: Audio): ExtSearchItem | undefined {
+  const top = rankMatches(results, media, audio)[0];
+  return top && top.score >= 0.85 ? top.item : undefined;
+}
+
+/** Search queries to try in turn for a show: English, romaji, then a couple of synonyms. */
+export function searchQueries(media: Media): string[] {
+  const out: string[] = [];
+  for (const t of [media.title.english, media.title.romaji, ...(media.synonyms ?? []).slice(0, 2)]) {
+    const q = t?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (q && !out.some((o) => o.toLowerCase() === q.toLowerCase())) out.push(q);
+  }
+  // Last: the native title, for raw sources that only know it in Japanese/Korean/Chinese.
+  if (media.type === 'MANGA' && media.title.native && !out.includes(media.title.native)) out.push(media.title.native);
+  return out;
 }
 
 export function compareVersions(a: string, b: string) {

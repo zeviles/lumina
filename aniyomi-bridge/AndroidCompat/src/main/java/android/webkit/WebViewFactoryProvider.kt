@@ -31,4 +31,14 @@ interface WebViewFactoryProvider {
     val page: Page
 
     var webViewClient: WebViewClient
+
+    // Lumina: the page now showing, and controls a backend may implement.
+    val url: String? get() = null
+    val title: String? get() = null
+
+    fun reload() {}
+
+    fun stopLoading() = destroy()
+
+    fun removeJavascriptInterface(name: String) {}
 }

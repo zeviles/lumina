@@ -23,6 +23,7 @@ import eu.kanade.tachiyomi.animesource.AnimeSourceFactory
 import eu.kanade.tachiyomi.animesource.model.AnimeFilter
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
+import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -50,6 +51,7 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.io.PrintStream
 import java.net.URI
+import java.net.URLClassLoader
 import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -58,7 +60,17 @@ import java.util.concurrent.ConcurrentHashMap
 private lateinit var out: PrintStream
 private val outLock = Any()
 
-private class Loaded(val stamp: Long, val pkg: String, val sources: List<AnimeHttpSource>)
+/** A loaded APK: Aniyomi (anime sources) or Mihon/Tachiyomi (manga sources). */
+private class Loaded(
+    val stamp: Long,
+    val pkg: String,
+    val version: String,
+    val anime: List<AnimeHttpSource>,
+    val manga: List<eu.kanade.tachiyomi.source.online.HttpSource>,
+    val loader: URLClassLoader,
+) {
+    val isManga get() = manga.isNotEmpty()
+}
 
 private val loaded = ConcurrentHashMap<String, Loaded>()
 private val loadLock = Mutex()
@@ -66,12 +78,28 @@ private val loadLock = Mutex()
 /** Titles and episode names seen so far, so ids can stay plain URLs. */
 private val animeTitles = ConcurrentHashMap<String, String>()
 private val episodeNames = ConcurrentHashMap<String, String>()
+private val fetchTypes = ConcurrentHashMap<String, FetchType>()
+private val bannerOf = ConcurrentHashMap<String, String>()
 
-fun main() {
+fun main(args: Array<String>) {
+    if (args.firstOrNull() == "patchstubs") {
+        StubPatcher.run(java.io.File(args[1]), java.io.File(args[2]))
+        return
+    }
+    if (args.firstOrNull() == "linkcheck") {
+        AndroidStubs.install()
+        initApplication()
+        LinkCheck.run(java.io.File(args[1]), java.io.File(args[2]))
+        System.exit(0)
+    }
     // Keep stdout for protocol replies only.
     out = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
     System.setOut(System.err)
+    AndroidStubs.install() // before anything loads android.view.View
     initApplication()
+    Host.send = ::reply
+    // WebViews run in hidden Lumina windows (see HostWebView).
+    android.webkit.WebViewBackend.factory = { HostWebView(it) }
     reply(
         buildJsonObject {
             put("id", 0)
@@ -85,6 +113,15 @@ fun main() {
         while (true) {
             val line = reader.readLine() ?: break
             if (line.isBlank()) continue
+            // Lumina answering one of our own requests (see Host).
+            if (line.startsWith("{\"host\"")) {
+                runCatching { Host.answer(Json.parseToJsonElement(line).jsonObject) }
+                continue
+            }
+            if (line.startsWith("{\"wv\"")) {
+                launch { runCatching { HostWebView.dispatch(Json.parseToJsonElement(line).jsonObject, ::reply) } }
+                continue
+            }
             launch { handle(line) }
         }
     }
@@ -101,12 +138,14 @@ private suspend fun handle(line: String) {
         val req = Json.parseToJsonElement(line).jsonObject
         id = req["id"] ?: JsonNull
         val apk = req.str("apk") ?: error("Missing apk path")
-        val result: JsonElement = withTimeout(90_000) {
+        val result: JsonElement = // Lumina keeps the real deadline (it pauses it while a Cloudflare window is open).
+        withTimeout(600_000) {
             when (req.str("op")) {
                 "info" -> info(apk)
                 "call" -> call(apk, req.str("lang"), req.str("method") ?: "", req["args"]?.jsonArray ?: JsonArray(emptyList()))
                 "unload" -> {
-                    loaded.remove(apk)
+                    // Closing the loader releases the jar file, so Windows lets Lumina replace or delete it.
+                    loaded.remove(apk)?.loader?.close()
                     JsonNull
                 }
                 else -> error("Unknown op ${req.str("op")}")
@@ -120,7 +159,11 @@ private suspend fun handle(line: String) {
             },
         )
     } catch (t: Throwable) {
-        val cause = generateSequence(t) { it.cause }.last()
+        System.err.println("[bridge] request failed: ${line.take(200)}")
+        t.printStackTrace()
+        // The innermost cause, skipping RxJava's "OnError while emitting onNext value" note, which it
+        // appends as the last cause and which hides the real error.
+        val cause = generateSequence(t) { it.cause }.filterNot { it is rx.exceptions.OnErrorThrowable.OnNextValue }.last()
         val msg = (cause.message ?: cause.javaClass.simpleName).take(500)
         reply(
             buildJsonObject {
@@ -142,39 +185,77 @@ private suspend fun load(apkPath: String): Loaded {
     loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return it }
     return loadLock.withLock {
         loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return@withLock it }
+        loaded.remove(apkPath)?.loader?.close() // the APK changed: drop the old copy
         val info = PackageTools.getPackageInfo(apk.absolutePath)
-        if (info.reqFeatures.orEmpty().none { it.name == PackageTools.EXTENSION_FEATURE }) {
-            error("This APK is not an Aniyomi anime extension")
+        val features = info.reqFeatures.orEmpty().map { it.name }
+        val isManga = PackageTools.MANGA_EXTENSION_FEATURE in features && PackageTools.EXTENSION_FEATURE !in features
+        if (!isManga && PackageTools.EXTENSION_FEATURE !in features) {
+            error("This APK is not an Aniyomi or Mihon extension")
         }
-        val className = info.packageName + info.applicationInfo.metaData.getString(PackageTools.METADATA_SOURCE_CLASS)
-        // Converted jars are cached next to the APK and rebuilt when the APK changes.
-        val jar = File(apk.parentFile, "${apk.nameWithoutExtension}.jar")
+        val classKey = if (isManga) PackageTools.MANGA_METADATA_SOURCE_CLASS else PackageTools.METADATA_SOURCE_CLASS
+        val className = info.applicationInfo.metaData.getString(classKey) ?: error("The APK names no source class")
+        // Converted jars are cached next to the APK and rebuilt when the APK changes. The ".v2" marks
+        // jars that have stack-map frames (Frames.kt); older caches are ignored and rebuilt.
+        val jar = File(apk.parentFile, "${apk.nameWithoutExtension}.v7.jar")
         if (!jar.isFile || jar.lastModified() < apk.lastModified()) {
+            File(apk.parentFile, "${apk.nameWithoutExtension}.jar").delete()
+            File(apk.parentFile, "${apk.nameWithoutExtension}.v2.jar").delete()
+            File(apk.parentFile, "${apk.nameWithoutExtension}.v3.jar").delete()
+            File(apk.parentFile, "${apk.nameWithoutExtension}.v4.jar").delete()
+            File(apk.parentFile, "${apk.nameWithoutExtension}.v5.jar").delete()
+            File(apk.parentFile, "${apk.nameWithoutExtension}.v6.jar").delete()
             val tmp = File(apk.parentFile, "${apk.nameWithoutExtension}.jar.tmp").also { it.delete() }
             PackageTools.dex2jar(apk, tmp)
             copyAssets(apk, tmp)
+            addFrames(tmp, apk)
             Files.move(tmp.toPath(), jar.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
-        val sources = when (val inst = PackageTools.loadExtensionSources(jar, className)) {
-            is AnimeSourceFactory -> inst.createSources()
-            is AnimeSource -> listOf(inst)
-            else -> error("Unknown source class ${inst.javaClass.name}")
-        }.filterIsInstance<AnimeHttpSource>()
-        if (sources.isEmpty()) error("The extension has no online sources")
-        Loaded(apk.lastModified(), info.packageName, sources).also { loaded[apkPath] = it }
+        val loader = URLClassLoader(arrayOf(jar.toURI().toURL()), Loaded::class.java.classLoader)
+        // Mihon extensions may list several classes separated by ";".
+        val classNames = className.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+            .map { if (it.startsWith(".")) info.packageName + it else it }
+        val instances = try {
+            classNames.flatMap { name ->
+                when (val inst = Class.forName(name, false, loader).getDeclaredConstructor().newInstance()) {
+                    is AnimeSourceFactory -> inst.createSources()
+                    is AnimeSource -> listOf(inst)
+                    is eu.kanade.tachiyomi.source.SourceFactory -> inst.createSources()
+                    is eu.kanade.tachiyomi.source.Source -> listOf(inst)
+                    else -> error("Unknown source class ${inst.javaClass.name}")
+                }
+            }
+        } catch (t: Throwable) {
+            loader.close()
+            throw t
+        }
+        val anime = instances.filterIsInstance<AnimeHttpSource>()
+        val manga = instances.filterIsInstance<eu.kanade.tachiyomi.source.online.HttpSource>()
+        if (anime.isEmpty() && manga.isEmpty()) {
+            loader.close()
+            error("The extension has no online sources")
+        }
+        Loaded(apk.lastModified(), info.packageName, info.versionName ?: "1.0", anime, manga, loader).also { loaded[apkPath] = it }
     }
 }
 
-private fun copyAssets(apk: File, jar: File) {
+/**
+ * Copies the APK's non-code files into the converted jar: assets/ (read with getResourceAsStream("/assets/…"))
+ * and the Java resources libraries keep at the root (Rhino's messages, ServiceLoader files…). Android-only
+ * files and the APK's signature files (which would make the JVM reject the unsigned jar) stay out.
+ */
+internal fun copyAssets(apk: File, jar: File) {
+    val skip = Regex("""^(classesd*.dex|AndroidManifest.xml|resources.arsc|res/.*|lib/.*|kotlin/.*.kotlin_builtins|META-INF/(MANIFEST.MF|.*.(SF|RSA|DSA|EC))|.*.class)$""", RegexOption.IGNORE_CASE)
     runCatching {
         FileSystems.newFileSystem(URI("jar:${apk.toURI()}!/"), emptyMap<String, String>()).use { apkFs ->
-            val assets = apkFs.getPath("assets")
-            if (!Files.exists(assets)) return
             FileSystems.newFileSystem(URI("jar:${jar.toURI()}!/"), emptyMap<String, String>()).use { jarFs ->
-                Files.walk(assets).forEach { f ->
+                Files.walk(apkFs.getPath("/")).forEach { f ->
+                    val name = f.toString().removePrefix("/")
+                    if (name.isEmpty() || Files.isDirectory(f) || skip.matches(name)) return@forEach
                     runCatching {
-                        val dest = jarFs.getPath("/").resolve(f.toString())
-                        if (Files.isDirectory(f)) Files.createDirectories(dest) else Files.copy(f, dest, StandardCopyOption.REPLACE_EXISTING)
+                        val dest = jarFs.getPath("/").resolve(name)
+                        if (Files.exists(dest)) return@runCatching // never replace converted code
+                        dest.parent?.let { Files.createDirectories(it) }
+                        Files.copy(f, dest)
                     }
                 }
             }
@@ -183,26 +264,32 @@ private fun copyAssets(apk: File, jar: File) {
 }
 
 /** Picks the source for a language: exact match, then "all", then English, then the first. */
-private fun pick(l: Loaded, lang: String?): AnimeHttpSource =
-    l.sources.firstOrNull { it.lang == lang }
-        ?: l.sources.firstOrNull { it.lang == "all" }
-        ?: l.sources.firstOrNull { it.lang == "en" }
-        ?: l.sources.first()
+private fun <S> pickBy(list: List<S>, lang: String?, langOf: (S) -> String): S =
+    list.firstOrNull { langOf(it) == lang }
+        ?: list.firstOrNull { langOf(it) == "all" }
+        ?: list.firstOrNull { langOf(it) == "en" }
+        ?: list.first()
+
+private fun pick(l: Loaded, lang: String?): AnimeHttpSource = pickBy(l.anime, lang) { it.lang }
 
 private suspend fun info(apk: String): JsonElement {
     val l = load(apk)
     return buildJsonObject {
         put("pkg", l.pkg)
+        put("version", l.version)
+        put("type", if (l.isManga) "manga" else "anime")
         put(
             "sources",
             buildJsonArray {
-                l.sources.forEach { s ->
+                val all = l.anime.map { listOf(it.id.toString(), it.name, it.lang, it.baseUrl) } +
+                    l.manga.map { listOf(it.id.toString(), it.name, it.lang, it.baseUrl) }
+                all.forEach { (id, name, lang, baseUrl) ->
                     add(
                         buildJsonObject {
-                            put("id", s.id.toString())
-                            put("name", s.name)
-                            put("lang", s.lang)
-                            put("baseUrl", s.baseUrl)
+                            put("id", id)
+                            put("name", name)
+                            put("lang", lang)
+                            put("baseUrl", baseUrl)
                         },
                     )
                 }
@@ -214,7 +301,9 @@ private suspend fun info(apk: String): JsonElement {
 // ───────────────────────── Calls ─────────────────────────
 
 private suspend fun call(apk: String, lang: String?, method: String, args: JsonArray): JsonElement {
-    val src = pick(load(apk), lang)
+    val l = load(apk)
+    if (l.isManga) return mangaCall(pickBy(l.manga, lang) { it.lang }, method, args)
+    val src = pick(l, lang)
     fun arg(i: Int) = args.getOrNull(i)
     fun argStr(i: Int) = (arg(i) as? JsonPrimitive)?.contentOrNull ?: ""
     fun argInt(i: Int) = (arg(i) as? JsonPrimitive)?.intOrNull ?: 1
@@ -231,7 +320,7 @@ private suspend fun call(apk: String, lang: String?, method: String, args: JsonA
         }
         "getFilters" -> describeFilters(src.getFilterList())
         "getDetails" -> details(argStr(0), src.getAnimeDetails(anime(argStr(0))))
-        "getEpisodes" -> episodes(src.getEpisodeList(anime(argStr(0))))
+        "getEpisodes" -> episodes(episodeList(src, argStr(0)))
         "getStreams" -> streams(src, argStr(0))
         else -> error("Aniyomi extensions don't implement $method()")
     }
@@ -248,6 +337,7 @@ private fun page(p: AnimesPage) = buildJsonObject {
         buildJsonArray {
             p.animes.forEach { a ->
                 animeTitles[a.url] = a.title
+                fetchTypes[a.url] = a.fetch_type
                 add(
                     buildJsonObject {
                         put("id", a.url)
@@ -272,10 +362,13 @@ private val STATUS = mapOf(
 private fun details(id: String, a: SAnime): JsonObject {
     val title = runCatching { a.title }.getOrNull()?.takeIf { it.isNotBlank() } ?: animeTitles[id] ?: ""
     if (title.isNotBlank()) animeTitles[id] = title
+    fetchTypes[id] = a.fetch_type
+    a.background_url?.takeIf { it.isNotBlank() }?.let { bannerOf[id] = it }
     return buildJsonObject {
         put("id", id)
         put("title", title)
         runCatching { a.thumbnail_url }.getOrNull()?.let { put("cover", it) }
+        bannerOf[id]?.let { put("banner", it) }
         a.description?.let { put("description", it) }
         val people = listOfNotNull(a.author, a.artist).flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (people.isNotEmpty()) put("studios", JsonArray(people.map(::JsonPrimitive)))
@@ -284,9 +377,25 @@ private fun details(id: String, a: SAnime): JsonObject {
     }
 }
 
-private fun episodes(list: List<SEpisode>) = buildJsonArray {
-    // Aniyomi lists newest first; Lumina expects ascending order.
-    list.reversed().forEachIndexed { i, e ->
+private data class SeasonEpisode(val ep: SEpisode, val season: Int?)
+
+/**
+ * Episodes of an anime. lib 16 entries can list seasons (sub-entries) instead: those are flattened
+ * into one list, each episode tagged with its season number, since Lumina has no season level.
+ */
+private suspend fun episodeList(src: AnimeHttpSource, url: String): List<SeasonEpisode> {
+    val a = anime(url)
+    val seasons = if (fetchTypes[url] == FetchType.Seasons) runCatching { src.getSeasonList(a) }.getOrNull() else null
+    if (seasons.isNullOrEmpty()) return src.getEpisodeList(a).reversed().map { SeasonEpisode(it, null) }
+    return seasons.take(30).flatMapIndexed { i, s ->
+        val n = if (s.season_number > 0) s.season_number.toInt() else i + 1
+        runCatching { src.getEpisodeList(s) }.getOrDefault(emptyList()).reversed().map { SeasonEpisode(it, n) }
+    }
+}
+
+private fun episodes(list: List<SeasonEpisode>) = buildJsonArray {
+    // Aniyomi lists newest first; episodeList() already reversed it to ascending order.
+    list.forEachIndexed { i, (e, season) ->
         episodeNames[e.url] = e.name
         add(
             buildJsonObject {
@@ -294,6 +403,10 @@ private fun episodes(list: List<SEpisode>) = buildJsonArray {
                 put("number", if (e.episode_number > 0f) e.episode_number.toDouble() else (i + 1).toDouble())
                 put("title", e.name)
                 if (e.date_upload > 0) put("date", e.date_upload)
+                season?.let { put("season", it) }
+                e.preview_url?.takeIf { it.isNotBlank() }?.let { put("thumbnail", it) }
+                e.summary?.takeIf { it.isNotBlank() }?.let { put("summary", it) }
+                if (e.fillermark) put("filler", true)
             },
         )
     }
@@ -306,7 +419,19 @@ private fun isUnsupported(t: Throwable) = generateSequence(t) { it.cause }.any {
  * directly. Try hosters first and fall back. Hosters that fail are skipped so one dead server
  * doesn't hide the others.
  */
+/** True when the extension's own classes override [name] (any signature) instead of inheriting ours. */
+private fun overrides(src: AnimeHttpSource, vararg names: String): Boolean {
+    var c: Class<*>? = src.javaClass
+    while (c != null && c != AnimeHttpSource::class.java) {
+        if (c.declaredMethods.any { it.name in names }) return true
+        c = c.superclass
+    }
+    return false
+}
+
 private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
+    // Only extensions that implement the hoster API use it; the rest resolve videos per episode.
+    if (!overrides(src, "getHosterList", "hosterListParse", "hosterListRequest")) return src.getVideoList(ep)
     val hosters = try {
         src.getHosterList(ep)
     } catch (t: Throwable) {

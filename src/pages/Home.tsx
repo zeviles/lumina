@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { cleanDescription, fetchHome, fetchLibrary, formatLabel, isManga, titleOf, unitCount, visible, type LibraryEntry, type Media } from '../lib/anilist';
+import { cleanDescription, fetchHome, fetchLibrary, formatLabel, isManga, peekHome, titleOf, unitCount, visible, type LibraryEntry, type Media } from '../lib/anilist';
 import { AnimeCard } from '../components/AnimeCard';
 import { Row } from '../components/Row';
-import { ErrorBox, Segmented, Spinner } from '../components/ui';
+import { ErrorBox, Segmented, SkeletonHome } from '../components/ui';
 import { IPlay, IStar } from '../components/icons';
 import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { cap } from '../lib/util';
+import { continueList, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
 
@@ -17,17 +18,58 @@ export function Home() {
   useAppState((s) => s.settings.blockedTags);
   const [data, setData] = useState<HomeData | null>(null);
   const [current, setCurrent] = useState<LibraryEntry[]>([]);
+  const [cont, setCont] = useState<ContinueItem[]>([]);
+  const [recs, setRecs] = useState<Recommendations | null>(null);
+  const history = useAppState((s) => s.history);
   const [error, setError] = useState('');
 
   const load = useCallback(() => {
+    let alive = true;
     setError('');
-    setData(null);
-    fetchHome(kind).then(setData, (e) => setError(e.message));
-    if (auth) fetchLibrary(kind, 'CURRENT').then(setCurrent, () => setCurrent([]));
+    // Show the lists from last time right away; the fresh ones replace them when they arrive.
+    const stale = peekHome(kind);
+    setData(stale);
+    fetchHome(kind).then(
+      (d) => alive && setData(d),
+      (e) => alive && !stale && setError(e.message),
+    );
+    if (auth) fetchLibrary(kind, 'CURRENT').then((c) => alive && setCurrent(c), () => alive && setCurrent([]));
     else setCurrent([]);
+    // Warm up the other tab so switching to it is instant.
+    const other: MediaKind = kind === 'anime' ? 'manga' : 'anime';
+    const warm = window.setTimeout(() => {
+      fetchHome(other).catch(() => {});
+      if (auth) fetchLibrary(other, 'CURRENT').catch(() => {});
+    }, 2500);
+    return () => {
+      alive = false;
+      clearTimeout(warm);
+    };
   }, [auth, showAdult, kind]);
 
   useEffect(load, [load]);
+
+  // Continue watching/reading: AniList's current list + whatever you opened in Lumina.
+  useEffect(() => {
+    let alive = true;
+    continueList(kind, current).then((c) => alive && setCont(c), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [kind, current, history]);
+
+  // Recommended for you: rebuilt in the background whenever your history or list changes.
+  useEffect(() => {
+    let alive = true;
+    setRecs(peekRecommendations(kind));
+    const t = window.setTimeout(() => {
+      recommendFor(kind).then((r) => alive && setRecs(r), () => {});
+    }, 600);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [kind, auth, showAdult, history.length, history[0]?.mediaId]);
 
   const switcher = (
     <div className="kind-switch">
@@ -42,19 +84,26 @@ export function Home() {
     </div>
   );
   if (error) return <div className="page home">{switcher}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
-  if (!data) return <div className="page home">{switcher}<div className="center-fill"><Spinner /></div></div>;
+  if (!data) return <div className="page home">{switcher}<SkeletonHome /></div>;
 
   const heroes = data.trending.media.filter((m) => m.bannerImage && visible(m)).slice(0, 6);
-  const watching = current.filter((e) => visible(e.media));
+  const forYou = (recs?.media ?? []).filter(visible);
 
   return (
     <div className="page home">
       {switcher}
       {heroes.length > 0 && <Hero items={heroes} />}
-      {watching.length > 0 && (
+      {cont.length > 0 && (
         <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
-          {watching.map((e) => (
-            <AnimeCard key={e.id} media={e.media} progress={e.progress} />
+          {cont.map((c) => (
+            <AnimeCard key={c.media.id} media={c.media} progress={c.progress} />
+          ))}
+        </Row>
+      )}
+      {forYou.length > 0 && (
+        <Row title="Recommended for you" subtitle={recs?.because.length ? `Because you ${kind === 'manga' ? 'read' : 'watched'} ${recs.because.join(', ')}` : undefined}>
+          {forYou.map((m) => (
+            <AnimeCard key={m.id} media={m} />
           ))}
         </Row>
       )}

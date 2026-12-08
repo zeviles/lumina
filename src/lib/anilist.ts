@@ -1,4 +1,4 @@
-import { getState, setState, type AniUser, type MediaKind, type PendingMutation, type TitleLang } from '../state';
+import { aniClientId, getState, setState, type AniUser, type MediaKind, type PendingMutation, type TitleLang } from '../state';
 import { toast } from './toast';
 
 const API = 'https://graphql.anilist.co';
@@ -25,6 +25,8 @@ export interface Media {
   tags?: { name: string; isAdult: boolean }[];
   isAdult: boolean;
   synonyms?: string[];
+  /** ISO country code: JP, KR, CN, TW. */
+  countryOfOrigin?: string | null;
   nextAiringEpisode?: { episode: number; airingAt: number } | null;
   trailer?: { id: string; site: string } | null;
   studios?: { nodes: { name: string }[] } | null;
@@ -49,24 +51,26 @@ export interface ListEntry {
   startedAt?: FuzzyDate | null;
   completedAt?: FuzzyDate | null;
   updatedAt?: number;
+  /** AniList custom lists: { "Favourites": true, "Weekend": false }. */
+  customLists?: Record<string, boolean> | null;
   /** Saved locally, waiting to be sent to AniList. */
   pending?: boolean;
 }
 
-const ENTRY_FIELDS = 'id progress status score(format: POINT_10_DECIMAL) repeat updatedAt startedAt { year month day } completedAt { year month day }';
+const ENTRY_FIELDS = 'id progress status score(format: POINT_10_DECIMAL) repeat updatedAt customLists startedAt { year month day } completedAt { year month day }';
 
 export interface MediaDetail extends Media {
   relations: { edges: { relationType: string; node: Media & { type: string } }[] };
   recommendations: { nodes: { mediaRecommendation: Media | null }[] };
 }
 
-const MEDIA_FIELDS = `
+export const MEDIA_FIELDS = `
   id idMal
   title { romaji english native userPreferred }
   coverImage { extraLarge large color }
   bannerImage
   description(asHtml: false)
-  type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms
+  type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
   tags { name isAdult }
   nextAiringEpisode { episode airingAt }
   trailer { id site }
@@ -85,23 +89,37 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
   const hit = cache.get(key);
   if (useCache && hit && Date.now() - hit.at < 5 * 60_000) return hit.data as T;
 
+  // Unset filters are left out, not sent as null: AniList treats an explicit null for some arguments
+  // (format, season, status…) as "match nothing". Mutations keep nulls, which clear a field.
+  const sendable = /^\s*mutation\b/.test(query)
+    ? variables
+    : Object.fromEntries(Object.entries(variables).filter(([, v]) => v !== null && v !== undefined));
   let res: Response;
-  try {
-    res = await fetch(API, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ query, variables }),
-    });
-  } catch {
-    // Offline: serve stale data if we have it.
-    if (hit) return hit.data as T;
-    throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+  for (let attempt = 0; ; attempt++) {
+    try {
+      res = await fetch(API, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ query, variables: sendable }),
+      });
+    } catch {
+      // Offline: serve stale data if we have it.
+      if (hit) return hit.data as T;
+      throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+    }
+    if (res.status !== 429) break;
+    // Rate limited: wait as long as AniList asks (up to 8 s) and try once more; else serve stale data.
+    const wait = Math.min(8, Number(res.headers.get('retry-after')) || 3);
+    if (attempt >= 1) {
+      if (hit) return hit.data as T;
+      throw new Error('AniList rate limit reached. Wait a minute and try again.');
+    }
+    await new Promise((r) => setTimeout(r, wait * 1000));
   }
-  if (res.status === 429) throw new Error('AniList rate limit reached. Wait a minute and try again.');
   const json = await res.json();
   if (json.errors?.length) {
     const msg = String(json.errors[0].message ?? 'AniList error');
@@ -171,7 +189,29 @@ export const unitCount = (m: Pick<Media, 'type' | 'episodes' | 'chapters'>) => (
 
 // ───────────── Queries ─────────────
 
-export async function fetchHome(kind: MediaKind = 'anime') {
+type HomeLists = { trending: { media: Media[] }; season: { media: Media[] }; popular: { media: Media[] }; top: { media: Media[] } };
+const homeKey = (kind: MediaKind) => `lumina.home.${kind}.${adultFilter('safe') ?? 'any'}`;
+
+/** The last Home lists loaded for this tab (kept between launches), so switching Anime ⇄ Manga shows something at once. */
+export function peekHome(kind: MediaKind): HomeLists | null {
+  try {
+    return JSON.parse(localStorage.getItem(homeKey(kind)) || 'null');
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchHome(kind: MediaKind = 'anime'): Promise<HomeLists> {
+  const data = await fetchHomeRaw(kind);
+  try {
+    localStorage.setItem(homeKey(kind), JSON.stringify(data));
+  } catch {
+    /* storage full */
+  }
+  return data;
+}
+
+async function fetchHomeRaw(kind: MediaKind) {
   const { season, year } = currentSeason();
   const type = kindToType(kind);
   const seasonQ =
@@ -225,6 +265,27 @@ export async function browse(o: BrowseOptions) {
   return data.Page;
 }
 
+/** browse() for the query as typed plus a second spelling of it, in one request (AniList limits requests per minute). */
+export async function browseWithAlt(o: BrowseOptions, alt: string) {
+  const type = kindToType(o.kind ?? 'anime');
+  const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult`;
+  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean) {
+    main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${MEDIA_FIELDS} } }
+    alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }
+  }`;
+  const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt: { media: Media[] } }>(q, {
+    search: o.search || null,
+    alt,
+    genre: o.genre || null,
+    format: o.format || null,
+    season: o.season || null,
+    seasonYear: o.seasonYear || null,
+    status: o.status || null,
+    isAdult: adultFilter(o.adult),
+  });
+  return { main: data.main, alt: data.alt.media };
+}
+
 export async function fetchMedia(id: number, fresh = false) {
   const q = `query ($id: Int) { Media(id: $id) {
     ${MEDIA_FIELDS}
@@ -238,6 +299,29 @@ export async function fetchMedia(id: number, fresh = false) {
   const pend = getState().pendingSync.filter((p) => p.mediaId === id);
   if (pend.length) m.mediaListEntry = applyPending(m.mediaListEntry ?? null, pend);
   return m;
+}
+
+/** Titles by AniList or MyAnimeList id, with the same filters as browse() (used by the fuzzy search). */
+export async function mediaByIds(o: BrowseOptions & { ids?: number[]; malIds?: number[] }): Promise<Media[]> {
+  const ids = o.ids?.length ? o.ids : null;
+  const malIds = o.malIds?.length ? o.malIds : null;
+  if (!ids && !malIds) return [];
+  const type = kindToType(o.kind ?? 'anime');
+  const q = `query ($ids: [Int], $malIds: [Int], $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean) {
+    a: Page(perPage: 30) { media(type: ${type}, id_in: $ids, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+    b: Page(perPage: 30) { media(type: ${type}, idMal_in: $malIds, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+  }`;
+  const data = await gql<{ a: { media: Media[] }; b: { media: Media[] } }>(q, {
+    ids: ids ?? [0],
+    malIds: malIds ?? [0],
+    genre: o.genre || null,
+    format: o.format || null,
+    season: o.season || null,
+    seasonYear: o.seasonYear || null,
+    status: o.status || null,
+    isAdult: adultFilter(o.adult),
+  });
+  return [...data.a.media, ...data.b.media];
 }
 
 /** Search AniList for a title (used to link source titles to AniList). */
@@ -311,6 +395,8 @@ export interface EntryPatch {
   repeat?: number;
   startedAt?: FuzzyDate | null;
   completedAt?: FuzzyDate | null;
+  /** Names of the custom lists (Lumina "categories") this entry is in. */
+  customLists?: string[];
 }
 
 const today = (): FuzzyDate => {
@@ -337,14 +423,15 @@ function withDates(patch: EntryPatch, current: ListEntry | null): EntryPatch {
 }
 
 async function sendEntry(mediaId: number, patch: EntryPatch) {
-  const q = `mutation ($mediaId: Int, $progress: Int, $status: MediaListStatus, $scoreRaw: Int, $repeat: Int, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput) {
-    SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status, scoreRaw: $scoreRaw, repeat: $repeat, startedAt: $startedAt, completedAt: $completedAt) { ${ENTRY_FIELDS} }
+  const q = `mutation ($mediaId: Int, $progress: Int, $status: MediaListStatus, $scoreRaw: Int, $repeat: Int, $startedAt: FuzzyDateInput, $completedAt: FuzzyDateInput, $customLists: [String]) {
+    SaveMediaListEntry(mediaId: $mediaId, progress: $progress, status: $status, scoreRaw: $scoreRaw, repeat: $repeat, startedAt: $startedAt, completedAt: $completedAt, customLists: $customLists) { ${ENTRY_FIELDS} }
   }`;
   const vars: Record<string, unknown> = { mediaId };
   if (patch.progress !== undefined) vars.progress = patch.progress;
   if (patch.status !== undefined) vars.status = patch.status;
   if (patch.score !== undefined) vars.scoreRaw = Math.round(patch.score * 10);
   if (patch.repeat !== undefined) vars.repeat = patch.repeat;
+  if (patch.customLists !== undefined) vars.customLists = patch.customLists;
   if (patch.startedAt !== undefined) vars.startedAt = patch.startedAt ?? { year: null, month: null, day: null };
   if (patch.completedAt !== undefined) vars.completedAt = patch.completedAt ?? { year: null, month: null, day: null };
   const data = await gql<{ SaveMediaListEntry: ListEntry }>(q, vars, { useCache: false });
@@ -420,7 +507,7 @@ export async function flushPendingSync(): Promise<number> {
  */
 export async function syncProgress(mediaId: number, number: number, total?: number | null): Promise<ListEntry | null> {
   const s = getState();
-  if (!s.auth || !s.settings.autoSync || mediaId <= 0) return null;
+  if (!s.auth || !s.settings.autoSync || mediaId <= 0 || s.settings.incognito) return null;
   let entry: ListEntry | null = null;
   let remoteTotal: number | null = null;
   try {
@@ -441,7 +528,10 @@ export async function syncProgress(mediaId: number, number: number, total?: numb
   const max = total ?? remoteTotal;
   const status: ListStatus =
     max && progress >= max ? 'COMPLETED' : entry?.status === 'REPEATING' ? 'REPEATING' : 'CURRENT';
-  return saveEntry(mediaId, { progress: Math.max(progress, entry?.progress ?? 0), status }, entry);
+  const saved = await saveEntry(mediaId, { progress: Math.max(progress, entry?.progress ?? 0), status }, entry);
+  // Lets an open title page show the new status/progress without a reload.
+  window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId, entry: saved } }));
+  return saved;
 }
 /** @deprecated kept for older callers */
 export const syncEpisodeWatched = syncProgress;
@@ -475,3 +565,50 @@ export const FORMAT_LABEL: Record<string, string> = {
 };
 export const MANGA_FORMAT_LABEL: Record<string, string> = { MANGA: 'Manga', NOVEL: 'Light Novel', ONE_SHOT: 'One Shot' };
 export const formatLabel = (f?: string | null) => (f ? FORMAT_LABEL[f] ?? MANGA_FORMAT_LABEL[f] ?? f : '');
+
+/**
+ * Logs in to AniList and remembers the account. "window" opens AniList inside Lumina (the AniList session is kept,
+ * so next time it's one click); "browser" uses the system browser. Uses Lumina's built-in client unless you set your own.
+ */
+export async function loginAniList(mode: 'window' | 'browser' = 'window'): Promise<AniUser> {
+  const token = await window.lumina.anilistLogin(aniClientId(), mode);
+  const user = await fetchViewer(token);
+  setState('auth', { token, user });
+  setState('lastAniUser', user);
+  clearAniCache();
+  void flushPendingSync();
+  return user;
+}
+
+// ───────────── Custom lists (Lumina's categories, synced with AniList) ─────────────
+
+/** Your AniList custom lists for anime or manga, in AniList's order. */
+export async function fetchCustomLists(kind: MediaKind, fresh = false): Promise<string[]> {
+  if (!getState().auth) return [];
+  const d = await gql<{ Viewer: { mediaListOptions: { animeList: { customLists: string[] | null }; mangaList: { customLists: string[] | null } } } }>(
+    `query { Viewer { mediaListOptions { animeList { customLists } mangaList { customLists } } } }`,
+    {},
+    { useCache: !fresh },
+  );
+  const o = d.Viewer.mediaListOptions;
+  return (kind === 'manga' ? o.mangaList.customLists : o.animeList.customLists) ?? [];
+}
+
+/** Replaces your custom lists for anime or manga (a removed list is taken off every entry by AniList). */
+export async function saveCustomLists(kind: MediaKind, names: string[]): Promise<string[]> {
+  const arg = kind === 'manga' ? 'mangaListOptions' : 'animeListOptions';
+  const d = await gql<{ UpdateUser: { mediaListOptions: { animeList: { customLists: string[] | null }; mangaList: { customLists: string[] | null } } } }>(
+    `mutation ($lists: [String]) { UpdateUser(${arg}: { customLists: $lists }) { mediaListOptions { animeList { customLists } mangaList { customLists } } } }`,
+    { lists: names },
+    { useCache: false },
+  );
+  clearAniCache();
+  const o = d.UpdateUser.mediaListOptions;
+  return (kind === 'manga' ? o.mangaList.customLists : o.animeList.customLists) ?? [];
+}
+
+/** The custom lists an entry is in, as names. */
+export const entryLists = (e: Pick<ListEntry, 'customLists'> | null | undefined) =>
+  Object.entries(e?.customLists ?? {})
+    .filter(([, on]) => on)
+    .map(([n]) => n);

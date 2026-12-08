@@ -4,7 +4,7 @@ Unicode true
 
 !define APPNAME "Lumina"
 !ifndef VERSION
-  !define VERSION "0.4.0"
+  !define VERSION "0.4.4"
 !endif
 !ifndef SRC
   !define SRC "release/win-unpacked"

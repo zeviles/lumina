@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
-import { addHistory, getState, setState, updateSettings, useAppState } from '../state';
+import { addHistory, getState, isIncognito, setState, updateSettings, useAppState } from '../state';
 import { loadSubtitle, playableUrl, sortStreams, sourceStreams, vttBlobUrl } from '../lib/extensions';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx, formatTime } from '../lib/util';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
-import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IVolume } from '../components/icons';
+import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
+import { attachPartyPlayer, getParty, partyLocalAction, usePartyState } from '../lib/party';
+import { PartyPanel } from '../components/PartyPanel';
 
 interface SubTrack {
   label: string;
@@ -71,7 +73,10 @@ export function Player(props: PlayerProps) {
   const [time, setTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [buffered, setBuffered] = useState(0);
-  const [volume, setVolume] = useState(() => Number(localStorage.getItem('lumina.volume') ?? 1));
+  const [volume, setVolume] = useState(() => {
+    const v = Number(localStorage.getItem('lumina.volume') ?? 1);
+    return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 1;
+  });
   const [muted, setMuted] = useState(false);
   const [rate, setRate] = useState(1);
   const [subs, setSubs] = useState<SubTrack[]>([]);
@@ -98,12 +103,21 @@ export function Player(props: PlayerProps) {
   const lastTap = useRef(0);
   const tapTimer = useRef<number | undefined>(undefined);
   const [seekFlash, setSeekFlash] = useState<{ dir: number; at: number } | null>(null);
+  /** Big play/pause icon that pops in the middle when toggled. */
+  const [flash, setFlash] = useState<{ play: boolean; at: number } | null>(null);
+  /** Buffering for a long time: offer another stream. */
+  const [stalled, setStalled] = useState(false);
+  /** Seconds left before the next episode starts (after the end), or null. */
+  const [upNext, setUpNext] = useState<number | null>(null);
+  const [pip, setPip] = useState(false);
+  const streamsRef = useRef<{ list: ExtStream[] | null; idx: number }>({ list: null, idx: 0 });
+  streamsRef.current = { list: streams, idx: streamIdx };
 
   const watchKey = `${mediaId}:${epNumber}`;
 
   const savePosition = useCallback(() => {
     const v = videoRef.current;
-    if (!v || !v.duration || v.currentTime < 5) return;
+    if (!v || !v.duration || v.currentTime < 5 || isIncognito()) return;
     const watch = { ...getState().watch, [watchKey]: { t: v.currentTime, d: v.duration, at: Date.now() } };
     setState('watch', watch);
   }, [watchKey]);
@@ -163,6 +177,20 @@ export function Player(props: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio]);
 
+  /** A stream failed: move on to the next one (keeping the position), or show the error if none is left. */
+  const failover = useCallback((reason: string) => {
+    const { list, idx } = streamsRef.current;
+    if (list && idx < list.length - 1) {
+      const t = videoRef.current?.currentTime ?? 0;
+      if (t > 1) pendingSeek.current = t;
+      toast(`Stream ${idx + 1} didn't work, trying the next one…`);
+      setStreamIdx(idx + 1);
+    } else {
+      setError(reason);
+      setLoading(false);
+    }
+  }, []);
+
   // 2) Attach the source to the <video>.
   const stream = streams?.[streamIdx];
   const sourceKey = online ? (stream ? stream.url : '') : task!.id;
@@ -177,43 +205,92 @@ export function Player(props: PlayerProps) {
     (async () => {
       let src: string;
       let isHls: boolean;
-      let subList: SubTrack[];
+      let subsReady: Promise<SubTrack[]>;
       if (task) {
         src = `${window.lumina.dlBase}${task.id}/${task.entry}`;
         isHls = task.kind === 'hls';
-        subList = await Promise.all(
+        subsReady = Promise.all(
           task.subtitles.map(async (s) => ({ label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(`${window.lumina.dlBase}${task.id}/${s.file}`) })),
         );
       } else {
         src = await playableUrl(stream!.url, stream!.headers);
         isHls = stream!.type === 'hls';
-        subList = (
-          await Promise.all(
-            (stream!.subtitles ?? []).map(async (s): Promise<SubTrack | null> => {
-              try {
-                return { label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(s.url, stream!.headers) };
-              } catch {
-                return null;
-              }
-            }),
-          )
-        ).filter((s): s is SubTrack => !!s);
+        subsReady = Promise.all(
+          (stream!.subtitles ?? []).map(async (s): Promise<SubTrack | null> => {
+            try {
+              return { label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(s.url, stream!.headers) };
+            } catch {
+              return null;
+            }
+          }),
+        ).then((l) => l.filter((s): s is SubTrack => !!s));
       }
       if (!alive) return;
-      blobUrls.push(...subList.map((s) => s.src));
-      setSubs(subList);
-      const english = subList.findIndex((s) => /^en/i.test(s.lang ?? '') || /english/i.test(s.label));
-      setActiveSub(subList.length ? (english >= 0 ? english : 0) : -1);
+      setSubs([]);
+      setActiveSub(-1);
+      // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
+      subsReady.then(
+        (subList) => {
+          if (!alive) return subList.forEach((s) => URL.revokeObjectURL(s.src));
+          blobUrls.push(...subList.map((s) => s.src));
+          setSubs(subList);
+          const english = subList.findIndex((s) => /^en/i.test(s.lang ?? '') || /english/i.test(s.label));
+          setActiveSub(subList.length ? (english >= 0 ? english : 0) : -1);
+        },
+        () => {},
+      );
 
       srcInfo.current = { src, isHls };
       if (isHls && Hls.isSupported()) {
-        hls = new Hls({ loader: FetchLoader as any, maxBufferLength: 60 });
+        const retry = (maxNumRetry: number, maxLoadTimeMs: number) => ({
+          default: {
+            maxTimeToFirstByteMs: 12_000,
+            maxLoadTimeMs,
+            timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
+            errorRetry: { maxNumRetry, retryDelayMs: 600, maxRetryDelayMs: 6_000, backoff: 'exponential' as const },
+          },
+        });
+        hls = new Hls({
+          loader: FetchLoader as any,
+          enableWorker: true,
+          // Buffer well ahead so slow hosts don't stall mid-episode; drop what's far behind.
+          maxBufferLength: 90,
+          maxMaxBufferLength: 300,
+          maxBufferSize: 250 * 1000 * 1000,
+          backBufferLength: 45,
+          maxBufferHole: 0.5,
+          // Jump small gaps instead of stalling on them.
+          nudgeMaxRetry: 8,
+          highBufferWatchdogPeriod: 2,
+          // Start on a quick first fragment, then let ABR climb; fetch the next fragment during parse.
+          startFragPrefetch: true,
+          abrEwmaDefaultEstimate: 1_500_000,
+          abrBandWidthUpFactor: 0.8,
+          testBandwidth: true,
+          capLevelToPlayerSize: false,
+          // Retry flaky segment hosts instead of failing the episode.
+          fragLoadPolicy: retry(6, 40_000),
+          keyLoadPolicy: retry(4, 15_000),
+          manifestLoadPolicy: retry(3, 15_000),
+          playlistLoadPolicy: retry(4, 15_000),
+        });
+        let netRetries = 0;
+        let mediaRetries = 0;
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          netRetries = 0;
+        });
         hls.on(Hls.Events.ERROR, (_e, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls?.recoverMediaError();
-          else {
-            setError(`Playback failed: ${data.details}`);
-            setLoading(false);
+          if (!data.fatal || !alive) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+            // First try a plain recovery, then with the audio codec swapped (a common cause of decode errors).
+            if (mediaRetries++ === 1) hls?.swapAudioCodec();
+            hls?.recoverMediaError();
+          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 4) {
+            // A dropped connection: pick up again from where the video is, a little later each time.
+            netRetries++;
+            setTimeout(() => alive && hls?.startLoad(videoRef.current?.currentTime ?? -1), 1200 * netRetries);
+          } else {
+            failover(`Playback failed: ${data.details}`);
           }
         });
         hls.loadSource(src);
@@ -292,8 +369,65 @@ export function Player(props: PlayerProps) {
     localStorage.setItem('lumina.volume', String(volume));
   }, [volume, muted]);
   useEffect(() => {
-    if (videoRef.current) videoRef.current.playbackRate = rate;
+    const v = videoRef.current;
+    if (v) v.playbackRate = v.defaultPlaybackRate = rate;
   }, [rate, sourceKey]);
+
+  // New source: clear end-of-episode and stall state.
+  useEffect(() => {
+    setUpNext(null);
+    setStalled(false);
+  }, [sourceKey]);
+
+  // Long buffering: say so, and offer the next stream.
+  useEffect(() => {
+    if (!loading || error) {
+      setStalled(false);
+      return;
+    }
+    const t = setTimeout(() => setStalled(true), 12_000);
+    // Nothing at all after 25 s: this stream won't start, so try the next one without waiting for a click.
+    const giveUp = duration
+      ? undefined
+      : window.setTimeout(() => {
+          const { list, idx } = streamsRef.current;
+          if (list && idx < list.length - 1) failover('');
+        }, 25_000);
+    return () => (clearTimeout(t), clearTimeout(giveUp));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, error, sourceKey]);
+
+  // Up next: count down, then play the next episode.
+  useEffect(() => {
+    if (upNext == null) return;
+    if (upNext <= 0) {
+      setUpNext(null);
+      goTo(1);
+      return;
+    }
+    const t = setTimeout(() => setUpNext((n) => (n == null ? n : n - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [upNext, goTo]);
+
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const on = () => setPip(true);
+    const off = () => setPip(false);
+    v.addEventListener('enterpictureinpicture', on);
+    v.addEventListener('leavepictureinpicture', off);
+    return () => {
+      v.removeEventListener('enterpictureinpicture', on);
+      v.removeEventListener('leavepictureinpicture', off);
+      if (document.pictureInPictureElement === v) void document.exitPictureInPicture().catch(() => {});
+    };
+  }, []);
+  const togglePip = () => {
+    const v = videoRef.current;
+    if (!v || !document.pictureInPictureEnabled) return;
+    if (document.pictureInPictureElement) void document.exitPictureInPicture().catch(() => {});
+    else void v.requestPictureInPicture().catch((e) => toast(`Picture-in-picture isn't available: ${e.message}`, 'error'));
+  };
 
   // Video events
   const onLoadedMetadata = () => {
@@ -314,10 +448,26 @@ export function Player(props: PlayerProps) {
     }
   };
 
+  /** Buffered bar: the range that holds the playhead (kept current while paused, too). */
+  const updateBuffered = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    let buf = 0;
+    for (let i = 0; i < v.buffered.length; i++) {
+      if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) buf = v.buffered.end(i);
+    }
+    setBuffered(buf);
+  };
+  /** Paused with the frame already decoded: nothing is loading, whatever 'waiting' said. */
+  const settleLoading = () => {
+    const v = videoRef.current;
+    if (v && (v.readyState >= 3 || (v.paused && v.readyState >= 2))) setLoading(false);
+  };
+
   const onTimeUpdate = () => {
     const v = videoRef.current!;
     setTime(v.currentTime);
-    if (v.buffered.length) setBuffered(v.buffered.end(v.buffered.length - 1));
+    updateBuffered();
     if (Date.now() - lastSave.current > 5000) {
       lastSave.current = Date.now();
       savePosition();
@@ -347,8 +497,58 @@ export function Player(props: PlayerProps) {
 
   const onEnded = () => {
     savePosition();
-    if (hasNext && getState().settings.autoNext) goTo(1);
+    // In a party, guests wait for the host to start the next episode.
+    const pt = getParty();
+    if (pt.status === 'live' && pt.role === 'guest') return;
+    if (hasNext && getState().settings.autoNext) setUpNext(5);
   };
+
+  // Watch party: let the party read and steer this player, and tell it what the user does.
+  const party = usePartyState();
+  const [partyOpen, setPartyOpen] = useState(false);
+  const partyRemote = useRef(0);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (party.status !== 'live' || !v) return;
+    attachPartyPlayer({
+      info: () => ({
+        mediaId,
+        malId,
+        title,
+        cover,
+        total: totalEpisodes,
+        extId: online ? props.extId : undefined,
+        itemId: online ? props.itemId : undefined,
+        ep: epNumber,
+        epTitle,
+      }),
+      read: () => {
+        const el = videoRef.current;
+        return el ? { pos: el.currentTime, paused: el.paused, rate: el.playbackRate } : null;
+      },
+      apply: ({ pos, paused, rate }) => {
+        const el = videoRef.current;
+        if (!el) return;
+        partyRemote.current = Date.now() + 1200; // the events this causes aren't the user's
+        if (!el.duration) pendingSeek.current = pos;
+        else if (Math.abs(el.currentTime - pos) > 1.5) el.currentTime = pos;
+        if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate;
+        if (paused && !el.paused) el.pause();
+        else if (!paused && el.paused) el.play().catch(() => {});
+      },
+    });
+    const local = (a: 'play' | 'pause' | 'seek' | 'rate') => () => {
+      if (Date.now() < partyRemote.current || v.ended) return;
+      partyLocalAction(a);
+    };
+    const handlers = { play: local('play'), pause: local('pause'), seeked: local('seek'), ratechange: local('rate') };
+    for (const [e, f] of Object.entries(handlers)) v.addEventListener(e, f);
+    return () => {
+      for (const [e, f] of Object.entries(handlers)) v.removeEventListener(e, f);
+      attachPartyPlayer(null);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [party.status, mediaId, epNumber]);
 
   // Controls
   const togglePlay = () => {
@@ -356,6 +556,7 @@ export function Player(props: PlayerProps) {
     if (!v) return;
     if (v.paused) void v.play();
     else v.pause();
+    setFlash({ play: !v.paused, at: Date.now() });
   };
   const seek = (t: number) => {
     const v = videoRef.current;
@@ -382,7 +583,15 @@ export function Player(props: PlayerProps) {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
       const v = videoRef.current;
       if (!v) return;
+      if (/^[0-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && v.duration) {
+        seek((v.duration * Number(e.key)) / 10);
+        poke();
+        return;
+      }
       switch (e.key) {
+        case 'p':
+          togglePip();
+          break;
         case ' ':
         case 'k':
           e.preventDefault();
@@ -438,7 +647,9 @@ export function Player(props: PlayerProps) {
           if (hasNext) goTo(1);
           break;
         case 'Escape':
-          if (!document.fullscreenElement) close();
+          if (upNext != null) setUpNext(null);
+          else if (menu !== 'none') setMenu('none');
+          else if (!document.fullscreenElement) close();
           break;
       }
       poke();
@@ -524,9 +735,10 @@ export function Player(props: PlayerProps) {
   };
   const onWheel = (e: React.WheelEvent) => {
     if ((e.target as HTMLElement).closest('.player-bottom, .menu')) return;
-    setVolume((v) => Math.max(0, Math.min(1, v + (e.deltaY < 0 ? 0.05 : -0.05))));
+    const next = Math.round(Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05))) * 100) / 100;
+    setVolume(next);
     setMuted(false);
-    setGesture({ kind: 'vol', value: Math.max(0, Math.min(1, volume + (e.deltaY < 0 ? 0.05 : -0.05))) });
+    setGesture({ kind: 'vol', value: next });
     poke();
   };
   useEffect(() => {
@@ -535,6 +747,11 @@ export function Player(props: PlayerProps) {
     return () => clearTimeout(t);
   }, [gesture]);
   const activeSkip = skips.find((r) => time >= r.start && time < r.end - 1);
+  useEffect(() => {
+    if (!flash) return;
+    const t = setTimeout(() => setFlash(null), 650);
+    return () => clearTimeout(t);
+  }, [flash]);
   useEffect(() => {
     if (!seekFlash) return;
     const t = setTimeout(() => setSeekFlash(null), 600);
@@ -556,7 +773,10 @@ export function Player(props: PlayerProps) {
       onMouseMove={poke}
       onMouseLeave={() => playing && setShowControls(false)}
       onWheel={onWheel}
-      style={{ ['--sub-scale' as any]: subScale }}
+      onPointerDown={(e) => {
+        if (menu !== 'none' && !(e.target as HTMLElement).closest('.menu-wrap')) setMenu('none');
+      }}
+      style={{ ['--sub-scale' as any]: subScale, ['--cover' as any]: cover ? `url("${cover}")` : undefined }}
     >
       <video
         ref={videoRef}
@@ -569,7 +789,10 @@ export function Player(props: PlayerProps) {
         onClick={() => pointerType.current === 'mouse' && togglePlay()}
         onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
-        onPause={() => (setPlaying(false), setShowControls(true))}
+        onPause={() => (setPlaying(false), setShowControls(true), settleLoading())}
+        onSeeked={() => (settleLoading(), updateBuffered())}
+        onLoadedData={settleLoading}
+        onProgress={updateBuffered}
         onWaiting={() => setLoading(true)}
         onPlaying={() => setLoading(false)}
         onCanPlay={() => setLoading(false)}
@@ -577,9 +800,9 @@ export function Player(props: PlayerProps) {
         onTimeUpdate={onTimeUpdate}
         onEnded={onEnded}
         onError={() => {
-          if (!videoRef.current?.src) return;
-          setError('This video format could not be played.');
-          setLoading(false);
+          const v = videoRef.current;
+          if (!v?.src || v.src.startsWith('blob:')) return; // hls.js reports its own errors
+          failover('This video format could not be played.');
         }}
       >
         {subs.map((s, i) => (
@@ -587,9 +810,44 @@ export function Player(props: PlayerProps) {
         ))}
       </video>
 
+      {loading && !error && !duration && cover && <div className="player-backdrop" />}
       {loading && !error && (
         <div className="player-center">
-          <Spinner size={46} />
+          <div className="player-loading">
+            <Spinner size={46} />
+            {stalled && (
+              <div className="stall-hint glass strong">
+                <span>{duration ? 'Still buffering: this source is slow right now.' : 'This source is taking a while to start.'}</span>
+                {streams && streamIdx < streams.length - 1 && (
+                  <button className="btn sm primary" onClick={() => failover('')}>
+                    Try another stream
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+      {flash && !loading && (
+        <div key={flash.at} className="center-flash" aria-hidden>
+          {flash.play ? <IPlay size={38} /> : <IPause size={38} />}
+        </div>
+      )}
+      {upNext != null && hasNext && (
+        <div className="up-next glass strong">
+          <div className="up-next-ring" style={{ ['--p' as any]: upNext / 5 }}>
+            <b>{upNext}</b>
+          </div>
+          <div className="up-next-text">
+            <span className="muted small">Up next</span>
+            <b>Episode {online ? props.episodes[props.index + 1]?.number : props.queue[queueIdx + 1]?.episode}</b>
+          </div>
+          <button className="btn sm primary" onClick={() => (setUpNext(null), goTo(1))}>
+            <INext size={16} /> Play now
+          </button>
+          <button className="btn sm glass" onClick={() => setUpNext(null)}>
+            Cancel
+          </button>
         </div>
       )}
       {error && (
@@ -648,8 +906,18 @@ export function Player(props: PlayerProps) {
           </span>
         </div>
         <div className="spacer" />
+        {party.status === 'live' && (
+          <button className={cx('party-pill', partyOpen && 'on')} onClick={(e) => (e.stopPropagation(), setPartyOpen((x) => !x))} title="Watch party">
+            <IUsers size={15} /> Party · {party.members.length}
+          </button>
+        )}
         {online && <AudioToggle size="sm" onChange={changeAudio} />}
       </div>
+      {partyOpen && party.status === 'live' && (
+        <div className="player-party glass strong" onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()}>
+          <PartyPanel compact onClose={() => setPartyOpen(false)} />
+        </div>
+      )}
 
       <div className="player-bottom glass strong" onClick={(e) => e.stopPropagation()}>
         <div
@@ -667,7 +935,7 @@ export function Player(props: PlayerProps) {
           {skips.map((r, i) => (
             <div key={i} className="seek-skip" style={{ left: `${(r.start / (duration || 1)) * 100}%`, width: `${((r.end - r.start) / (duration || 1)) * 100}%` }} />
           ))}
-          {hover && <ScrubPreview info={srcInfo.current} t={hover.t} x={hover.x} enabled={scrubOn} />}
+          <ScrubPreview info={srcInfo.current} t={hover?.t ?? 0} x={hover?.x ?? 0} enabled={scrubOn} visible={!!hover} />
           <input
             type="range"
             min={0}
@@ -785,7 +1053,15 @@ export function Player(props: PlayerProps) {
               setMenu('none');
             }}
           />
-          <button className="icon-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
+          {document.pictureInPictureEnabled && (
+            <button className={cx('icon-btn', pip && 'active')} onClick={togglePip} title="Picture-in-picture (P)">
+              <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
+                <rect x="12" y="11" width="7" height="6" rx="1.5" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+          )}
+          <button className="icon-btn" onClick={toggleFullscreen} title={fullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)'}>
             <IFull size={20} />
           </button>
         </div>
@@ -795,14 +1071,20 @@ export function Player(props: PlayerProps) {
 }
 
 /** Thumbnail above the seek bar: a second, muted, low-quality copy of the video seeked to the hovered time. */
-function ScrubPreview({ info, t, x, enabled }: { info: { src: string; isHls: boolean } | null; t: number; x: number; enabled: boolean }) {
+function ScrubPreview({ info, t, x, enabled, visible }: { info: { src: string; isHls: boolean } | null; t: number; x: number; enabled: boolean; visible: boolean }) {
   const ref = useRef<HTMLVideoElement>(null);
   const busy = useRef(false);
   const want = useRef(t);
   want.current = t;
+  // The preview player starts on the first hover, then stays loaded for this source.
+  const [armed, setArmed] = useState(false);
+  useEffect(() => setArmed(false), [info]);
+  useEffect(() => {
+    if (visible) setArmed(true);
+  }, [visible]);
   useEffect(() => {
     const v = ref.current;
-    if (!v || !info || !enabled) return;
+    if (!v || !info || !enabled || !armed) return;
     let hls: Hls | null = null;
     if (info.isHls && Hls.isSupported()) {
       hls = new Hls({ loader: FetchLoader as any, startLevel: 0, capLevelToPlayerSize: true, maxBufferLength: 4, maxMaxBufferLength: 8 });
@@ -831,13 +1113,13 @@ function ScrubPreview({ info, t, x, enabled }: { info: { src: string; isHls: boo
       v.removeAttribute('src');
       v.load();
     };
-  }, [info, enabled]);
+  }, [info, enabled, armed]);
   useEffect(() => {
-    (ref.current as any)?.__seek?.();
-  }, [t]);
+    if (visible) (ref.current as any)?.__seek?.();
+  }, [t, visible]);
   return (
-    <div className="scrub-preview" style={{ left: x }}>
-      {enabled && info && <video ref={ref} muted playsInline preload="metadata" crossOrigin="anonymous" />}
+    <div className={cx('scrub-preview', visible && 'show')} style={{ left: x }}>
+      {enabled && info && armed && <video ref={ref} muted playsInline preload="metadata" crossOrigin="anonymous" />}
       <span>{formatTime(t)}</span>
     </div>
   );

@@ -1,5 +1,6 @@
 // Repository index parsing, shared by the desktop main process and the Android bridge.
 import type { ContentType, ExtMeta, RepoResult } from '../types';
+import { isPbUrl, parsePbRepo } from './pbRepo';
 
 /**
  * Lumina repository index (index.json):
@@ -12,11 +13,40 @@ import type { ContentType, ExtMeta, RepoResult } from '../types';
  * }
  */
 export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): RepoResult {
-  if (Array.isArray(data) && data.some((x) => x && typeof x === 'object' && ('apk' in x || 'pkg' in x))) {
+  if (data && typeof data === 'object' && Array.isArray(data.extensionList?.extensions)) {
+    return parseApkIndexV2(data, indexUrl, repoUrl);
+  }
+  const isApkEntry = (x: any) => x && typeof x === 'object' && ('apk' in x || 'pkg' in x);
+  if (Array.isArray(data) && data.some(isApkEntry)) {
     return parseApkIndex(data, indexUrl, repoUrl);
   }
+  // Same entries wrapped in an object ({ "extensions": [{ pkg, apk, … }] }).
+  if (data && Array.isArray(data.extensions) && data.extensions.some(isApkEntry) && !data.extensions.some((x: any) => x?.script)) {
+    return parseApkIndex(data.extensions, indexUrl, repoUrl);
+  }
+  // A GitHub releases API listing (or one release): the .apk assets of the newest releases.
+  if (data && !Array.isArray(data) && Array.isArray(data.assets) && data.tag_name != null) data = [data];
+  if (Array.isArray(data) && data.length === 0) throw new Error('Nothing to list there: no releases or extensions.');
+  if (Array.isArray(data) && data.some((r) => Array.isArray(r?.assets))) {
+    return apkLinksRepo(
+      data.flatMap((r: any) => (r.assets ?? []).map((a: any) => String(a.browser_download_url ?? ''))),
+      indexUrl,
+      repoUrl,
+    );
+  }
   if (!data || typeof data !== 'object' || !Array.isArray(data.extensions)) {
-    throw new Error('Not a Lumina repository: the index has no "extensions" list.');
+    // Any other JSON that links to APKs (future or unusual index formats).
+    const links: string[] = [];
+    const walk = (v: any, depth: number) => {
+      if (depth > 6 || links.length > 5000) return;
+      if (typeof v === 'string') {
+        if (/\.apk(?:$|[?#])/i.test(v)) links.push(v);
+      } else if (Array.isArray(v)) v.forEach((x) => walk(x, depth + 1));
+      else if (v && typeof v === 'object') Object.values(v).forEach((x) => walk(x, depth + 1));
+    };
+    walk(data, 0);
+    if (links.length) return apkLinksRepo(links, indexUrl, repoUrl);
+    throw new Error('No extensions found there: it isn’t a Lumina, Aniyomi or Mihon repository and links to no .apk files.');
   }
   const name = String(data.name || repoUrl);
   const abs = (u: unknown) => (u ? new URL(String(u), indexUrl).href : undefined);
@@ -78,7 +108,7 @@ function parseApkIndex(data: any[], indexUrl: string, repoUrl: string): RepoResu
         description:
           (kind === 'Aniyomi'
             ? 'Aniyomi APK plugin (runs on PC through the Aniyomi bridge).'
-            : `Android APK plugin for ${kind}; it can't run inside Lumina.`) +
+            : 'Mihon/Tachiyomi APK plugin (runs on PC through the extension bridge).') +
 (sites.length ? ` Sites: ${sites.slice(0, 4).join(', ')}${sites.length > 4 ? '…' : ''}` : ''),
         script: rel(/^https?:/.test(x.apk) ? x.apk : `apk/${x.apk}`) ?? String(x.apk),
         repo: repoUrl,
@@ -91,13 +121,135 @@ function parseApkIndex(data: any[], indexUrl: string, repoUrl: string): RepoResu
   return { url: repoUrl, name, apk: kind, extensions };
 }
 
+/**
+ * Mihon repository index v2 (index.json, used by Keiyoushi and others since 2026):
+ * { name, extensionList: { extensions: [{ name, packageName, versionName, contentWarning,
+ *   resources: { apkUrl, iconUrl }, sources: [{ id, name, language, homeUrl }] }] } }
+ */
+function parseApkIndexV2(data: any, indexUrl: string, repoUrl: string): RepoResult {
+  const list: any[] = data.extensionList.extensions;
+  const kind = list.some((x) => String(x?.packageName ?? '').includes('animeextension')) ? 'Aniyomi' : 'Mihon/Tachiyomi';
+  const abs = (u: unknown) => {
+    try {
+      return u ? new URL(String(u), indexUrl).href : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const name = String(data.name || repoNameFromUrl(indexUrl, kind));
+  const extensions: ExtMeta[] = list
+    .filter((x) => x && typeof x.packageName === 'string' && /^[\w.-]+$/.test(x.packageName) && x.resources?.apkUrl)
+    .map((x) => {
+      const sources: any[] = Array.isArray(x.sources) ? x.sources : [];
+      const langs = [...new Set(sources.map((s) => String(s?.language || '')).filter(Boolean))];
+      const sites = [...new Set(sources.map((s) => s?.homeUrl).filter(Boolean).map((u: string) => u.replace(/^https?:\/\//, '')))];
+      const anime = String(x.packageName).includes('animeextension');
+      return {
+        id: x.packageName,
+        name: String(x.name || x.packageName).replace(/^(Aniyomi|Tachiyomi|Mihon):\s*/i, ''),
+        version: String(x.versionName ?? x.versionCode ?? '1.0.0'),
+        lang: langs.length === 1 ? langs[0] : 'all',
+        type: (anime ? 'anime' : 'manga') as ContentType,
+        nsfw: /NSFW/i.test(String(x.contentWarning ?? '')),
+        icon: abs(x.resources.iconUrl),
+        description:
+          (anime ? 'Aniyomi APK plugin (runs on PC through the Aniyomi bridge).' : 'Mihon APK plugin (runs on PC through the extension bridge).') +
+          (sites.length ? ` Sites: ${sites.slice(0, 4).join(', ')}${sites.length > 4 ? '…' : ''}` : ''),
+        script: abs(x.resources.apkUrl)!,
+        repo: repoUrl,
+        repoName: name,
+        apk: anime ? 'Aniyomi' : 'Mihon/Tachiyomi',
+      } as ExtMeta;
+    });
+  return { url: repoUrl, name, website: data.contact?.website, icon: abs(data.iconUrl), apk: kind, extensions };
+}
+
+/**
+ * A repository made from bare .apk links (a GitHub release, a web page or folder listing, an unknown JSON
+ * format). Names, ids and anime/manga are guessed from the file names; installing an extension corrects
+ * its type from the APK itself.
+ */
+export function apkLinksRepo(rawLinks: string[], baseUrl: string, repoUrl: string): RepoResult {
+  const seen = new Set<string>();
+  const extensions: ExtMeta[] = [];
+  for (const raw of rawLinks) {
+    let href: string;
+    try {
+      href = new URL(raw, baseUrl).href;
+    } catch {
+      continue;
+    }
+    if (!/\.apk(?:$|[?#])/i.test(href)) continue;
+    const file = decodeURIComponent(new URL(href).pathname.split('/').pop() ?? '').replace(/\.apk$/i, '');
+    // "tachiyomi-en.mangadex-v1.4.199" → lang "en", slug "mangadex", version "1.4.199"
+    const m = /^(?:(tachiyomi|aniyomi|mihon|anikku|komikku|extension)[-_.])?(?:([a-z]{2,3}(?:-[a-z]+)?|all)\.)?(.+?)(?:[-_ ]v?(\d+(?:\.\d+)+))?$/i.exec(file);
+    const slug = (m?.[3] ?? file).replace(/[^\w.-]+/g, '-');
+    const id = `apk.${(m?.[2] ? m[2] + '.' : '') + slug}`.toLowerCase().replace(/[^\w.-]/g, '');
+    if (!slug || seen.has(id)) continue; // newest release first: keep the first copy
+    seen.add(id);
+    const anime = /aniyomi|anikku|anime/i.test(file) || /aniyomi|anime/i.test(href);
+    const pretty = slug
+      .split(/[._-]+/)
+      .filter(Boolean)
+      .map((w) => w[0].toUpperCase() + w.slice(1))
+      .join(' ');
+    extensions.push({
+      id,
+      name: pretty || file,
+      version: m?.[4] ?? '1.0',
+      lang: m?.[2] ?? 'all',
+      type: anime ? 'anime' : 'manga',
+      nsfw: false,
+      description: `${anime ? 'Aniyomi' : 'Mihon'} APK (${file}.apk). Runs on PC through the extension bridge.`,
+      script: href,
+      repo: repoUrl,
+      repoName: '',
+      apk: anime ? 'Aniyomi' : 'Mihon/Tachiyomi',
+    });
+  }
+  if (!extensions.length) throw new Error('No extensions or .apk files found at that link.');
+  const kind = extensions.every((e) => e.type === 'anime') ? 'Aniyomi' : 'Mihon/Tachiyomi';
+  const label = extensions.some((e) => e.type === 'anime') && kind !== 'Aniyomi' ? 'APK' : kind;
+  const name = repoNameFromUrl(repoUrl.startsWith('http') ? repoUrl : baseUrl, label);
+  for (const e of extensions) e.repoName = name;
+  return { url: repoUrl, name, apk: kind, extensions };
+}
+
+/** Links in an HTML page (a GitHub Pages site, a folder listing…) to APKs and repository indexes. */
+function linksInPage(html: string, base: string): { apks: string[]; indexes: string[] } {
+  const apks: string[] = [];
+  const indexes: string[] = [];
+  for (const m of html.matchAll(/(?:href|src)\s*=\s*["']([^"'#]+)["']/gi)) {
+    let u: string;
+    try {
+      u = new URL(m[1].replace(/&amp;/g, '&'), base).href;
+    } catch {
+      continue;
+    }
+    if (/\.apk(?:$|\?)/i.test(u)) apks.push(u);
+    else if (/\/index(?:\.min)?\.json(?:$|\?)/i.test(u)) indexes.push(u);
+  }
+  return { apks, indexes: [...new Set(indexes)] };
+}
+
+/** Old-format indexes that only hold an "update your app" notice (Keiyoushi moved to index.json). */
+function isPlaceholder(r: RepoResult) {
+  return r.extensions.length > 0 && r.extensions.length <= 3 && r.extensions.every((e) => /outdated|update to/i.test(e.name));
+}
+
 function repoNameFromUrl(indexUrl: string, kind: string): string {
   try {
     const u = new URL(indexUrl);
-    if (u.hostname === 'raw.githubusercontent.com') {
-      const [owner, repo] = u.pathname.split('/').filter(Boolean);
+    if (u.hostname === 'raw.githubusercontent.com' || u.hostname === 'github.com' || u.hostname === 'api.github.com') {
+      const [owner, repo] = u.pathname.split('/').filter(Boolean).slice(u.hostname === 'api.github.com' ? 1 : 0);
       if (owner && repo) return `${owner}/${repo} (${kind})`;
     }
+    // jsDelivr GitHub mirror: cdn.jsdelivr.net/gh/<owner>/<repo>@<branch>/…
+    const jd = u.hostname === 'cdn.jsdelivr.net' && /^\/gh\/([^/]+)\/([^/@]+)/.exec(u.pathname);
+    if (jd) return `${jd[1]}/${jd[2]} (${kind})`;
+    // Gitea / Forgejo / Codeberg / GitLab raw links: <host>/<owner>/<repo>/raw/… or /-/raw/…
+    const forge = /^\/([^/]+)\/([^/]+)\/(?:-\/)?raw\//.exec(u.pathname);
+    if (forge) return `${forge[1]}/${forge[2]} (${kind})`;
     if (u.protocol.startsWith('http')) return `${u.hostname} (${kind})`;
   } catch {
     /* fall through */
@@ -106,36 +258,104 @@ function repoNameFromUrl(indexUrl: string, kind: string): string {
 }
 
 /**
+ * Cleans up what someone pasted as a repository: app deep links (mihon://add-repo?url=…,
+ * tachiyomi://, aniyomi://, …), links without https://, stray quotes and spaces.
+ */
+export function normalizeRepoInput(u: string): string {
+  u = u.trim().replace(/^["'<]+|[">']+$/g, '');
+  const deep = /^[a-z][\w+.-]*:\/\/add-repo\/?\?(?:.*&)?url=([^&]+)/i.exec(u);
+  if (deep) u = decodeURIComponent(deep[1]);
+  if (/^(www\.)?(github\.com|gitlab\.com|codeberg\.org|raw\.githubusercontent\.com)\//i.test(u) || /^[\w-]+(\.[\w-]+)+\/\S*$/.test(u)) {
+    if (!/^[a-z][\w+.-]*:/i.test(u)) u = 'https://' + u;
+  }
+  return u;
+}
+
+/**
  * Index URLs to try, in order. When a folder or GitHub link resolves to …/index.json, the
- * Aniyomi/Mihon layout is tried after it: the same folder's index.min.json and, for a GitHub
- * repo link, the `repo` branch those projects publish their index on.
+ * Aniyomi/Mihon layouts are tried after it: the same folder's index.min.json and, for a GitHub
+ * repo link, the `repo` branch those projects publish their index on, then the repo's releases.
+ * Any other link is also tried as it is (a web page that lists APKs or links to an index).
  */
 export function indexCandidates(idx: string): string[] {
   const out = [idx];
+  const push = (u: string) => !out.includes(u) && out.push(u);
+  // Mihon index v2 sits next to the old index.min.json.
+  const MIN = /\/index\.min\.json(?=$|[?#])/;
+  if (MIN.test(idx)) push(idx.replace(MIN, '/index.json'));
   const RE = /\/index\.json(?=$|[?#])/;
-  if (!RE.test(idx)) return out;
-  out.push(idx.replace(RE, '/index.min.json'));
-  const gh = /^(https:\/\/raw\.githubusercontent\.com\/[^/]+\/[^/]+)\/HEAD\/index\.json$/.exec(idx);
-  if (gh) out.push(`${gh[1]}/repo/index.min.json`);
+  if (RE.test(idx)) {
+    push(idx.replace(RE, '/index.min.json'));
+    const gh = /^(https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+))\/HEAD\/index\.json$/.exec(idx);
+    if (gh) {
+      push(`${gh[1]}/repo/index.json`);
+      push(`${gh[1]}/repo/index.min.json`);
+      push(`${gh[1]}/main/repo/index.min.json`);
+      push(`https://api.github.com/repos/${gh[2]}/${gh[3]}/releases?per_page=10`);
+    }
+    return out;
+  }
+  // Not an index link: also look for an index next to it.
+  if (/^https?:\/\//.test(idx) && !/\.json(?:$|[?#])/i.test(idx) && !isPbUrl(idx) && !/api\.github\.com/.test(idx)) {
+    const base = idx.replace(/[?#].*$/, '').replace(/\/?$/, '/');
+    push(base + 'index.min.json');
+    push(base + 'index.json');
+  }
   return out;
 }
 
 /**
- * Loads and parses the first candidate that is a usable repository (Lumina or Aniyomi/Mihon).
- * If none is, the first candidate's error is reported.
+ * Loads and parses the first candidate that is a usable repository (Lumina, Aniyomi/Mihon in any index
+ * format, a GitHub release, or a page that lists APKs). If none is, the first candidate's error is reported.
  */
-export async function loadRepo(candidates: string[], get: (url: string) => Promise<string>, repoUrl: string): Promise<RepoResult> {
+export async function loadRepo(
+  candidates: string[],
+  get: (url: string) => Promise<string>,
+  repoUrl: string,
+  getBytes?: (url: string) => Promise<Uint8Array>,
+  depth = 0,
+): Promise<RepoResult> {
   let firstErr: unknown;
+  const pb = (bytes: Uint8Array, idx: string) =>
+    parsePbRepo(bytes, idx, repoUrl, {
+      loadNested: (u) => loadRepo(indexCandidates(resolveRemoteRepoUrl(u)), get, u, getBytes, depth + 1),
+      parseJson: (data) => parseRepoIndex(data, idx, repoUrl),
+      fromLinks: (links) => apkLinksRepo(links, idx, repoUrl),
+    }, depth);
   for (const idx of candidates) {
     try {
+      // Protocol Buffers repositories (.pb, .pb.gz, backups): read as bytes.
+      if (getBytes && isPbUrl(idx)) {
+        if (depth > 1) throw new Error('Linked .pb files are only followed one level deep.');
+        return await pb(await getBytes(idx), idx);
+      }
       const text = await get(idx);
+      // Binary data at a link without a .pb name: try it as Protocol Buffers.
+      // eslint-disable-next-line no-control-regex
+      if (getBytes && depth <= 1 && /[\u0000-\u0008\u000e-\u001f]/.test(text.slice(0, 512)) && !/^\s*[[{<]/.test(text)) {
+        return await pb(await getBytes(idx), idx);
+      }
       let data: unknown;
       try {
         data = JSON.parse(text);
       } catch {
-        throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json or index.min.json).');
+        // Not JSON: a web page. Follow a link to an index, or list the APKs it links to.
+        if (!/<html|<a\s|<!doctype/i.test(text)) {
+          throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json or index.min.json).');
+        }
+        const { apks, indexes } = linksInPage(text, idx);
+        for (const ix of indexes.slice(0, 3)) {
+          try {
+            return parseRepoIndex(JSON.parse(await get(ix)), ix, repoUrl);
+          } catch {
+            /* try the next link */
+          }
+        }
+        return apkLinksRepo(apks, idx, repoUrl);
       }
-      return parseRepoIndex(data, idx, repoUrl);
+      const r = parseRepoIndex(data, idx, repoUrl);
+      if (isPlaceholder(r) && idx !== candidates[candidates.length - 1]) throw new Error('This repository moved to a newer index format.');
+      return r;
     } catch (e) {
       firstErr ??= e;
     }
@@ -143,17 +363,52 @@ export async function loadRepo(candidates: string[], get: (url: string) => Promi
   throw firstErr;
 }
 
-/** GitHub repo / tree links and folder URLs → the index.json URL. */
+/** A path that names a repository file itself (an index or a .pb), not a folder. */
+const isRepoFile = (path: string) => /\.json$/i.test(path) || isPbUrl(path);
+
+/** GitHub / GitLab / Codeberg repo, tree and release links, deep links and folder URLs → the URL to load. */
 export function resolveRemoteRepoUrl(u: string): string {
-  u = u.trim();
-  const gh = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)(?:\/(?:tree|blob)\/([^/]+)(\/.*)?)?\/?$/.exec(u);
+  u = normalizeRepoInput(u);
+  const rel = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)\/releases(?:\/(?:latest|tag\/([^/#?]+)))?\/?$/.exec(u);
+  if (rel) {
+    const [, owner, repo, tag] = rel;
+    const r = repo.replace(/\.git$/, '');
+    return tag ? `https://api.github.com/repos/${owner}/${r}/releases/tags/${tag}` : `https://api.github.com/repos/${owner}/${r}/releases?per_page=10`;
+  }
+  const gh = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+)(?:\/(?:tree|blob|raw)\/([^/]+)(\/.*)?)?\/?$/.exec(u);
   if (gh) {
     const [, owner, repo, branch = 'HEAD', sub = ''] = gh;
     const path = sub.replace(/\/$/, '');
-    const file = /\.json$/i.test(path) ? '' : '/index.json';
+    const file = isRepoFile(path) ? '' : '/index.json';
     return `https://raw.githubusercontent.com/${owner}/${repo.replace(/\.git$/, '')}/${branch}${path}${file}`;
   }
+  const gl = /^(https?:\/\/gitlab\.com\/[^/]+\/[^/]+)\/-\/(?:tree|blob)\/([^/]+)(\/.*)?$/.exec(u);
+  if (gl) {
+    const path = (gl[3] ?? '').replace(/\/$/, '');
+    return `${gl[1]}/-/raw/${gl[2]}${path}${isRepoFile(path) ? '' : '/index.json'}`;
+  }
+  // Gitea / Forgejo page links on any host (Codeberg, self-hosted forges): …/src/branch/<b>/… → …/raw/branch/<b>/…
+  const cb = /^(https?:\/\/[^/]+\/[^/]+\/[^/]+)\/src\/(branch|tag|commit)\/([^/?#]+)(\/[^?#]*)?$/.exec(u);
+  if (cb) {
+    const path = (cb[4] ?? '').replace(/\/$/, '');
+    return `${cb[1]}/raw/${cb[2]}/${cb[3]}${path}${isRepoFile(path) ? '' : '/index.json'}`;
+  }
   if (u.endsWith('/')) return u + 'index.json';
+  return u;
+}
+
+/**
+ * A link to one file as people copy it from a code host's web page → the link that downloads the file itself:
+ * GitHub blob, GitLab blob and Gitea / Forgejo src links become raw links; anything else is kept.
+ */
+export function rawFileUrl(u: string): string {
+  u = normalizeRepoInput(u);
+  const gh = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/(.+)$/.exec(u);
+  if (gh) return `https://raw.githubusercontent.com/${gh[1]}/${gh[2]}/${gh[3].replace(/[?#].*$/, '')}`;
+  const gl = /^(https?:\/\/gitlab\.com\/[^/]+\/[^/]+)\/-\/blob\/(.+)$/.exec(u);
+  if (gl) return `${gl[1]}/-/raw/${gl[2]}`;
+  const forge = /^(https?:\/\/[^/]+\/[^/]+\/[^/]+)\/src\/(branch|tag|commit)\/(.+)$/.exec(u);
+  if (forge) return `${forge[1]}/raw/${forge[2]}/${forge[3]}`;
   return u;
 }
 

@@ -1,7 +1,7 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "0.4.0",
+  "version": "0.6.0",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
@@ -11,11 +11,13 @@
     "build:main": "esbuild electron/main.ts electron/preload.ts electron/extHost.ts --bundle --platform=node --format=cjs --outdir=dist-electron --external:electron",
     "build": "tsc --noEmit && vite build && npm run build:main",
     "start": "npm run build && electron .",
-    "dist:win": "bash scripts/build-win-installer.sh",
+    "dist:win": "node scripts/build-win.mjs",
     "dist:linux": "npm run build && electron-builder --linux AppImage",
     "build:android": "npm run build && rm -rf dist/sample-repo && cp -r sample-repo dist/ && npx cap sync android",
     "dist:android": "npm run build:android && cd android && ./gradlew assembleRelease",
-    "build:bridge": "node scripts/build-bridge.mjs --jre"
+    "build:bridge": "node scripts/build-bridge.mjs --jre",
+    "release:win": "node scripts/build-win.mjs --publish",
+    "dist:win:linux": "bash scripts/build-win-installer.sh"
   },
   "build": {
     "appId": "app.lumina.player",
@@ -68,6 +70,7 @@
     "@capacitor/core": "^9.1.0",
     "@capacitor/preferences": "^9.0.2",
     "hls.js": "^1.7.4",
+    "peerjs": "^1.5.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -85,6 +88,6 @@
     "vite": "^8.4.1"
   },
   "lumina": {
-    "updateFeed": ""
+    "updateFeed": "zeviles/lumina"
   }
 }

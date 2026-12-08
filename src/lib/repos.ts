@@ -1,6 +1,6 @@
 // Cached repository data, shared by the Extensions page and the update badge.
 import { useSyncExternalStore } from 'react';
-import { getState } from '../state';
+import { getState, setState } from '../state';
 import type { ExtMeta, RepoResult } from '../types';
 import { compareVersions } from './extensions';
 
@@ -47,4 +47,35 @@ export function extUpdates(installed: Record<string, ExtMeta>, repoData: RepoRes
     const r = avail.get(e.id);
     return r && compareVersions(r.version, e.version) > 0;
   });
+}
+
+let updating = false;
+
+/**
+ * Installs newer versions of installed extensions from the repositories, quietly. Extensions added by hand
+ * (not from a repository) are left alone. Returns the names of the ones that were updated.
+ */
+export async function autoUpdateExtensions(): Promise<string[]> {
+  if (updating || !getState().settings.autoUpdateExts) return [];
+  updating = true;
+  const done: string[] = [];
+  try {
+    const repoData = await refreshRepos(true).catch(() => data);
+    const installed = getState().installed;
+    const avail = availableMap(repoData);
+    for (const e of extUpdates(installed, repoData)) {
+      if (e.repo === 'custom') continue;
+      const remote = avail.get(e.id);
+      if (!remote) continue;
+      try {
+        setState('installed', await window.lumina.ext.install(remote), false);
+        done.push(remote.name);
+      } catch (err) {
+        console.warn(`Auto-update of ${e.name} failed`, err);
+      }
+    }
+  } finally {
+    updating = false;
+  }
+  return done;
 }

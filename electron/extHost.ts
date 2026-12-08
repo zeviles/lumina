@@ -7,6 +7,67 @@ import { EXT_METHODS } from '../src/lib/repoParse';
 type Mod = Record<string, any>;
 const cache = new Map<string, { mtime: number; mod: Mod }>();
 
+// ── Cloudflare: requests that hit a challenge are made by Lumina's browser engine instead (main process),
+// which passes the check; later requests to that site go there directly.
+const viaLumina = new Set<string>();
+const cfWaiting = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>();
+let cfSeq = 0;
+
+function isChallenge(r: Response) {
+  if (r.status !== 403 && r.status !== 503) return false;
+  if (r.headers.get('cf-mitigated') === 'challenge') return true;
+  return /cloudflare/i.test(r.headers.get('server') ?? '') && /text\/html/i.test(r.headers.get('content-type') ?? '');
+}
+
+async function bodyBase64(body: unknown): Promise<string | undefined> {
+  if (body == null) return undefined;
+  if (typeof body === 'string') return Buffer.from(body).toString('base64');
+  if (body instanceof URLSearchParams) return Buffer.from(body.toString()).toString('base64');
+  if (body instanceof ArrayBuffer) return Buffer.from(body).toString('base64');
+  if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('base64');
+  // FormData, Blob…: let a Request serialize it.
+  return Buffer.from(await new Request('http://x/', { method: 'POST', body: body as any }).arrayBuffer()).toString('base64');
+}
+
+async function luminaFetch(url: string, init: any = {}): Promise<Response> {
+  const headers: Record<string, string> = {};
+  new Headers(init.headers ?? {}).forEach((v, k) => (headers[k] = v));
+  const req = { url, method: init.method ?? 'GET', headers, body: await bodyBase64(init.body) };
+  const id = ++cfSeq;
+  const res: any = await new Promise((resolve, reject) => {
+    cfWaiting.set(id, { resolve, reject });
+    process.parentPort.postMessage({ cf: id, req });
+  });
+  const noBody = res.status === 204 || res.status === 304 || req.method === 'HEAD';
+  const h = new Headers();
+  for (const [k, v] of Object.entries(res.headers as Record<string, string>)) {
+    if (k !== 'content-encoding' && k !== 'content-length') h.set(k, v);
+  }
+  return new Response(noBody ? null : Buffer.from(res.body, 'base64'), { status: res.status, statusText: res.statusText, headers: h });
+}
+
+async function sandboxFetch(input: any, init?: any): Promise<Response> {
+  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input?.url ?? input);
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return fetch(input, init);
+  }
+  if (!viaLumina.has(origin)) {
+    const r = await fetch(input, init);
+    if (!isChallenge(r)) return r;
+    void r.body?.cancel().catch(() => {});
+    viaLumina.add(origin);
+  }
+  // A Request object carries its own method, headers and body.
+  if (typeof input === 'object' && !(input instanceof URL) && input?.url) {
+    const rq = input as Request;
+    init = { method: rq.method, headers: rq.headers, body: rq.method !== 'GET' && rq.method !== 'HEAD' ? await rq.clone().arrayBuffer() : undefined, ...(init ?? {}) };
+  }
+  return luminaFetch(url, init);
+}
+
 function load(file: string): Mod {
   const st = fs.statSync(file);
   const hit = cache.get(file);
@@ -17,7 +78,7 @@ function load(file: string): Mod {
     module,
     exports: module.exports,
     console,
-    fetch: (input: any, init?: any) => fetch(input, init),
+    fetch: sandboxFetch,
     URL,
     URLSearchParams,
     Headers,
@@ -36,7 +97,19 @@ function load(file: string): Mod {
   return mod;
 }
 
+// An extension's stray promise must not take every other extension down with it.
+process.on('uncaughtException', (e) => console.error('[ext] uncaught:', e));
+process.on('unhandledRejection', (e) => console.error('[ext] unhandled rejection:', e));
+
 process.parentPort.on('message', async (e) => {
+  const reply = e.data as { cfReply?: number; ok: boolean; result?: unknown; error?: string };
+  if (reply.cfReply != null) {
+    const w = cfWaiting.get(reply.cfReply);
+    cfWaiting.delete(reply.cfReply);
+    if (reply.ok) w?.resolve(reply.result);
+    else w?.reject(new Error(reply.error ?? 'request failed'));
+    return;
+  }
   const { reqId, file, method, args, ctx } = e.data as {
     reqId: number;
     file: string;

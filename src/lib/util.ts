@@ -30,3 +30,32 @@ export function timeUntil(unix: number) {
 export const cap = (s?: string | null) => (s ? s.charAt(0) + s.slice(1).toLowerCase().replace(/_/g, ' ') : '');
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
+
+/**
+ * A source's description as plain text: markdown links become their text, link-only lists (Tachiyomi-style
+ * "Tracker(s):" / "Links:" blocks) and bare URLs are dropped, emphasis marks and extra blank lines go.
+ */
+export function cleanSourceDescription(d?: string | null): string {
+  if (!d) return '';
+  const out: string[] = [];
+  let skipping = false;
+  for (const raw of d.replace(/\r/g, '').split('\n')) {
+    const line = raw.trim();
+    if (/^(trackers?|tracker\(s\)|links?|external links?)\s*:?\s*$/i.test(line)) {
+      skipping = true;
+      continue;
+    }
+    const linkOnly = /^[-*•]?\s*\[[^\]]*\]\([^)]*\)\s*$/.test(line) || /^[-*•]?\s*https?:\/\/\S+$/.test(line);
+    if (skipping && (linkOnly || !line)) continue;
+    skipping = false;
+    if (linkOnly) continue;
+    out.push(
+      raw
+        .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+        .replace(/(\*\*|__)(.+?)\1/g, '$2')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, ''),
+    );
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}

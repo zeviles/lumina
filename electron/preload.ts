@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args);
 
@@ -16,10 +16,16 @@ contextBridge.exposeInMainWorld('lumina', {
   anilistLogin: (clientId: string, mode?: string) => invoke('anilist:login', clientId, mode),
   anilistRedirect: 'http://127.0.0.1:47561/callback',
   anilistLogout: () => invoke('anilist:logout'),
-  repos: { fetch: (urls: string[]) => invoke('repos:fetch', urls) },
+  repos: {
+    fetch: (urls: string[]) => invoke('repos:fetch', urls),
+    pickFile: () => invoke('repos:pickFile'),
+    pathForFile: (f: File) => webUtils.getPathForFile(f),
+  },
   ext: {
     install: (meta: unknown) => invoke('ext:install', meta),
     uninstall: (id: string) => invoke('ext:uninstall', id),
+    addFrom: (source: string) => invoke('ext:addFrom', source),
+    pickFile: () => invoke('ext:pickFile'),
     call: (id: string, method: string, args: unknown[], ctx: unknown) => invoke('ext:call', id, method, args, ctx),
   },
   net: { register: (headers: Record<string, string>) => invoke('net:register', headers) },
@@ -36,6 +42,8 @@ contextBridge.exposeInMainWorld('lumina', {
     },
   },
   openExternal: (url: string) => invoke('shell:open', url),
+  /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */
+  coverApi: (url: string) => invoke('covers:get', url),
   update: {
     ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),

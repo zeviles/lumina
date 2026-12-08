@@ -50,7 +50,7 @@ open class Video(
     val preferred: Boolean = false,
     val subtitleTracks: List<Track> = emptyList(),
     val audioTracks: List<Track> = emptyList(),
-    val timestamps: List<Any> = emptyList(),
+    val timestamps: List<TimeStamp> = emptyList(),
     val mpvArgs: List<Pair<String, String>> = emptyList(),
     val ffmpegStreamArgs: List<Pair<String, String>> = emptyList(),
     val ffmpegVideoArgs: List<Pair<String, String>> = emptyList(),
@@ -92,6 +92,54 @@ open class Video(
         uri: Uri? = null,
         headers: Headers? = null,
     ) : this(url, quality, videoUrl, headers, emptyList(), emptyList())
+
+    // ───── Data-class API (extensions-lib 16 declares Video as a data class) ─────
+    // Extensions call copy(...) and componentN(); these match the data-class signatures exactly.
+
+    @Suppress("LongParameterList")
+    fun copy(
+        videoUrl: String = this.videoUrl ?: "",
+        videoTitle: String = this.videoTitle,
+        resolution: Int? = this.resolution,
+        bitrate: Int? = this.bitrate,
+        headers: Headers? = this.headers,
+        preferred: Boolean = this.preferred,
+        subtitleTracks: List<Track> = this.subtitleTracks,
+        audioTracks: List<Track> = this.audioTracks,
+        timestamps: List<TimeStamp> = this.timestamps,
+        mpvArgs: List<Pair<String, String>> = this.mpvArgs,
+        ffmpegStreamArgs: List<Pair<String, String>> = this.ffmpegStreamArgs,
+        ffmpegVideoArgs: List<Pair<String, String>> = this.ffmpegVideoArgs,
+        internalData: String = this.internalData,
+        initialized: Boolean = this.initialized,
+    ): Video = Video(
+        videoUrl, videoTitle, resolution, bitrate, headers, preferred, subtitleTracks, audioTracks,
+        timestamps, mpvArgs, ffmpegStreamArgs, ffmpegVideoArgs, internalData, initialized,
+    ).also { it.isWorking = isWorking }
+
+    operator fun component1(): String = videoUrl ?: ""
+    operator fun component2(): String = videoTitle
+    operator fun component3(): Int? = resolution
+    operator fun component4(): Int? = bitrate
+    operator fun component5(): Headers? = headers
+    operator fun component6(): Boolean = preferred
+    operator fun component7(): List<Track> = subtitleTracks
+    operator fun component8(): List<Track> = audioTracks
+    operator fun component9(): List<TimeStamp> = timestamps
+    operator fun component10(): List<Pair<String, String>> = mpvArgs
+    operator fun component11(): List<Pair<String, String>> = ffmpegStreamArgs
+    operator fun component12(): List<Pair<String, String>> = ffmpegVideoArgs
+    operator fun component13(): String = internalData
+    operator fun component14(): Boolean = initialized
+
+    override fun equals(other: Any?): Boolean =
+        this === other || (other is Video && other.videoUrl == videoUrl && other.videoTitle == videoTitle &&
+            other.resolution == resolution && other.bitrate == bitrate && other.headers == headers &&
+            other.internalData == internalData)
+
+    override fun hashCode(): Int = listOf(videoUrl, videoTitle, resolution, bitrate, internalData).hashCode()
+
+    override fun toString(): String = "Video(videoTitle=$videoTitle, videoUrl=$videoUrl, resolution=$resolution)"
 
     @Transient
     @Volatile

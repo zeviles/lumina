@@ -4,6 +4,8 @@ import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
 import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.Hoster
+import eu.kanade.tachiyomi.animesource.model.HttpServer
+import eu.kanade.tachiyomi.animesource.model.ThumbnailInfo
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
@@ -44,6 +46,9 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
      * incompatible, you may increase this value and it'll be considered as a new source.
      */
     open val versionId = 1
+
+    /** The site's home page (Animiru API). */
+    open fun getHomeUrl(): String = baseUrl
 
     /**
      * ID of the source. By default it uses a generated id using the first 16 characters (64 bits)
@@ -334,7 +339,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
     // ───── extensions-lib 16 (Lumina): seasons and hosters ─────
 
     /** Seasons of an anime, for sources that split a show into season entries. */
-    open suspend fun getSeasonList(anime: SAnime): List<SAnime> =
+    override suspend fun getSeasonList(anime: SAnime): List<SAnime> =
         client.newCall(seasonListRequest(anime)).awaitSuccess().let { seasonListParse(it) }
 
     protected open fun seasonListRequest(anime: SAnime): Request = GET(baseUrl + anime.url, headers)
@@ -343,7 +348,7 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         throw UnsupportedOperationException("Not used")
 
     /** The servers ("hosters") an episode is available on. */
-    open suspend fun getHosterList(episode: SEpisode): List<Hoster> =
+    override suspend fun getHosterList(episode: SEpisode): List<Hoster> =
         client.newCall(hosterListRequest(episode)).awaitSuccess().let { hosterListParse(it) }
 
     protected open fun hosterListRequest(episode: SEpisode): Request = GET(baseUrl + episode.url, headers)
@@ -352,13 +357,30 @@ abstract class AnimeHttpSource : AnimeCatalogueSource {
         throw UnsupportedOperationException("Not used")
 
     /** Videos of one hoster. */
-    open suspend fun getVideoList(hoster: Hoster): List<Video> =
+    override suspend fun getVideoList(hoster: Hoster): List<Video> =
         client.newCall(videoListRequest(hoster)).awaitSuccess().let { videoListParse(it, hoster) }
 
     protected open fun videoListRequest(hoster: Hoster): Request = GET(hoster.hosterUrl, headers)
 
     protected open fun videoListParse(response: Response, hoster: Hoster): List<Video> =
         throw UnsupportedOperationException("Not used")
+
+    // ───── Related anime (Anikku API) ─────
+    override val supportsRelatedAnimes: Boolean get() = true
+
+    override suspend fun fetchRelatedAnimeList(anime: SAnime): List<SAnime> =
+        client.newCall(relatedAnimeListRequest(anime)).awaitSuccess().let { relatedAnimeListParse(it) }
+
+    protected open fun relatedAnimeListRequest(anime: SAnime): Request = animeDetailsRequest(anime)
+
+    protected open fun relatedAnimeListParse(response: Response): List<SAnime> = popularAnimeParse(response).animes
+
+    // ───── Player extras (Animiru API) ─────
+    /** Seek-bar preview sprites. Lumina's player doesn't show them yet. */
+    open suspend fun getVideoThumbnails(video: Video): ThumbnailInfo? = null
+
+    /** A local server the extension runs for its videos (started by the extension itself). */
+    open fun createHttpServer(): HttpServer? = null
 
     /** Finishes a lazily-resolved video (lib 16). */
     open suspend fun resolveVideo(video: Video): Video? = video

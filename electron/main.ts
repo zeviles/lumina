@@ -9,8 +9,10 @@ import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
-import { indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../src/lib/repoParse';
+import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
+import { isPbUrl } from '../src/lib/pbRepo';
 import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
+import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -31,26 +33,56 @@ const storeFile = () => path.join(userDir(), 'lumina.json');
 let store: Record<string, any> = {};
 let saveTimer: NodeJS.Timeout | undefined;
 
-function loadStore() {
+// The store is written to a temp file and renamed over the old one (never half-written, even if Lumina
+// is closed mid-save, e.g. by an update), and the previous good copy is kept as lumina.json.bak.
+// The AniList login also lives in its own small file, so it survives anything that happens to the store.
+const authFile = () => path.join(userDir(), 'auth.json');
+function readJson(file: string): any {
   try {
-    store = JSON.parse(fs.readFileSync(storeFile(), 'utf8'));
+    const v = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return v && typeof v === 'object' ? v : undefined;
   } catch {
-    store = {};
+    return undefined;
+  }
+}
+function writeAtomic(file: string, text: string) {
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, text);
+  try {
+    if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak`);
+  } catch {
+    /* keep going: the new copy matters more */
+  }
+  fs.renameSync(tmp, file);
+}
+function loadStore() {
+  store = readJson(storeFile()) ?? readJson(`${storeFile()}.bak`) ?? {};
+  const auth = readJson(authFile());
+  if (auth && (auth.tokenEnc || auth.token)) store.auth = auth;
+  else if (store.auth?.tokenEnc || store.auth?.token) saveAuth(); // logins from before auth.json existed
+}
+function writeStoreNow() {
+  try {
+    writeAtomic(storeFile(), JSON.stringify(store));
+  } catch (e) {
+    console.error('store save failed', e);
+  }
+}
+function saveAuth() {
+  try {
+    if (store.auth) writeAtomic(authFile(), JSON.stringify(store.auth));
+    else fs.rmSync(authFile(), { force: true });
+  } catch (e) {
+    console.error('auth save failed', e);
   }
 }
 function saveStore() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    fsp.writeFile(storeFile(), JSON.stringify(store)).catch((e) => console.error('store save failed', e));
-  }, 300);
+  saveTimer = setTimeout(writeStoreNow, 300);
 }
 function flushStore() {
   clearTimeout(saveTimer);
-  try {
-    fs.writeFileSync(storeFile(), JSON.stringify(store));
-  } catch (e) {
-    console.error(e);
-  }
+  writeStoreNow();
 }
 
 // ───────────────────────── Repositories ─────────────────────────
@@ -66,7 +98,7 @@ function resolveRepoUrl(u: string): string {
   u = u.trim();
   if (u === BUILTIN_REPO) return builtinRepoIndex();
   if (/^[a-zA-Z]:[\\/]/.test(u) || u.startsWith('/') || u.startsWith('\\\\')) {
-    const p = u.endsWith('.json') ? u : path.join(u, 'index.json');
+    const p = u.endsWith('.json') || isPbUrl(u) ? u : path.join(u, 'index.json');
     return pathToFileURL(p).href;
   }
   return resolveRemoteRepoUrl(u);
@@ -74,17 +106,46 @@ function resolveRepoUrl(u: string): string {
 
 async function readText(url: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<string> {
   if (url.startsWith('file:')) return fsp.readFile(fileURLToPath(url), 'utf8');
-  const r = await mediaFetch(url, headers, { signal });
+  const r = await cfFetch(url, headers, { signal });
   if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
   return r.text();
 }
 
+async function readBytes(url: string): Promise<Uint8Array> {
+  if (url.startsWith('file:')) return new Uint8Array(await fsp.readFile(fileURLToPath(url)));
+  // Through the Cloudflare path too: .pb repositories and extension files can sit behind a check.
+  const r = await cfFetch(url, {}, {});
+  if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
 async function fetchRepo(url: string): Promise<RepoResult> {
   try {
-    return await loadRepo(indexCandidates(resolveRepoUrl(url)), (u) => readText(u), url);
+    return await loadRepo(indexCandidates(resolveRepoUrl(url)), (u) => readText(u), url, readBytes);
   } catch (e: any) {
-    return { url, name: url, error: String(e?.message ?? e), extensions: [] };
+    return { url, name: url, error: friendlyNetError(e, url), extensions: [] };
   }
+}
+
+/** Chromium's net::ERR_… codes, in words people can act on. */
+function friendlyNetError(e: unknown, url: string): string {
+  const msg = String((e as Error)?.message ?? e);
+  let host = '';
+  try {
+    host = new URL(url.replace(/^[a-z]+:\/\/add-repo\?url=/i, '')).hostname;
+  } catch {
+    /* not a URL */
+  }
+  const where = host || 'the site';
+  if (/NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED/.test(msg)) return `${where} doesn't exist (or your DNS can't find it). Check the link.`;
+  if (/INTERNET_DISCONNECTED|NETWORK_CHANGED/.test(msg)) return "You're offline. Check your connection and try again.";
+  if (/CONNECTION_REFUSED|CONNECTION_CLOSED|CONNECTION_RESET|HTTP2_PROTOCOL_ERROR|EMPTY_RESPONSE|SSL_PROTOCOL_ERROR|CONNECTION_ABORTED/.test(msg))
+    return `${where} closed the connection. The site may be down, or blocked on your network (a VPN can help).`;
+  if (/TIMED_OUT/.test(msg)) return `${where} took too long to answer. Try again later.`;
+  if (/CERT_|SSL/.test(msg)) return `${where} has a broken security certificate, so Lumina won't load it.`;
+  if (/HTTP 404/.test(msg)) return 'Nothing at that link (404). Check that it points to a repository (an index.min.json, a GitHub repo, or a repo link from the source).';
+  if (/HTTP 403/.test(msg)) return `${where} refused the request (403).`;
+  return msg;
 }
 
 // ───────────────────────── Extension host ─────────────────────────
@@ -94,15 +155,27 @@ const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Err
 
 function getHost(): UtilityProcess {
   if (host) return host;
-  const h = utilityProcess.fork(path.join(__dirname, 'extHost.js'), [], { serviceName: 'Lumina Extensions' });
-  h.on('message', (m: { reqId: number; ok: boolean; result?: unknown; error?: string }) => {
+  const h = utilityProcess.fork(path.join(__dirname, 'extHost.js'), [], { serviceName: 'Lumina Extensions', stdio: 'pipe' });
+  // The host's console output and crash reports end up in the main process log.
+  h.stdout?.on('data', (d) => process.stdout.write(`[ext] ${d}`));
+  h.stderr?.on('data', (d) => process.stderr.write(`[ext] ${d}`));
+  h.on('message', (m: { reqId: number; ok: boolean; result?: unknown; error?: string; cf?: number; req?: any }) => {
+    if (m.cf != null) {
+      // A JS extension hit a Cloudflare check: make the request with Lumina's browser engine.
+      void browserFetchForExtension(m.req ?? {}).then(
+        (result) => h.postMessage({ cfReply: m.cf, ok: true, result }),
+        (e) => h.postMessage({ cfReply: m.cf, ok: false, error: String(e?.message ?? e) }),
+      );
+      return;
+    }
     const p = pending.get(m.reqId);
     if (!p) return;
     pending.delete(m.reqId);
     if (m.ok) p.resolve(m.result);
     else p.reject(new Error(m.error));
   });
-  h.on('exit', () => {
+  h.on('exit', (code) => {
+    if (code) console.error(`[ext] extension host exited with code ${code}`);
     if (host === h) host = null;
     for (const p of pending.values()) p.reject(new Error('The extension host stopped unexpectedly'));
     pending.clear();
@@ -117,6 +190,8 @@ function getHost(): UtilityProcess {
 const apkDir = () => path.join(extDir(), 'apk');
 const apkFile = (id: string) => path.join(apkDir(), `${id}.apk`);
 const APK_METHODS = ['getPopular', 'getLatest', 'search', 'getFilters', 'getDetails', 'getEpisodes', 'getStreams'];
+/** Mihon / Tachiyomi manga APKs (same bridge). */
+const MANGA_APK_METHODS = ['getPopular', 'getLatest', 'search', 'getFilters', 'getDetails', 'getChapters', 'getPages'];
 
 let bridge: import('node:child_process').ChildProcessWithoutNullStreams | null = null;
 let bridgeReady: Promise<void> | null = null;
@@ -146,12 +221,21 @@ function startBridge(): Promise<void> {
   if (bridge && bridgeReady) return bridgeReady;
   const cwd = path.join(userDir(), 'aniyomi');
   fs.mkdirSync(cwd, { recursive: true });
-  // dex2jar output has no stack-map frames, so the JVM's verifier rejects it: skip verification for
-  // app classes (the JDK's own classes are still verified). Never let Playwright download a browser.
-  const args = ['-XX:+UnlockDiagnosticVMOptions', '-XX:-BytecodeVerificationRemote', '-Xmx512m', '-Dfile.encoding=UTF-8', '-jar', bridgeJar()];
+  // The bridge adds stack-map frames to converted APK code, so the JVM verifies it normally: a broken
+  // method fails that one call instead of crashing the JVM. Never let Playwright download a browser.
+  // -Xss: Android gives threads bigger stacks than Java's default; deep regex work in some extensions needs it.
+  const args = ['-Xmx512m', '-Xss256m', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
   const env = { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' };
   const p = spawn(javaExe(), args, { cwd, env, windowsHide: true });
   bridge = p;
+  // Extensions' WebViews: hidden windows that talk to this bridge process.
+  initWebViews({
+    write: (o) => {
+      if (!p.killed && p.stdin?.writable) p.stdin.write(JSON.stringify(o) + '\n');
+    },
+    userAgent: BROWSER_UA,
+    clearanceCookies: (url) => cfSession().cookies.get({ url }),
+  });
   let buf = '';
   let errTail = '';
   bridgeReady = new Promise<void>((resolve, reject) => {
@@ -166,10 +250,19 @@ function startBridge(): Promise<void> {
         const line = buf.slice(0, nl).trim();
         buf = buf.slice(nl + 1);
         if (!line) continue;
-        let m: { id: number; ok: boolean; result?: unknown; error?: string };
+        let m: { id: number; ok: boolean; result?: unknown; error?: string; host?: number; op?: string; args?: any; wvr?: number };
         try {
           m = JSON.parse(line);
         } catch {
+          continue;
+        }
+        if (m.host != null) {
+          void answerBridge(p, m.host, m.op ?? '', m.args ?? {});
+          continue;
+        }
+        // The bridge answering a WebView event (see webview.ts).
+        if (m.wvr != null) {
+          webViewReply(m.wvr, m.result);
           continue;
         }
         if (m.id === 0) {
@@ -186,8 +279,11 @@ function startBridge(): Promise<void> {
     p.stderr.setEncoding('utf8');
     p.stderr.on('data', (chunk: string) => {
       errTail = (errTail + chunk).slice(-2000);
+      // LUMINA_BRIDGE_DEBUG=1: show the bridge's Java log (stack traces) in the app's own output.
+      if (process.env.LUMINA_BRIDGE_DEBUG === '1') process.stderr.write(`[bridge] ${chunk}`);
     });
     p.on('exit', (code) => {
+      closeAllWebViews();
       if (bridge === p) {
         bridge = null;
         bridgeReady = null;
@@ -211,9 +307,14 @@ async function bridgeCall(req: Record<string, unknown>, timeoutMs = 95_000): Pro
   await startBridge();
   const id = ++bridgeSeq;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (bridgePending.delete(id)) reject(new Error('The extension took too long to respond'));
-    }, timeoutMs);
+    // The deadline waits while a Cloudflare check window is open: the user may be solving it.
+    let timer: NodeJS.Timeout;
+    const arm = (ms: number) =>
+      (timer = setTimeout(() => {
+        if (cfOpen > 0) return arm(5000);
+        if (bridgePending.delete(id)) reject(new Error('The extension took too long to respond'));
+      }, ms));
+    arm(timeoutMs);
     bridgePending.set(id, {
       resolve: (v) => (clearTimeout(timer), resolve(v)),
       reject: (e) => (clearTimeout(timer), reject(e)),
@@ -222,35 +323,462 @@ async function bridgeCall(req: Record<string, unknown>, timeoutMs = 95_000): Pro
   });
 }
 
+// ───────────────────────── Requests from the bridge ─────────────────────────
+/** The User-Agent of Lumina's own Chromium, without the Electron and app tokens. Extensions default to it. */
+const BROWSER_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
+let cfOpen = 0;
+const cfSolving = new Map<string, Promise<Electron.Cookie[]>>();
+
+async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: string, args: any) {
+  const send = (o: object) => {
+    if (!p.killed && p.stdin?.writable) p.stdin.write(JSON.stringify({ host, ...o }) + '\n');
+  };
+  try {
+    if (op === 'fetch') {
+      send({ ok: true, result: await browserFetchForExtension(args) });
+      return;
+    }
+    if (op.startsWith('wv.')) {
+      send({ ok: true, result: await webViewOp(op, args) });
+      return;
+    }
+    if (op !== 'cf') throw new Error(`Unknown request ${op}`);
+    // Same rules as cfFetch: a blocked site, or a check that just failed / was closed, doesn't open another window.
+    const cfUrl = new URL(String(args.url));
+    const blockedAt = cfBlockedAt.get(cfUrl.origin);
+    if (blockedAt && Date.now() - blockedAt < CF_BLOCK_MS) throw cfBlockError(cfUrl.hostname);
+    const failedAt = cfFailedAt.get(cfUrl.origin);
+    if (failedAt && Date.now() - failedAt < CF_RETRY_MS)
+      throw new Error(`${cfUrl.hostname}'s Cloudflare check wasn't passed a moment ago. Try again in a few minutes.`);
+    let cookies: Electron.Cookie[];
+    try {
+      cookies = await solveCloudflare(String(args.url), String(args.userAgent || ''));
+      cfFailedAt.delete(cfUrl.origin);
+    } catch (e) {
+      if ((e as Error).message === CF_BLOCKED) {
+        cfBlockedAt.set(cfUrl.origin, Date.now());
+        throw cfBlockError(cfUrl.hostname);
+      }
+      cfFailedAt.set(cfUrl.origin, Date.now());
+      throw e;
+    }
+    send({
+      ok: true,
+      result: {
+        cookies: cookies.map((c) => ({
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path,
+          expires: c.expirationDate,
+          secure: c.secure,
+          httpOnly: c.httpOnly,
+        })),
+      },
+    });
+  } catch (e: any) {
+    send({ ok: false, error: e?.message ?? String(e) });
+  }
+}
+
+/** The session that passes Cloudflare checks and makes the requests that need them (shared cookies). */
+const cfSession = () => session.fromPartition('persist:lumina-cf');
+/** Origins that needed a Cloudflare check: requests to them use the browser User-Agent the check was passed with. */
+const cfOrigins = new Set<string>();
+/** Origins whose check failed recently: don't open a window for them again straight away. */
+const cfFailedAt = new Map<string, number>();
+/** Origins that answered with Cloudflare's "you have been blocked" page: no window, a clear error instead. */
+const cfBlockedAt = new Map<string, number>();
+/** A failed or closed check isn't retried (no new window) for this long. */
+const CF_RETRY_MS = 10 * 60_000;
+const CF_BLOCK_MS = 30 * 60_000;
+const CF_BLOCKED = 'cf-blocked';
+const CF_BLOCK_PAGE = /you have been blocked|cf-error-details|error code:?\s*10(0[0-9]|1[0-9]|20)\b|access denied \| [^<]*cloudflare/i;
+const cfBlockError = (host: string) =>
+  new Error(
+    `${host} is blocking Lumina (Cloudflare "you have been blocked", not a check you can pass). The site may only allow some countries or networks. Try again later, use a VPN, or pick another source.`,
+  );
+
+/** Is this response Cloudflare's challenge page (rather than the site's own answer)? */
+function isCfChallenge(r: Response): boolean {
+  if (r.status !== 403 && r.status !== 503 && r.status !== 429) return false;
+  if (r.headers.get('cf-mitigated') === 'challenge') return true;
+  return /cloudflare/i.test(r.headers.get('server') ?? '') && /text\/html/i.test(r.headers.get('content-type') ?? '') && r.status !== 429;
+}
+
+/**
+ * mediaFetch that gets past Cloudflare: when the answer is a challenge page, the check is passed in a browser
+ * window (hidden unless the site wants a click) and the request is made again with its clearance.
+ */
+async function cfFetch(url: string, headers: Record<string, string> = {}, init: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {}): Promise<Response> {
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    /* not a URL: mediaFetch reports it */
+  }
+  const withUa = () => (cfOrigins.has(origin) ? { ...dropHeader(headers, 'user-agent'), 'User-Agent': BROWSER_UA } : headers);
+  const r = await mediaFetch(url, withUa(), init);
+  if (!isCfChallenge(r) || !origin || init.signal?.aborted) return r;
+  const host = new URL(url).hostname;
+  const blocked = cfBlockedAt.get(origin);
+  if (blocked && Date.now() - blocked < CF_BLOCK_MS) throw cfBlockError(host);
+  const failed = cfFailedAt.get(origin);
+  if (failed && Date.now() - failed < CF_RETRY_MS) return r;
+  // "Sorry, you have been blocked" (a Cloudflare firewall rule, often by country) is not a check anyone can pass:
+  // say so, and don't open a window for it.
+  if (r.headers.get('cf-mitigated') !== 'challenge') {
+    const text = await r.clone().text().catch(() => '');
+    if (CF_BLOCK_PAGE.test(text)) {
+      cfBlockedAt.set(origin, Date.now());
+      void r.body?.cancel().catch(() => {});
+      throw cfBlockError(host);
+    }
+  }
+  void r.body?.cancel().catch(() => {});
+  try {
+    await solveCloudflare(url, BROWSER_UA);
+  } catch (e) {
+    if ((e as Error).message === CF_BLOCKED) {
+      cfBlockedAt.set(origin, Date.now());
+      throw cfBlockError(host);
+    }
+    cfFailedAt.set(origin, Date.now());
+    throw new Error(`${host} is behind a Cloudflare check that wasn't passed (${(e as Error).message})`);
+  }
+  cfOrigins.add(origin);
+  cfFailedAt.delete(origin);
+  return mediaFetch(url, withUa(), init);
+}
+
+function dropHeader(h: Record<string, string>, name: string) {
+  return Object.fromEntries(Object.entries(h).filter(([k]) => k.toLowerCase() !== name));
+}
+
+/** Headers Chromium sets itself (or refuses from callers). */
+const BROWSER_OWNED = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'transfer-encoding', 'keep-alive', 'te', 'upgrade', 'cookie']);
+
+/**
+ * A request for an extension (APK bridge or JS host) made by Lumina's browser engine: same network stack and
+ * cookies as the window that passed the Cloudflare check, so the site sees a browser.
+ * args: { url, method, headers, body (base64), cookies: [{ name, value, domain, path }] }
+ */
+async function browserFetchForExtension(args: any) {
+  const url = String(args.url);
+  const ses = cfSession();
+  const headers: Record<string, string> = {};
+  for (const [k, v] of Object.entries((args.headers ?? {}) as Record<string, string>)) {
+    if (k.toLowerCase() === 'cookie') {
+      // A Cookie header the extension set itself: put it in the session's jar.
+      for (const part of String(v).split(';')) {
+        const i = part.indexOf('=');
+        if (i > 0) await ses.cookies.set({ url, name: part.slice(0, i).trim(), value: part.slice(i + 1).trim() }).catch(() => {});
+      }
+    } else if (!BROWSER_OWNED.has(k.toLowerCase())) headers[k] = String(v);
+  }
+  for (const c of (args.cookies ?? []) as { name: string; value: string; domain?: string; path?: string }[]) {
+    await ses.cookies.set({ url, name: c.name, value: c.value, path: c.path || '/', domain: c.domain || undefined }).catch(() => {});
+  }
+  const method = String(args.method || 'GET').toUpperCase();
+  const body = args.body && method !== 'GET' && method !== 'HEAD' ? Buffer.from(String(args.body), 'base64') : undefined;
+  const r = await cfFetch(url, headers, { method, body, redirect: 'follow' });
+  const buf = Buffer.from(await r.arrayBuffer());
+  const outHeaders: Record<string, string> = {};
+  r.headers.forEach((v, k) => (outHeaders[k] = v));
+  const cookies = await ses.cookies.get({ url: r.url || url }).catch(() => [] as Electron.Cookie[]);
+  return {
+    status: r.status,
+    statusText: r.statusText,
+    url: r.url || url,
+    headers: outHeaders,
+    body: buf.toString('base64'),
+    cookies: cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.expirationDate, secure: c.secure, httpOnly: c.httpOnly })),
+  };
+}
+
+/**
+ * Passes a site's Cloudflare check the way Aniyomi does with its WebView: load the page in a real browser
+ * with the extension's User-Agent and wait for the clearance cookie. The window stays hidden while the
+ * check runs by itself, and shows when the site wants the user to tick the box.
+ */
+function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+  const origin = new URL(url).origin;
+  const running = cfSolving.get(origin);
+  if (running) return running;
+  const job = new Promise<Electron.Cookie[]>((resolve, reject) => {
+    const ses = cfSession();
+    const host = new URL(url).hostname;
+    const started = Date.now();
+    let calm = 0;
+    const cf = new BrowserWindow({
+      width: 520,
+      height: 680,
+      show: false,
+      parent: win ?? undefined,
+      autoHideMenuBar: true,
+      title: `Checking ${host}…`,
+      backgroundColor: '#09080f',
+      webPreferences: { session: ses, sandbox: true, contextIsolation: true },
+    });
+    cfOpen++;
+    let finished = false;
+    const finish = (err: Error | null, cookies?: Electron.Cookie[]) => {
+      if (finished) return;
+      finished = true;
+      clearInterval(poll);
+      clearTimeout(reveal);
+      clearTimeout(giveUp);
+      cfOpen--;
+      if (!cf.isDestroyed()) cf.destroy();
+      if (err) reject(err);
+      else resolve(cookies!);
+    };
+    const reveal = setTimeout(() => {
+      if (cf.isDestroyed()) return;
+      cf.setTitle(`${host}: confirm you're human, then this window closes by itself`);
+      cf.show();
+      cf.focus();
+    }, 8000);
+    const giveUp = setTimeout(() => finish(new Error('the check took too long')), 4 * 60_000);
+    let polling = false;
+    const poll = setInterval(async () => {
+      if (cf.isDestroyed() || polling) return;
+      polling = true;
+      try {
+        const title = cf.webContents.getTitle();
+        const cookies = await ses.cookies.get({ url });
+        const cleared = cookies.some((c) => c.name === 'cf_clearance');
+        const titleSaysChallenge = /just a moment|attention required|un instant|einen moment|un momento|checking your browser|security verification/i.test(title);
+        // Cloudflare's own challenge page and widget. (Not the plain /cdn-cgi/challenge-platform/ script: Cloudflare
+        // adds that to ordinary pages too.) executeJavaScript waits for the page to stop loading, which some sites
+        // never do, so it gets a short deadline: no answer counts as "unknown", not as "still on the challenge".
+        const challengeDom = await Promise.race([
+          cf.webContents
+            .executeJavaScript(
+              `!!document.querySelector('#challenge-form, #challenge-stage, #challenge-running, #cf-challenge-running, #turnstile-wrapper, script[src*="/cdn-cgi/challenge-platform/h/"], iframe[src*="challenges.cloudflare.com"]')`,
+              true,
+            )
+            .catch(() => null),
+          new Promise<null>((r) => setTimeout(() => r(null), 1500)),
+        ]);
+        // A firewall block page ("Sorry, you have been blocked"): there's nothing to tick, so don't show it.
+        const blockedPage = await Promise.race([
+          cf.webContents
+            .executeJavaScript(
+              `!!document.querySelector('#cf-error-details, .cf-error-code') || /you have been blocked/i.test(document.body ? document.body.innerText : '')`,
+              true,
+            )
+            .catch(() => false),
+          new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
+        ]);
+        if (blockedPage) return finish(new Error(CF_BLOCKED));
+        const loading = cf.webContents.isLoading();
+        if (process.env.LUMINA_CF_DEBUG) console.log(`[cf] ${host} title="${title}" cleared=${cleared} loading=${loading} dom=${challengeDom}`);
+        // Cleared and off Cloudflare's page: done, even if the site itself is still loading ads.
+        if (cleared && !titleSaysChallenge && challengeDom !== true) return finish(null, cookies);
+        // The browser was let through without a challenge (Cloudflare only stopped the extension's client):
+        // nothing to wait for. Requests then go through this browser engine.
+        const onChallenge = titleSaysChallenge || challengeDom === true || (loading && challengeDom === null);
+        calm = onChallenge ? 0 : calm + 1;
+        if (calm >= 2 && Date.now() - started > 2500) finish(null, cookies);
+      } catch {
+        /* window going away */
+      } finally {
+        polling = false;
+      }
+    }, 1000);
+    cf.on('closed', () => finish(new Error("the check window was closed before it finished")));
+    cf.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    // A stale clearance is why we're here: drop it so a fresh one is issued for this User-Agent.
+    ses.cookies
+      .get({ url, name: 'cf_clearance' })
+      .then((old) => Promise.all(old.map((c) => ses.cookies.remove(url, c.name))))
+      .catch(() => {})
+      .then(() => cf.loadURL(url, { userAgent: userAgent || BROWSER_UA }))
+      // Cloudflare's page reloads itself, which aborts the first load: only a dead connection is fatal.
+      .catch((e) => {
+        if (/NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE/.test(e.message))
+          finish(new Error(`couldn't reach ${host} (${e.message})`));
+      });
+  });
+  cfSolving.set(origin, job);
+  job.finally(() => cfSolving.delete(origin)).catch(() => {});
+  return job;
+}
+
+async function runCfSelfTest(urls: string[]) {
+  // Stands in for the main window: without one, closing a check window would quit the app (window-all-closed).
+  win = new BrowserWindow({ show: false });
+  for (const url of urls.map((u) => u.trim()).filter(Boolean)) {
+    const t0 = Date.now();
+    try {
+      const plain = await mediaFetch(url);
+      const plainCf = isCfChallenge(plain);
+      void plain.body?.cancel().catch(() => {});
+      const r = await cfFetch(url);
+      const text = await r.text();
+      const title = /<title[^>]*>([^<]*)/i.exec(text)?.[1]?.trim() ?? '';
+      const cookies = await cfSession().cookies.get({ url });
+      console.log(
+        `[cf-test] ${url}\n  first try: ${plain.status}${plainCf ? ' (challenge)' : ''}\n  final: ${r.status} challenge=${isCfChallenge(r)} title="${title.slice(0, 80)}" bytes=${text.length} cf_clearance=${cookies.some((c) => c.name === 'cf_clearance')} ${Date.now() - t0}ms`,
+      );
+    } catch (e) {
+      console.log(`[cf-test] ${url}\n  FAILED: ${(e as Error).message} ${Date.now() - t0}ms`);
+    }
+  }
+  // The same URLs from a JS extension (Node's fetch, non-browser User-Agent) through the extension host.
+  const file = path.join(app.getPath('temp'), 'lumina-cf-test-ext.js');
+  await fsp.writeFile(
+    file,
+    `module.exports.search = async (q) => { let r; try { r = await fetch(q, { headers: { 'User-Agent': 'okhttp/4.12.0' } }); } catch (e) { throw new Error(e.message + ' / ' + (e.cause && (e.cause.code || e.cause.message))); } const t = await r.text();
+       return { status: r.status, title: ((/<title[^>]*>([^<]*)/i.exec(t) || [])[1] || '').trim().slice(0, 80), bytes: t.length }; };`,
+  );
+  for (const url of urls.map((u) => u.trim()).filter(Boolean)) {
+    const t0 = Date.now();
+    const reqId = ++seq;
+    const res = await new Promise<unknown>((resolve, reject) => {
+      pending.set(reqId, { resolve, reject });
+      getHost().postMessage({ reqId, file, method: 'search', args: [url, 1, {}], ctx: {} });
+    }).catch((e) => ({ error: (e as Error).message }));
+    console.log(`[cf-test ext] ${url} -> ${JSON.stringify(res)} ${Date.now() - t0}ms`);
+  }
+  app.quit();
+}
+
 async function fetchToFile(url: string, dest: string) {
   if (url.startsWith('file:')) {
     await fsp.copyFile(fileURLToPath(url), dest);
     return;
   }
-  const r = await mediaFetch(url, {}, {});
+  const r = await cfFetch(url, {}, {});
   if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} for ${url}`);
   const tmp = `${dest}.part`;
   await pipeline(Readable.fromWeb(r.body as any), fs.createWriteStream(tmp));
-  await fsp.rename(tmp, dest);
+  await retryFs(() => fsp.rename(tmp, dest));
+}
+
+const LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+/** Windows keeps a file locked while antivirus scans it or another process still has it open: wait it out. */
+async function retryFs<T>(op: () => Promise<T>, tries = 8): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await op();
+    } catch (e: any) {
+      if (!LOCK_CODES.has(e?.code) || i >= tries - 1) throw e;
+      await sleep(Math.min(150 * 2 ** i, 1500));
+    }
+  }
+}
+
+/** Stops the extension bridge (it restarts on the next call), so it lets go of every APK and jar. */
+async function stopBridge() {
+  const p = bridge;
+  if (!p) return;
+  bridge = null;
+  bridgeReady = null;
+  await new Promise<void>((res) => {
+    const t = setTimeout(res, 4000);
+    p.once('exit', () => (clearTimeout(t), res()));
+    p.kill();
+  });
+  await sleep(200);
+}
+
+/** A rename that gets past Windows file locks: retries, then restarts the bridge (which may hold the file). */
+async function renameLocked(from: string, to: string) {
+  try {
+    await retryFs(() => fsp.rename(from, to), 5);
+  } catch (e: any) {
+    if (!LOCK_CODES.has(e?.code)) throw e;
+    await stopBridge();
+    await retryFs(() => fsp.rename(from, to), 8);
+  }
+}
+const rmLocked = (p: string) => retryFs(() => fsp.rm(p, { force: true }), 6);
+
+/** Deletes an APK extension's converted jars (all cache versions) and, with `apk`, the APK itself. */
+async function removeApkFiles(id: string, apk: boolean, keep?: string) {
+  const names = await fsp.readdir(apkDir()).catch(() => [] as string[]);
+  for (const n of names) {
+    if (keep && n === path.basename(keep)) continue;
+    const ours = n.startsWith(`${id}.`) && (n.endsWith('.jar') || n.endsWith('.tmp') || n.endsWith('.download'));
+    const old = n.startsWith(`${id}.`) && n.endsWith('.old');
+    if (ours || (apk && (n === `${id}.apk` || old)) || n === `${id}.new.apk`) await rmLocked(path.join(apkDir(), n)).catch(() => {});
+  }
+}
+
+/**
+ * Downloads (or copies) an APK and installs it as `<id>.apk`. The bridge loads it once to check it's
+ * an Aniyomi extension and to convert it; if that fails, the previous version (if any) is put back.
+ * Returns the bridge's info ({ pkg, version, sources }).
+ */
+async function installApk(id: string, source: string, sha256?: string): Promise<any> {
+  await fsp.mkdir(apkDir(), { recursive: true });
+  const dest = apkFile(id);
+  const dl = path.join(apkDir(), `${id}.download`); // not .apk, so the bridge never caches it
+  // A fresh name each time: an earlier .old may still be locked.
+  const old = path.join(apkDir(), `${id}.${Date.now()}.old`);
+  await fetchToFile(source, dl);
+  if (sha256) {
+    const got = crypto.createHash('sha256').update(await fsp.readFile(dl)).digest('hex');
+    if (got !== sha256.toLowerCase()) {
+      await fsp.rm(dl, { force: true });
+      throw new Error('the download does not match the checksum in the repository');
+    }
+  }
+  // Release the old copy (the bridge keeps its jar open on Windows) before replacing files.
+  await bridgeCall({ op: 'unload', apk: dest }).catch(() => {});
+  let hadOld = false;
+  try {
+    if (fs.existsSync(dest)) {
+      await renameLocked(dest, old);
+      hadOld = true;
+    }
+    // Old converted jars go (the new APK is converted fresh); the download we're about to use stays.
+    await removeApkFiles(id, false, dl).catch(() => {});
+    await renameLocked(dl, dest);
+    const info = await bridgeCall({ op: 'info', apk: dest }, 180_000);
+    await rmLocked(old).catch(() => {}); // still locked: swept on the next start
+    return info;
+  } catch (e: any) {
+    await bridgeCall({ op: 'unload', apk: dest }).catch(() => {});
+    // If the old copy couldn't be moved aside, dest is still the working old copy: keep it.
+    if (hadOld || !fs.existsSync(dl)) await rmLocked(dest).catch(() => {});
+    await removeApkFiles(id, false).catch(() => {});
+    await rmLocked(dl).catch(() => {});
+    if (hadOld) await renameLocked(old, dest).catch(() => {});
+    if (LOCK_CODES.has(e?.code)) {
+      throw new Error(
+        "Windows is keeping the extension's file open (often an antivirus scan). Lumina kept the version you had: try again in a few seconds.",
+      );
+    }
+    throw e;
+  }
 }
 
 function callApkExtension(meta: ExtMeta, method: string, args: unknown[]) {
-  if (method === '__methods') return Promise.resolve(APK_METHODS);
+  const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
+  if (method === '__methods') return Promise.resolve(methods);
   if (method === '__settings') return Promise.resolve([]);
-  if (!APK_METHODS.includes(method)) return Promise.reject(new Error(`Aniyomi extensions don't implement ${method}()`));
+  if (!methods.includes(method)) return Promise.reject(new Error(`${meta.apk} extensions don't implement ${method}()`));
   return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: args ?? [] });
 }
 
 function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = store.installed?.[id];
   if (!meta) return Promise.reject(new Error(`Extension "${id}" is not installed`));
-  if (meta.apk === 'Aniyomi') return callApkExtension(meta, method, args);
+  if (meta.apk) return callApkExtension(meta, method, args);
   const file = path.join(extDir(), `${id}.js`);
   const reqId = ++seq;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      if (pending.delete(reqId)) reject(new Error(`${meta.name} took too long to respond`));
-    }, 45_000);
+    // The deadline waits while a Cloudflare check window is open: the user may be solving it.
+    let timer: NodeJS.Timeout;
+    const arm = (ms: number) =>
+      (timer = setTimeout(() => {
+        if (cfOpen > 0) return arm(5000);
+        if (pending.delete(reqId)) reject(new Error(`${meta.name} took too long to respond`));
+      }, ms));
+    arm(45_000);
     pending.set(reqId, {
       resolve: (v) => (clearTimeout(timer), resolve(v)),
       reject: (e) => (clearTimeout(timer), reject(e)),
@@ -260,10 +788,19 @@ function callExtension(id: string, method: string, args: unknown[], ctx: Record<
 }
 
 // ───────────────────────── Stream proxy (adds headers, fixes CORS) ─────────────────────────
-/** net.fetch with extension headers. Referer only survives with an explicit unsafe-url policy. */
+/**
+ * net.fetch with extension headers. Referer only survives with an explicit unsafe-url policy. An Origin
+ * header would turn the request into a CORS request that fails unless the server allows it (extensions'
+ * own local playlist servers don't), so it travels as X-Lumina-Origin and is put back just before sending.
+ */
 function mediaFetch(url: string, headers: Record<string, string> = {}, init: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {}) {
-  return net.fetch(url, { ...init, headers, referrerPolicy: 'unsafe-url' });
+  const h: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase() === 'origin' ? ORIGIN_HEADER : k] = v;
+  if (!Object.keys(h).some((k) => k.toLowerCase() === 'user-agent')) h['User-Agent'] = BROWSER_UA;
+  // The Cloudflare session holds the clearance cookies from passed checks (and the sites' own cookies).
+  return cfSession().fetch(url, { credentials: 'include', ...init, headers: h, referrerPolicy: 'unsafe-url' });
 }
+const ORIGIN_HEADER = 'X-Lumina-Origin';
 
 const headerSets = new Map<string, Record<string, string>>([['0', {}]]);
 
@@ -282,6 +819,176 @@ function passHeaders(from: Headers): Headers {
   return h;
 }
 
+// Manga pages: kept in memory (LRU, ~160 MB) so turning back, prefetch and re-opening a chapter are instant.
+type CachedImage = { type: string; body: Buffer };
+const imageCache = new Map<string, CachedImage>();
+const imageInflight = new Map<string, Promise<CachedImage>>();
+const IMAGE_CACHE_MAX = 160 * 1024 * 1024;
+const IMAGE_CACHE_ITEM = 12 * 1024 * 1024;
+let imageCacheBytes = 0;
+function putImage(k: string, v: CachedImage) {
+  const old = imageCache.get(k);
+  if (old) imageCacheBytes -= old.body.length;
+  imageCache.delete(k);
+  imageCache.set(k, v);
+  imageCacheBytes += v.body.length;
+  for (const [ok, ov] of imageCache) {
+    if (imageCacheBytes <= IMAGE_CACHE_MAX) break;
+    imageCache.delete(ok);
+    imageCacheBytes -= ov.body.length;
+  }
+}
+function imageHeaders(type: string, length: number) {
+  const h = new Headers({ 'content-type': type, 'content-length': String(length), 'cache-control': 'max-age=3600' });
+  h.set('access-control-allow-origin', '*');
+  h.set('access-control-expose-headers', '*');
+  return h;
+}
+
+// ── HLS read-ahead ──
+// hls.js downloads one segment at a time, so a host that is slow per connection starves the buffer.
+// When a segment is requested, the proxy also starts the next few in parallel and keeps them in memory
+// until the player asks for them. A seek drops read-ahead that is no longer needed.
+const READ_AHEAD = 3;
+const SEG_CACHE_MAX = 192 * 1024 * 1024;
+const SEG_TTL = 3 * 60_000;
+type SegBody = { status: number; type: string; body: Buffer };
+type SegEntry = { p: Promise<SegBody | null>; ctl: AbortController; at: number; size: number };
+/** Cache key → its position in the media playlist it came from. */
+const segOrder = new Map<string, { list: string[]; i: number }>();
+const segCache = new Map<string, SegEntry>();
+let segBytes = 0;
+
+function dropSeg(ck: string, abort = true) {
+  const e = segCache.get(ck);
+  if (!e) return;
+  segCache.delete(ck);
+  segBytes -= e.size;
+  if (abort) e.ctl.abort();
+}
+
+function trimSegCache() {
+  const now = Date.now();
+  for (const [k, e] of segCache) {
+    if (segBytes <= SEG_CACHE_MAX && now - e.at < SEG_TTL) break;
+    dropSeg(k);
+  }
+}
+
+/** Remembers the segment order of a media playlist (not byte-range playlists, where segments share a file). */
+function noteSegments(text: string, base: string, key: string) {
+  if (/#EXT-X-STREAM-INF|#EXT-X-BYTERANGE/.test(text)) return;
+  const list: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    try {
+      list.push(`${key} ${new URL(t, base).href}`);
+    } catch {
+      /* skip */
+    }
+  }
+  if (list.length < 2 || list.length > 20000) return;
+  list.forEach((ck, i) => segOrder.set(ck, { list, i }));
+  // Bound the index across many episodes.
+  if (segOrder.size > 60000) for (const k of [...segOrder.keys()].slice(0, segOrder.size - 60000)) segOrder.delete(k);
+}
+
+function prefetchAfter(ck: string) {
+  const pos = segOrder.get(ck);
+  if (!pos) return;
+  const want = new Set(pos.list.slice(pos.i + 1, pos.i + 1 + READ_AHEAD));
+  // A seek: read-ahead of this playlist outside the new window is wasted bandwidth.
+  for (const k of segCache.keys()) {
+    const o = segOrder.get(k);
+    if (o && o.list === pos.list && !want.has(k) && k !== ck) dropSeg(k);
+  }
+  for (const next of want) {
+    if (segCache.has(next)) continue;
+    const sp = next.indexOf(' ');
+    const key = next.slice(0, sp);
+    const target = next.slice(sp + 1);
+    const ctl = new AbortController();
+    const entry: SegEntry = { ctl, at: Date.now(), size: 0, p: Promise.resolve(null) };
+    entry.p = fetchRetry(target, { ...(headerSets.get(key) ?? {}) }, ctl.signal)
+      .then(async (r) => {
+        if (!r.ok) return null;
+        const body = Buffer.from(await r.arrayBuffer());
+        if (segCache.get(next) === entry) {
+          entry.size = body.length;
+          segBytes += body.length;
+          trimSegCache();
+        }
+        return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', body };
+      })
+      .catch(() => null);
+    segCache.set(next, entry);
+  }
+}
+
+/**
+ * mediaFetch that retries network errors and temporary host errors (408/425/429/5xx) a few times with a
+ * short backoff, so one hiccup on a segment host doesn't stall playback. Gives up at once when aborted.
+ */
+async function fetchRetry(url: string, headers: Record<string, string>, signal?: AbortSignal, tries = 3): Promise<Response> {
+  let last: unknown;
+  for (let a = 0; a < tries; a++) {
+    if (signal?.aborted) throw new Error('aborted');
+    try {
+      const r = await cfFetch(url, headers, { signal, bypassCustomProtocolHandlers: true });
+      if (![408, 425, 429, 500, 502, 503, 504].includes(r.status) || isCfChallenge(r) || a === tries - 1) return r;
+      last = new Error(`HTTP ${r.status}`);
+      void r.body?.cancel().catch(() => {});
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      last = e;
+    }
+    await sleep(300 * (a + 1) ** 2);
+  }
+  throw last;
+}
+
+/**
+ * Passes an upstream body through, pulling only as fast as the reader does. When the reader cancels, or
+ * stops reading for a while (a video element that moved on without cancelling), the upstream fetch is
+ * aborted so its connection is freed.
+ */
+const IDLE_ABORT_MS = 20_000;
+function cancellable(body: ReadableStream<Uint8Array>, ctl: AbortController): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  let idle: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    clearTimeout(idle);
+    ctl.abort();
+    reader.cancel().catch(() => {});
+  };
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(c) {
+        clearTimeout(idle);
+        try {
+          const { done, value } = await reader.read();
+          if (done) return c.close();
+          c.enqueue(value);
+          idle = setTimeout(() => {
+            stop();
+            try {
+              c.close();
+            } catch {
+              /* already closed */
+            }
+          }, IDLE_ABORT_MS);
+        } catch (e) {
+          clearTimeout(idle);
+          c.error(e);
+        }
+      },
+      cancel: stop,
+    },
+    { highWaterMark: 4 },
+  );
+}
+
 async function handleMediaProtocol(req: Request): Promise<Response> {
   const u = new URL(req.url);
   if (u.host === 'proxy') {
@@ -291,17 +998,69 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     const headers: Record<string, string> = { ...(headerSets.get(key) ?? {}) };
     const range = req.headers.get('range');
     if (range) headers['Range'] = range;
-    const r = await mediaFetch(target, headers, { bypassCustomProtocolHandlers: true });
+    const ck = `${key} ${target}`;
+    if (!range) {
+      const hit = imageCache.get(ck);
+      if (hit) {
+        imageCache.delete(ck);
+        imageCache.set(ck, hit);
+        return new Response(new Uint8Array(hit.body), { status: 200, headers: imageHeaders(hit.type, hit.body.length) });
+      }
+      // Prefetch and display of the same page share one download.
+      const inflight = imageInflight.get(ck);
+      if (inflight) {
+        const got = await inflight.catch(() => null);
+        if (got) return new Response(new Uint8Array(got.body), { status: 200, headers: imageHeaders(got.type, got.body.length) });
+      }
+    }
+    // Video segments the read-ahead already has (or is fetching).
+    if (!range) {
+      const pre = segCache.get(ck);
+      if (pre) {
+        dropSeg(ck, false);
+        const got = await pre.p;
+        if (got) {
+          prefetchAfter(ck);
+          const h = new Headers({ 'content-type': got.type, 'content-length': String(got.body.length) });
+          h.set('access-control-allow-origin', '*');
+          h.set('access-control-expose-headers', '*');
+          return new Response(new Uint8Array(got.body), { status: got.status, headers: h });
+        }
+      }
+    }
+    // The player's abort (seek, quality change, closing) cancels the upstream download too.
+    // The player's abort (seek, quality change, closing) must cancel the upstream download too, or each
+    // abandoned request keeps a connection busy and the host soon has none left for new ones.
+    const ctl = new AbortController();
+    req.signal?.addEventListener('abort', () => ctl.abort(), { once: true });
+    const r = await fetchRetry(target, headers, ctl.signal);
+    if (!range && r.ok && segOrder.has(ck)) prefetchAfter(ck);
     const out = passHeaders(r.headers);
     const ct = r.headers.get('content-type') || '';
+    const len = Number(r.headers.get('content-length') || 0);
+    if (!range && r.ok && /^image\//i.test(ct) && len <= IMAGE_CACHE_ITEM) {
+      const p = r.arrayBuffer().then((ab) => {
+        const body = Buffer.from(ab);
+        if (body.length <= IMAGE_CACHE_ITEM) putImage(ck, { type: ct, body });
+        return { type: ct, body };
+      });
+      imageInflight.set(ck, p);
+      try {
+        const got = await p;
+        return new Response(new Uint8Array(got.body), { status: 200, headers: imageHeaders(got.type, got.body.length) });
+      } finally {
+        imageInflight.delete(ck);
+      }
+    }
     if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
       const text = await r.text();
+      noteSegments(text, r.url || target, key);
       const body = rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key));
       out.set('content-type', 'application/vnd.apple.mpegurl');
       out.delete('content-length');
       return new Response(body, { status: r.status, headers: out });
     }
-    return new Response(r.body, { status: r.status, headers: out });
+    return new Response(r.body ? cancellable(r.body, ctl) : null, { status: r.status, headers: out });
   }
   if (u.host === 'dl') {
     const root = path.resolve(dlDir());
@@ -616,6 +1375,7 @@ function registerIpc() {
   ipcMain.handle('store:getAll', () => ({ ...store, auth: openAuth(store.auth) }));
   ipcMain.handle('store:set', (_e, key: string, value: unknown) => {
     store[key] = key === 'auth' ? sealAuth(value) : value;
+    if (key === 'auth') saveAuth();
     saveStore();
   });
 
@@ -639,42 +1399,27 @@ function registerIpc() {
 
   ipcMain.handle('ext:install', async (_e, meta: ExtMeta) => {
     if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
-    if (meta.apk === 'Aniyomi') {
+    if (meta.apk) {
       if (!/^https?:|^file:/.test(meta.script)) throw new Error('Invalid APK link');
-      await fsp.mkdir(apkDir(), { recursive: true });
-      const dest = apkFile(meta.id);
-      const tmp = path.join(apkDir(), `${meta.id}.new.apk`);
-      await fetchToFile(meta.script, tmp);
-      if (meta.sha256) {
-        const got = crypto.createHash('sha256').update(await fsp.readFile(tmp)).digest('hex');
-        if (got !== meta.sha256.toLowerCase()) {
-          await fsp.rm(tmp, { force: true });
-          throw new Error('the download does not match the checksum in the repository');
-        }
+      const info = await installApk(meta.id, meta.script, meta.sha256);
+      // Repositories built from bare .apk links only guess the name and type; the APK knows them.
+      if (info?.type === 'manga' || info?.type === 'anime') {
+        meta = { ...meta, type: info.type, apk: info.type === 'manga' ? 'Mihon/Tachiyomi' : 'Aniyomi' };
       }
-      // Load it once in the bridge to check it really is an Aniyomi extension (and convert it now).
-      try {
-        await bridgeCall({ op: 'info', apk: tmp }, 180_000);
-      } catch (e) {
-        await fsp.rm(tmp, { force: true });
-        await fsp.rm(tmp.replace(/\.apk$/, '.jar'), { force: true });
-        throw e;
+      if (meta.id.startsWith('apk.') && Array.isArray(info?.sources) && info.sources[0]?.name) {
+        const first = info.sources.find((s: any) => s.lang === 'en') ?? info.sources[0];
+        meta = { ...meta, name: String(first.name), lang: info.sources.length > 1 ? 'all' : String(first.lang ?? meta.lang) };
       }
-      await bridgeCall({ op: 'unload', apk: tmp }).catch(() => {});
-      await bridgeCall({ op: 'unload', apk: dest }).catch(() => {});
-      await fsp.rename(tmp, dest);
-      await fsp.rm(path.join(apkDir(), `${meta.id}.jar`), { force: true });
-      // The jar was converted after the APK was saved, so it stays newer and the bridge reuses it.
-      await fsp.rename(tmp.replace(/\.apk$/, '.jar'), path.join(apkDir(), `${meta.id}.jar`)).catch(() => {});
       store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
       saveStore();
       return store.installed;
     }
-    if (meta.apk) throw new Error(`it's an Android APK plugin that only runs inside ${meta.apk}`);
     const code = await readText(meta.script);
     if (meta.sha256) {
-      const got = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
-      if (got !== meta.sha256.toLowerCase()) {
+      const hash = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
+      const want = meta.sha256.toLowerCase();
+      // A checkout or host that converted line endings changes only \r\n ↔ \n: accept that, nothing else.
+      if (hash(code) !== want && hash(code.replace(/\r\n/g, '\n')) !== want) {
         throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
       }
     }
@@ -684,13 +1429,108 @@ function registerIpc() {
     saveStore();
     return store.installed;
   });
+  ipcMain.handle('repos:pickFile', async () => {
+    const r = await dialog.showOpenDialog(win!, {
+      title: 'Choose a repository file',
+      properties: ['openFile'],
+      filters: [
+        { name: 'Repository files (.pb, .json, Mihon/Aniyomi backups)', extensions: ['pb', 'binpb', 'proto', 'gz', 'tachibk', 'json'] },
+        { name: 'All files', extensions: ['*'] },
+      ],
+    });
+    return r.canceled || !r.filePaths[0] ? '' : r.filePaths[0];
+  });
+  ipcMain.handle('ext:pickFile', async () => {
+    const r = await dialog.showOpenDialog(win!, {
+      title: 'Choose an extension file',
+      properties: ['openFile'],
+      filters: [{ name: 'Extensions (Aniyomi or Mihon .apk, Lumina .js)', extensions: ['apk', 'js'] }],
+    });
+    return r.canceled || !r.filePaths[0] ? '' : r.filePaths[0];
+  });
+  // One extension from a link or a local file, without a repository.
+  ipcMain.handle('ext:addFrom', async (_e, raw: string) => {
+    let src = String(raw ?? '').trim().replace(/^"(.*)"$/, '$1');
+    // A link copied from a code host's file page (GitHub blob, Gitea src…) → the file itself.
+    if (!path.isAbsolute(src)) src = rawFileUrl(src);
+    const isUrl = /^https?:\/\//i.test(src);
+    if (!isUrl && !path.isAbsolute(src)) throw new Error('Enter a full https:// link or choose a file');
+    if (!isUrl && !fs.existsSync(src)) throw new Error('That file doesn’t exist');
+    let where = isUrl ? src : pathToFileURL(src).href;
+    const base = decodeURIComponent((isUrl ? new URL(src).pathname : src).split(/[\\/]/).pop() ?? '');
+    let kind = /\.apk$/i.test(base) ? 'apk' : /\.js$/i.test(base) ? 'js' : '';
+    if (!kind && isUrl) {
+      // No telling name (download?id=…, short links): look at what the link returns.
+      let bytes: Uint8Array;
+      try {
+        bytes = await readBytes(src);
+      } catch (e) {
+        throw new Error(friendlyNetError(e, src));
+      }
+      const head = Buffer.from(bytes.subarray(0, 2048)).toString('utf8');
+      if (bytes[0] === 0x50 && bytes[1] === 0x4b) {
+        // A zip: an APK. Install it from a local copy so it isn't downloaded twice.
+        kind = 'apk';
+        const tmp = path.join(app.getPath('temp'), `lumina-add-${crypto.randomUUID().slice(0, 8)}.apk`);
+        await fsp.writeFile(tmp, bytes);
+        where = pathToFileURL(tmp).href;
+        setTimeout(() => void fsp.rm(tmp, { force: true }).catch(() => {}), 10 * 60_000);
+      } else if (/^\s*[[{]/.test(head)) {
+        // JSON: someone pasted a repository here. The page adds it as one.
+        throw new Error('REPO_LINK: That link is a repository, not a single extension.');
+      } else if (/module\.exports|exports\.\w+\s*=/.test(head) || /module\.exports/.test(Buffer.from(bytes).toString('utf8'))) {
+        kind = 'js';
+      } else if (/<html|<!doctype/i.test(head)) {
+        throw new Error('That link opens a web page, not an extension file. Use the page’s direct download link (it usually ends in .apk).');
+      }
+    }
+    if (!kind) throw new Error('Lumina can add an Aniyomi or Mihon .apk, or a Lumina .js extension file');
+    let meta: ExtMeta;
+    if (kind === 'apk') {
+      // The package name is only known after loading, so install under a temporary id first.
+      const tmpId = `custom-${crypto.randomUUID().slice(0, 8)}`;
+      const info = await installApk(tmpId, where);
+      const id = String(info.pkg);
+      if (!/^[\w.-]+$/.test(id)) throw new Error('Unexpected package name in the APK');
+      await bridgeCall({ op: 'unload', apk: apkFile(tmpId) }).catch(() => {});
+      await bridgeCall({ op: 'unload', apk: apkFile(id) }).catch(() => {}); // replacing an installed copy
+      await removeApkFiles(id, true);
+      await renameLocked(apkFile(tmpId), apkFile(id));
+      await removeApkFiles(tmpId, true);
+      const sources: any[] = info.sources ?? [];
+      const first = sources.find((s) => s.lang === 'en') ?? sources[0] ?? {};
+      meta = {
+        id,
+        name: String(first.name ?? id),
+        version: String(info.version ?? '1.0'),
+        lang: sources.length > 1 ? 'all' : String(first.lang ?? 'all'),
+        type: info.type === 'manga' ? 'manga' : 'anime',
+        nsfw: false,
+        description: `Added from ${isUrl ? new URL(src).hostname : 'a file'}.` + (first.baseUrl ? ` Site: ${String(first.baseUrl).replace(/^https?:\/\//, '')}` : ''),
+        script: isUrl ? src : where,
+        repo: 'custom',
+        repoName: 'Added by you',
+        apk: info.type === 'manga' ? 'Mihon/Tachiyomi' : 'Aniyomi',
+      };
+    } else {
+      const code = await readText(where);
+      if (!/module\.exports|exports\./.test(code)) throw new Error('That .js file isn’t a Lumina extension (it has no module.exports)');
+      const name = base.replace(/\.js$/i, '');
+      const id = `custom.${name.replace(/[^\w.-]+/g, '-').toLowerCase()}`;
+      await fsp.mkdir(extDir(), { recursive: true });
+      await fsp.writeFile(path.join(extDir(), `${id}.js`), code);
+      meta = { id, name, version: '1.0.0', lang: 'all', type: 'anime', nsfw: false, script: where, repo: 'custom', repoName: 'Added by you' };
+    }
+    store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
+    saveStore();
+    return { installed: store.installed, meta };
+  });
   ipcMain.handle('ext:uninstall', async (_e, id: string) => {
     if (!/^[\w.-]+$/.test(id)) throw new Error('Invalid extension id');
     await fsp.rm(path.join(extDir(), `${id}.js`), { force: true });
     if (store.installed?.[id]?.apk) {
       await bridgeCall({ op: 'unload', apk: apkFile(id) }).catch(() => {});
-      await fsp.rm(apkFile(id), { force: true });
-      await fsp.rm(path.join(apkDir(), `${id}.jar`), { force: true });
+      await removeApkFiles(id, true);
     }
     const next = { ...(store.installed ?? {}) };
     delete next[id];
@@ -764,6 +1604,13 @@ function registerIpc() {
   ipcMain.on('update:info', (e) => {
     e.returnValue = { target: updateTarget, canInstall: updateTest || (process.platform === 'win32' && app.isPackaged) };
   });
+  // English manga covers: MangaDex refuses the renderer's file:// origin, so the main process asks for it.
+  ipcMain.handle('covers:get', async (_e, url: string) => {
+    if (typeof url !== 'string' || !/^https:\/\/(api\.mangadex\.org\/(manga|cover)\?|openlibrary\.org\/search\.json\?)/.test(url)) throw new Error('Bad cover API link.');
+    const r = await net.fetch(url, { headers: { Accept: 'application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
+    if (!r.ok) throw new Error(`Cover API answered ${r.status}`);
+    return r.json();
+  });
   ipcMain.handle('update:fetchJson', async (_e, url: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
     const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
@@ -819,9 +1666,12 @@ function registerIpc() {
       // Put the new portable build next to the old one and start it.
       const dest = path.join(portableDir, path.basename(file));
       await fsp.copyFile(file, dest);
+      flushStore();
       spawn(dest, [], { detached: true, stdio: 'ignore' }).unref();
     } else if (updateTarget === 'windows') {
       // Silent install over the current copy; the installer starts Lumina again when it's done.
+      // Save everything first, so the new version starts with your login and settings.
+      flushStore();
       spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore' }).unref();
     } else {
       throw new Error('Automatic install is not supported on this system.');
@@ -893,17 +1743,48 @@ app.whenReady().then(() => {
     handleMediaProtocol(req).catch((e) => new Response(String(e?.message ?? e), { status: 502 })),
   );
 
-  // YouTube embeds (trailer previews) refuse to play without a Referer.
-  session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: ['https://www.youtube-nocookie.com/*', 'https://www.youtube.com/*'] },
-    (details, cb) => {
-      details.requestHeaders['Referer'] = 'https://lumina.app/';
-      cb({ requestHeaders: details.requestHeaders });
-    },
-  );
+  // Leftovers of updates whose old copy was still locked at the time.
+  void fsp
+    .readdir(apkDir())
+    .then((names) => Promise.all(names.filter((n) => n.endsWith('.old')).map((n) => fsp.rm(path.join(apkDir(), n), { force: true }).catch(() => {}))))
+    .catch(() => {});
+  cfSession().setUserAgent(BROWSER_UA);
+  cfSession().webRequest.onBeforeSendHeaders((details, cb) => {
+    const h = details.requestHeaders;
+    const key = Object.keys(h).find((k) => k.toLowerCase() === ORIGIN_HEADER.toLowerCase());
+    if (key) {
+      h['Origin'] = h[key];
+      delete h[key];
+    }
+    cb({ requestHeaders: h });
+  });
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
+    const h = details.requestHeaders;
+    // YouTube embeds (trailer previews) refuse to play without a Referer.
+    if (/^https:\/\/www\.youtube(-nocookie)?\.com\//.test(details.url)) h['Referer'] = 'https://lumina.app/';
+    // MangaDex covers: browser user agents get a bot challenge; an app identifying itself gets the image.
+    if (/^https:\/\/uploads\.mangadex\.org\/covers\//.test(details.url)) {
+      h['User-Agent'] = `Lumina/${app.getVersion()}`;
+      for (const k of Object.keys(h)) if (/^(referer|origin)$/i.test(k)) delete h[k];
+    }
+    // Extension Origin headers, sent under another name by mediaFetch (see there).
+    const key = Object.keys(h).find((k) => k.toLowerCase() === ORIGIN_HEADER.toLowerCase());
+    if (key) {
+      h['Origin'] = h[key];
+      delete h[key];
+    }
+    cb({ requestHeaders: h });
+  });
 
   registerIpc();
+  // Dev only: LUMINA_CF_TEST=url1,url2 fetches each URL through the Cloudflare path, prints the outcome, quits.
+  if (!app.isPackaged && process.env.LUMINA_CF_TEST) return void runCfSelfTest(process.env.LUMINA_CF_TEST.split(','));
   createWindow();
+  // Warm up the extension bridge (Java start-up takes a few seconds) once the window is up, so the
+  // first search or episode from an APK extension doesn't wait for it.
+  if (Object.values((store.installed ?? {}) as Record<string, ExtMeta>).some((m) => m.apk)) {
+    setTimeout(() => void startBridge().catch(() => {}), 3000);
+  }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

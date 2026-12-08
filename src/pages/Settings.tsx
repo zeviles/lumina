@@ -1,11 +1,11 @@
 import { useRef, useState } from 'react';
-import { clearAniCache, fetchViewer, flushPendingSync } from '../lib/anilist';
+import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
 import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
-import { setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
-import { AudioToggle, Modal, Segmented, Toggle } from '../components/ui';
+import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
+import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { IExternal, IX } from '../components/icons';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
@@ -14,6 +14,7 @@ const isDesktop = () => ['win32', 'darwin', 'linux'].includes(window.lumina.plat
 export function Settings() {
   const s = useAppState((st) => st.settings);
   const pending = useAppState((st) => st.pendingSync);
+  const seriesCount = useAppState((st) => Object.keys(st.readerSeries ?? {}).length);
   return (
     <div className="page settings">
       <h1>Settings</h1>
@@ -75,18 +76,37 @@ export function Settings() {
 
       <section className="glass card-section">
         <h2>Reader</h2>
-        <SettingRow title="Default layout" desc="Change it any time from the reader's settings button.">
-          <Segmented<ReaderMode>
+        <SettingRow title="Manga language" desc="English picks English sources and shows English edition covers. Original picks sources in the title's own language (Japanese, Korean or Chinese). You can also switch from the top bar on the Manga tab.">
+          <LangToggle size="sm" />
+        </SettingRow>
+        <SettingRow title="Preferred reading mode" desc="Used for every series that has no mode of its own. Picking a mode inside the reader (or pressing M) keeps it for that series.">
+          <Segmented<ReaderMode> size="sm" value={s.readerMode} onChange={(v) => updateSettings({ readerMode: v })} options={READER_MODES.map((m) => ({ value: m.value, label: m.short }))} />
+        </SettingRow>
+        <SettingRow title="Read long-strip chapters as webtoons" desc="When a series has no mode of its own and its pages are long vertical strips, open it in Webtoon mode.">
+          <Toggle checked={s.readerAutoDetect ?? true} onChange={(v) => updateSettings({ readerAutoDetect: v })} />
+        </SettingRow>
+        <SettingRow
+          title="Series with their own reading mode"
+          desc={seriesCount ? `${seriesCount} ${seriesCount === 1 ? 'series has its' : 'series have their'} own mode.` : 'None yet: a mode you pick in the reader is kept for that series.'}
+        >
+          <button className="btn sm glass" disabled={!seriesCount} onClick={() => setState('readerSeries', {})}>
+            Reset all to preferred
+          </button>
+        </SettingRow>
+        <SettingRow title="Tap zones" desc="Tap the right side for the next page and the left side to go back (in Webtoon it scrolls). The middle shows the controls.">
+          <Segmented
             size="sm"
-            value={s.readerMode}
-            onChange={(v) => updateSettings({ readerMode: v })}
+            value={s.readerTapZones ?? 'normal'}
+            onChange={(v) => updateSettings({ readerTapZones: v })}
             options={[
-              { value: 'webtoon', label: 'Webtoon' },
-              { value: 'ltr', label: 'L → R' },
-              { value: 'rtl', label: 'R → L' },
-              { value: 'double', label: 'Two pages' },
+              { value: 'normal', label: 'Normal' },
+              { value: 'reversed', label: 'Reversed' },
+              { value: 'off', label: 'Off' },
             ]}
           />
+        </SettingRow>
+        <SettingRow title="Webtoon: go on to the next chapter by itself" desc="At the end of a chapter, the next one opens after 3 seconds (auto-scroll keeps going).">
+          <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
         </SettingRow>
         <SettingRow title="Update AniList when a chapter is finished" desc="Counts a chapter as read when you reach its last page.">
           <Toggle checked={s.readerSync} onChange={(v) => updateSettings({ readerSync: v })} />
@@ -103,6 +123,9 @@ export function Settings() {
               if (v && 'Notification' in window && Notification.permission === 'default') void Notification.requestPermission();
             }}
           />
+        </SettingRow>
+        <SettingRow title="Update extensions automatically" desc="Installs new versions of your extensions from their repositories when the app starts and every 6 hours.">
+          <Toggle checked={s.autoUpdateExts} onChange={(v) => updateSettings({ autoUpdateExts: v })} />
         </SettingRow>
         <SettingRow title="Download folder" desc="Downloaded episodes and chapters are stored in the app's data folder.">
           {window.lumina.canOpenFolder ? (
@@ -135,21 +158,19 @@ function Account() {
   const [clientId, setClientId] = useState(s.anilistClientId);
   const [busy, setBusy] = useState(false);
 
+  const lastUser = useAppState((st) => st.lastAniUser);
+  const [advanced, setAdvanced] = useState(!!s.anilistClientId);
   const login = async (mode: 'browser' | 'window') => {
     const id = clientId.trim();
-    if (!/^\d+$/.test(id)) {
-      toast('Enter your AniList Client ID (a number) first.', 'error');
+    if (id && !/^\d+$/.test(id)) {
+      toast("A Client ID is a number. Leave it empty to use Lumina's built-in one.", 'error');
       return;
     }
     updateSettings({ anilistClientId: id });
     setBusy(true);
     try {
-      const token = await window.lumina.anilistLogin(id, mode);
-      const user = await fetchViewer(token);
-      setState('auth', { token, user });
-      clearAniCache();
+      const user = await loginAniList(mode);
       toast(`Logged in as ${user.name}`, 'success');
-      void flushPendingSync();
     } catch (e: any) {
       toast(String(e.message ?? 'Login failed').replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), 'error');
     } finally {
@@ -181,37 +202,50 @@ function Account() {
           <button className="btn danger" onClick={logout}>Log out</button>
         </div>
       ) : (
-        <>
-          <ol className="steps">
-            <li>
-              Open{' '}
-              <a href="#" onClick={(e) => (e.preventDefault(), window.lumina.openExternal('https://anilist.co/settings/developer'))}>
-                anilist.co/settings/developer
-              </a>{' '}
-              and click <b>Create New Client</b>.
-            </li>
-            <li>
-              Name it anything (e.g. “Lumina”) and set the Redirect URL to <code>{window.lumina.anilistRedirect}</code>
-            </li>
-            <li>
-              Paste the <b>Client ID</b> below and log in. Your browser opens AniList; after you approve, come back here. You only
-              do this once, and the same Client ID works on your PC and phone.
-            </li>
-          </ol>
-          <div className="inline-form">
-            <input className="input glass" placeholder="Client ID, e.g. 12345" value={clientId} onChange={(e) => setClientId(e.target.value)} />
-            <button className="btn primary" disabled={busy} onClick={() => login('browser')}>
+        <div className="login-box">
+          {lastUser ? (
+            <button className="btn primary login-continue" disabled={busy} onClick={() => login('window')}>
+              {lastUser.avatar && <img src={lastUser.avatar} alt="" />}
+              {busy ? 'Waiting for AniList…' : `Continue as ${lastUser.name}`}
+            </button>
+          ) : (
+            <button className="btn primary" disabled={busy} onClick={() => login('window')}>
               {busy ? 'Waiting for AniList…' : 'Log in with AniList'}
             </button>
-          </div>
+          )}
           <p className="muted small">
-            Already made a client with the redirect URL <code>https://anilist.co/api/v2/oauth/pin</code>?{' '}
-            <a href="#" onClick={(e) => (e.preventDefault(), void login('window'))}>
-              Log in with the in-app window instead
+            AniList opens in a window here. Approve Lumina and you're in: lists, progress and scores sync both ways. You stay logged in
+            through updates.{' '}
+            <a href="#" onClick={(e) => (e.preventDefault(), void login('browser'))}>
+              Use my browser instead
             </a>
-            .
+            {lastUser && (
+              <>
+                {' · '}
+                <a href="#" onClick={(e) => (e.preventDefault(), setState('lastAniUser', null))}>
+                  Not {lastUser.name}?
+                </a>
+              </>
+            )}
+            {' · '}
+            <a href="#" onClick={(e) => (e.preventDefault(), setAdvanced(!advanced))}>
+              Advanced
+            </a>
           </p>
-        </>
+          {advanced && (
+            <div className="inline-form">
+              <input
+                className="input glass"
+                placeholder="Your own AniList Client ID (optional)"
+                value={clientId}
+                onChange={(e) => setClientId(e.target.value)}
+              />
+              <span className="muted small">
+                Only if you made your own client at anilist.co/settings/developer, with the redirect URL <code>{window.lumina.anilistRedirect}</code>.
+              </span>
+            </div>
+          )}
+        </div>
       )}
       <SettingRow title="Auto-sync progress" desc="Update AniList when you finish an episode or chapter.">
         <Toggle checked={s.autoSync} onChange={(v) => updateSettings({ autoSync: v })} />

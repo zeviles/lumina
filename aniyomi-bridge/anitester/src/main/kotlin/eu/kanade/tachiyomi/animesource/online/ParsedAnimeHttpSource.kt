@@ -197,4 +197,19 @@ abstract class ParsedAnimeHttpSource : AnimeHttpSource() {
      * @param document the parsed document.
      */
     protected abstract fun videoUrlParse(document: Document): String
+
+    // ───── Related anime (Anikku API) and seasons (lib 16) ─────
+    override fun relatedAnimeListParse(response: Response): List<SAnime> =
+        response.asJsoup().select(relatedAnimeListSelector()).map { relatedAnimeFromElement(it) }
+
+    protected open fun relatedAnimeListSelector(): String = popularAnimeSelector()
+
+    protected open fun relatedAnimeFromElement(element: Element): SAnime = popularAnimeFromElement(element)
+
+    override fun seasonListParse(response: Response): List<SAnime> =
+        response.asJsoup().select(seasonListSelector()).map { seasonFromElement(it) }
+
+    protected open fun seasonListSelector(): String = throw UnsupportedOperationException("Not used")
+
+    protected open fun seasonFromElement(element: Element): SAnime = throw UnsupportedOperationException("Not used")
 }

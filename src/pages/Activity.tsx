@@ -1,9 +1,12 @@
 // Updates (new episodes / chapters on your sources) and History (recently watched / read).
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
 import { navigate } from '../nav';
-import { setState, useAppState, type HistoryItem } from '../state';
+import { useState } from 'react';
+import { setState, updateSettings, useAppState, type HistoryItem } from '../state';
+import { cx } from '../lib/util';
+import { episodeLabel } from '../lib/episodeMeta';
 import { Empty, Spinner } from '../components/ui';
-import { IBell, IClock, IRefresh, ITrash } from '../components/icons';
+import { IBell, IClock, IEye, IRefresh, ITrash } from '../components/icons';
 
 const ago = (t: number) => {
   const s = (Date.now() - t) / 1000;
@@ -71,9 +74,30 @@ export function Updates() {
 
 export function History() {
   const history = useAppState((s) => s.history);
+  const installed = useAppState((s) => s.installed);
+  const hidden = useAppState((s) => s.settings.historyHiddenExts) ?? [];
+  const [manage, setManage] = useState(false);
+  const [only, setOnly] = useState('');
   const remove = (h: HistoryItem) => setState('history', history.filter((x) => x.key !== h.key));
+  const nameOf = (id?: string) => (id ? installed[id]?.name ?? id : 'Downloads / other');
+
+  // History per source, for the "By source" panel.
+  const bySource = new Map<string, number>();
+  for (const h of history) bySource.set(h.extId ?? '', (bySource.get(h.extId ?? '') ?? 0) + 1);
+  for (const id of hidden) if (!bySource.has(id)) bySource.set(id, 0);
+  const sources = [...bySource.entries()].sort((a, b) => nameOf(a[0]).localeCompare(nameOf(b[0])));
+
+  const clearSource = (id: string) => {
+    if (!confirm(`Delete all history from ${nameOf(id)}?`)) return;
+    setState('history', history.filter((h) => (h.extId ?? '') !== id));
+    if (only === id) setOnly('');
+  };
+  const toggleHidden = (id: string) =>
+    updateSettings({ historyHiddenExts: hidden.includes(id) ? hidden.filter((x) => x !== id) : [...hidden, id] });
+
+  const shown = history.filter((h) => !(h.extId && hidden.includes(h.extId)) && (!only || (h.extId ?? '') === only));
   const groups = new Map<string, HistoryItem[]>();
-  for (const h of history) {
+  for (const h of shown) {
     const d = new Date(h.at);
     const label = d.toDateString() === new Date().toDateString() ? 'Today' : d.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
     groups.set(label, [...(groups.get(label) ?? []), h]);
@@ -82,15 +106,60 @@ export function History() {
     <div className="page">
       <div className="page-head">
         <h1>History</h1>
-        {history.length > 0 && (
-          <button className="btn sm glass" onClick={() => confirm('Clear all history?') && setState('history', [])}>
-            Clear all
-          </button>
-        )}
+        <div className="row-actions">
+          {sources.length > 0 && (
+            <button className={cx('btn sm', manage ? 'primary' : 'glass')} onClick={() => setManage(!manage)}>
+              <IEye size={14} /> By source
+            </button>
+          )}
+          {history.length > 0 && (
+            <button className="btn sm glass" onClick={() => confirm('Clear all history?') && setState('history', [])}>
+              Clear all
+            </button>
+          )}
+        </div>
       </div>
-      {!history.length && (
-        <Empty title="Nothing watched or read yet" icon={<IClock size={34} />}>
-          Episodes you watch and chapters you read show up here.
+      {manage && (
+        <section className="glass card-section history-sources">
+          <p className="muted small">
+            Delete a source's history, or make a source private: private sources aren't shown here and nothing you watch or read on them is added.
+          </p>
+          {sources.map(([id, n]) => {
+            const isHidden = !!id && hidden.includes(id);
+            return (
+              <div key={id || '_'} className={cx('hs-row', only === id && 'on')}>
+                <button className="hs-name" onClick={() => setOnly(only === id ? '' : id)} title="Show only this source">
+                  <b>{nameOf(id)}</b>
+                  <span className="muted small">
+                    {' '}· {n} {n === 1 ? 'title' : 'titles'}
+                    {isHidden ? ' · private' : ''}
+                  </span>
+                </button>
+                <div className="spacer" />
+                {id && (
+                  <button className={cx('btn sm', isHidden ? 'primary' : 'ghost')} onClick={() => toggleHidden(id)} title={isHidden ? 'Show this source in History again' : 'Hide this source and stop recording it'}>
+                    <IEye size={14} /> {isHidden ? 'Private' : 'Hide'}
+                  </button>
+                )}
+                <button className="btn sm ghost" disabled={!n} onClick={() => clearSource(id)} title="Delete this source's history">
+                  <ITrash size={14} /> Delete
+                </button>
+              </div>
+            );
+          })}
+        </section>
+      )}
+      {only && (
+        <div className="match-line">
+          <span className="muted">Showing only {nameOf(only)}.</span>
+          <button className="btn sm glass" onClick={() => setOnly('')}>
+            Show all
+          </button>
+        </div>
+      )}
+      {!shown.length && (
+        <Empty title={history.length ? 'Nothing to show' : 'Nothing watched or read yet'} icon={<IClock size={34} />}>
+          {history.length ? 'Everything here is from private sources or filtered out.' : 'Episodes you watch and chapters you read show up here.'}
         </Empty>
       )}
       {[...groups.entries()].map(([label, items]) => (
@@ -98,29 +167,31 @@ export function History() {
           <h3 className="group-head">{label}</h3>
           <div className="activity-list">
             {items.map((h) => (
-                <div key={h.key} className="activity glass" onClick={() => openTitle(h.mediaId, h.extId, h.itemId, h.title, h.cover)}>
-                  {h.cover ? <img src={h.cover} alt="" /> : <div className="img-ph" />}
-                  <div>
-                    <b>{h.title}</b>
-                    <div className="small">
-                      {h.kind === 'manga' ? 'Chapter' : 'Episode'} {h.number}
-                      {h.label ? ` · ${h.label}` : ''}
-                    </div>
-                    <div className="small muted">{new Date(h.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</div>
+              <div key={h.key} className="activity glass" onClick={() => openTitle(h.mediaId, h.extId, h.itemId, h.title, h.cover)}>
+                {h.cover ? <img src={h.cover} alt="" /> : <div className="img-ph" />}
+                <div>
+                  <b>{h.title}</b>
+                  <div className="small">
+                    {h.kind === 'manga' ? `Chapter ${h.number}${h.label ? ` · ${h.label}` : ''}` : episodeLabel(h.label, h.number)}
                   </div>
-                  <div className="spacer" />
-                  <button
-                    className="icon-btn"
-                    title="Remove from history"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      remove(h);
-                    }}
-                  >
-                    <ITrash size={16} />
-                  </button>
+                  <div className="small muted">
+                    {new Date(h.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {h.extId ? ` · ${nameOf(h.extId)}` : ''}
+                  </div>
                 </div>
-              ))}
+                <div className="spacer" />
+                <button
+                  className="icon-btn"
+                  title="Remove from history"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    remove(h);
+                  }}
+                >
+                  <ITrash size={16} />
+                </button>
+              </div>
+            ))}
           </div>
         </section>
       ))}

@@ -1,0 +1,174 @@
+import { useEffect, useRef, useState } from 'react';
+import { getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
+import { updateSettings, useAppState } from '../state';
+import { toast } from '../lib/toast';
+import { cx } from '../lib/util';
+import { ICheck, ILock, ISend, IShield, IUsers, IX } from './icons';
+import { Spinner } from './ui';
+
+/** Start / join a party, then the members, invite code and chat. `compact` is the version inside the player. */
+export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact?: boolean }) {
+  const p = usePartyState();
+  const auth = useAppState((s) => s.auth);
+  const partyName = useAppState((s) => s.settings.partyName);
+  const [code, setCode] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState('');
+  const [copied, setCopied] = useState(false);
+  const chatRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    chatRef.current?.scrollTo({ top: chatRef.current.scrollHeight });
+  }, [p.chat.length]);
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await fn();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(p.code);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast("Couldn't copy: select the code and copy it yourself.", 'error');
+    }
+  };
+
+  const off = p.status === 'off' || p.status === 'error';
+  return (
+    <div className={cx('party-panel', compact && 'compact')} onClick={(e) => e.stopPropagation()}>
+      <div className="party-head">
+        <IUsers size={18} />
+        <b>Watch party</b>
+        {p.status === 'live' && (
+          <span className="party-count">
+            {p.members.length}/{PARTY_MAX}
+          </span>
+        )}
+        <div className="spacer" />
+        {onClose && (
+          <button className="icon-btn" onClick={onClose} aria-label="Close">
+            <IX size={16} />
+          </button>
+        )}
+      </div>
+
+      {off && (
+        <div className="party-start">
+          {p.status === 'error' && <div className="party-error">{p.error}</div>}
+          <p className="muted small">
+            Watch with up to {PARTY_MAX - 1} friends, in sync. Everyone streams from their own sources, and each person's AniList
+            updates as they watch.
+          </p>
+          {!auth && (
+            <label className="party-field">
+              <span>Your name</span>
+              <input value={partyName} maxLength={24} placeholder="Guest" onChange={(e) => updateSettings({ partyName: e.target.value })} />
+            </label>
+          )}
+          <button className="btn primary" disabled={busy} onClick={() => run(startParty)}>
+            <IUsers size={15} /> Start a party
+          </button>
+          <div className="party-or">or join one</div>
+          <form
+            className="party-join"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void run(() => joinParty(code));
+            }}
+          >
+            <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="Paste an invite code (LMN-…)" spellCheck={false} />
+            <button className="btn glass" disabled={busy || !code.trim()}>
+              Join
+            </button>
+          </form>
+          <div className="party-safe">
+            <IShield size={13} /> Private and encrypted: the invite code holds the key, and only people with it can join.
+          </div>
+        </div>
+      )}
+
+      {p.status === 'connecting' && (
+        <div className="party-connecting">
+          <Spinner size={22} /> {p.role === 'host' ? 'Starting the party…' : 'Joining…'}
+        </div>
+      )}
+
+      {p.status === 'live' && (
+        <>
+          {p.role === 'host' && (
+            <div className="party-invite">
+              <code title={p.code}>{p.code}</code>
+              <button className="btn sm glass" onClick={copy}>
+                {copied ? <ICheck size={13} /> : null} {copied ? 'Copied' : 'Copy invite'}
+              </button>
+            </div>
+          )}
+          <div className="party-members">
+            {p.members.map((m) => (
+              <div key={m.id} className="party-member">
+                {m.avatar ? <img src={m.avatar} alt="" referrerPolicy="no-referrer" /> : <span className="party-ava">{m.name.slice(0, 1).toUpperCase()}</span>}
+                <span className="party-name">
+                  {m.name}
+                  {m.id === p.myId ? ' (you)' : ''}
+                </span>
+                {m.host && <span className="tag">Host</span>}
+                {p.role === 'host' && !m.host && (
+                  <button className="icon-btn" title={`Remove ${m.name}`} onClick={() => kickMember(m.id)}>
+                    <IX size={14} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+          {p.playing ? (
+            <div className="party-now muted small">
+              Now: <b>{p.playing.title}</b> · Ep {p.playing.ep} {p.playing.paused ? '(paused)' : ''}
+            </div>
+          ) : (
+            <div className="party-now muted small">{p.role === 'host' ? 'Play an episode and everyone follows.' : 'Waiting for the host to play something…'}</div>
+          )}
+          <div className="party-chat" ref={chatRef}>
+            {p.chat.map((c, i) => (
+              <div key={i} className={cx('party-msg', c.system && 'sys', c.from === p.myId && 'mine')}>
+                {!c.system && <b>{c.name}</b>}
+                <span>{c.text}</span>
+              </div>
+            ))}
+          </div>
+          <form
+            className="party-send"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendChat(msg);
+              setMsg('');
+            }}
+          >
+            <input value={msg} maxLength={300} onChange={(e) => setMsg(e.target.value)} onKeyDown={(e) => e.stopPropagation()} placeholder="Say something…" />
+            <button className="icon-btn glass" aria-label="Send" disabled={!msg.trim()}>
+              <ISend size={15} />
+            </button>
+          </form>
+          <div className="party-foot">
+            {p.role === 'host' && (
+              <button className={cx('btn sm', p.locked ? 'primary' : 'glass')} onClick={() => setPartyLocked(!getParty().locked)}>
+                <ILock size={13} /> {p.locked ? 'Locked' : 'Lock room'}
+              </button>
+            )}
+            <div className="spacer" />
+            <button className="btn sm ghost danger" onClick={() => leaveParty()}>
+              {p.role === 'host' ? 'End party' : 'Leave'}
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,2 @@
+sample-repo/*.js text eol=lf
+sample-repo/*.json text eol=lf

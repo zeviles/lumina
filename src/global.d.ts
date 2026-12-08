@@ -26,10 +26,20 @@ declare global {
       anilistLogout(): Promise<void>;
       /** Redirect URL to register on the AniList client for browser login. */
       anilistRedirect: string;
-      repos: { fetch(urls: string[]): Promise<RepoResult[]> };
+      repos: {
+        fetch(urls: string[]): Promise<RepoResult[]>;
+        /** Desktop: file picker for a repository file (.pb, .json, backup). Resolves to its path, or ''. */
+        pickFile?(): Promise<string>;
+        /** Desktop: the local path of a dropped file. */
+        pathForFile?(f: File): string;
+      };
       ext: {
         install(meta: ExtMeta): Promise<Record<string, ExtMeta>>;
         uninstall(id: string): Promise<Record<string, ExtMeta>>;
+        /** Installs one extension from a link or local path: an Aniyomi .apk or a Lumina .js. */
+        addFrom(source: string): Promise<{ installed: Record<string, ExtMeta>; meta: ExtMeta }>;
+        /** Opens a file picker for an extension file. Resolves to its path, or '' if cancelled. */
+        pickFile(): Promise<string>;
         call(id: string, method: string, args: unknown[], ctx: unknown): Promise<any>;
       };
       net: { register(headers: Record<string, string>): Promise<string> };
@@ -44,6 +54,8 @@ declare global {
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */
       saveFile(name: string, text: string): Promise<string>;
       openExternal(url: string): Promise<void>;
+      /** GET JSON from MangaDex or Open Library through the main process (for English manga covers). */
+      coverApi?(url: string): Promise<any>;
       update: {
         /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
         target: string;

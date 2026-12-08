@@ -1,14 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { goBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
-import { useToasts } from './lib/toast';
+import { toast, useToasts } from './lib/toast';
 import { cx } from './lib/util';
 import { flushPendingSync } from './lib/anilist';
 import { checkLibraryUpdates } from './lib/library';
-import { extUpdates, refreshRepos, useRepoData } from './lib/repos';
-import { PinPromptHost } from './lib/pin';
+import { autoUpdateExtensions, extUpdates, useRepoData } from './lib/repos';
+import { refreshTitleIndex } from './lib/titleIndex';
+import { clearSearchCaches } from './lib/smartSearch';
+import { PinPromptHost, setShowAdult } from './lib/pin';
 import { startAppUpdateChecks } from './lib/appUpdate';
 import { UpdatePrompt } from './components/UpdatePrompt';
+import { PartyPanel } from './components/PartyPanel';
+import { usePartyState } from './lib/party';
 import { Home } from './pages/Home';
 import { Search } from './pages/Search';
 import { Library } from './pages/Library';
@@ -18,9 +22,15 @@ import { Downloads, useDownloads } from './pages/Downloads';
 import { Settings } from './pages/Settings';
 import { Browse, SourceCatalog, SourceItemPage } from './pages/Sources';
 import { History, Updates } from './pages/Activity';
-import { Player } from './player/Player';
-import { Reader } from './reader/Reader';
-import { AudioToggle } from './components/ui';
+// The player (with hls.js) and the reader load on first use, so the app starts faster. They are
+// fetched in the background shortly after start, so opening one is still instant.
+const loadPlayer = () => import('./player/Player');
+const loadReader = () => import('./reader/Reader');
+const Player = lazy(() => loadPlayer().then((m) => ({ default: m.Player })));
+const Reader = lazy(() => loadReader().then((m) => ({ default: m.Reader })));
+setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
+import { KindToggle } from './components/ui';
+import { warmExtensions } from './lib/extensions';
 import {
   IBack,
   IBell,
@@ -34,6 +44,8 @@ import {
   ISearch,
   ISettings,
   IShield,
+  IIncognito,
+  IUsers,
 } from './components/icons';
 
 type NavItem = { route: Route; label: string; icon: typeof IHome; mobile?: boolean };
@@ -71,7 +83,18 @@ function useBackgroundJobs() {
     flush();
     window.addEventListener('online', flush);
     const syncTimer = setInterval(flush, 5 * 60_000);
-    void refreshRepos();
+    // Keep extensions current: now, then every 6 hours while the app is open.
+    const updateExts = () =>
+      void autoUpdateExtensions().then((names) => {
+        if (names.length) toast(`Updated ${names.length === 1 ? names[0] : `${names.length} extensions`}`, 'success');
+      });
+    updateExts();
+    const extTimer = setInterval(updateExts, 6 * 3600_000);
+    // Keep search aware of new and upcoming releases: a few seconds after start, then hourly (it
+    // only re-downloads when its copy is 3 hours old).
+    const freshen = () => void refreshTitleIndex().then((changed) => changed && clearSearchCaches());
+    const indexFirst = setTimeout(freshen, 4000);
+    const indexTimer = setInterval(freshen, 3600_000);
     const check = () => {
       const s = getState();
       if (s.settings.autoCheckUpdates && Date.now() - s.lastUpdateCheck > 6 * 3600_000) void checkLibraryUpdates();
@@ -79,10 +102,14 @@ function useBackgroundJobs() {
     const first = setTimeout(check, 8000);
     const upd = setInterval(check, 30 * 60_000);
     const stopAppUpdates = startAppUpdateChecks();
+    warmExtensions();
     return () => {
       stopAppUpdates();
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);
+      clearTimeout(indexFirst);
+      clearInterval(indexTimer);
+      clearInterval(extTimer);
       clearTimeout(first);
       clearInterval(upd);
     };
@@ -96,6 +123,9 @@ export function App() {
   const reader = useReader();
   const auth = useAppState((s) => s.auth);
   const showAdult = useAppState((s) => s.settings.showAdult);
+  const incognito = useAppState((s) => s.settings.incognito);
+  const party = usePartyState();
+  const [partyOpen, setPartyOpen] = useState(false);
   const collapsed = useAppState((s) => s.settings.railCollapsed);
   const kind = useAppState((s) => s.settings.kind);
   const installed = useAppState((s) => s.installed);
@@ -191,7 +221,8 @@ export function App() {
   }
 
   const playerKey = player ? (player.kind === 'online' ? `o${player.mediaId}` : `d${player.task.mediaId}`) : '';
-  const readerKey = reader ? (reader.kind === 'online' ? `o${reader.mediaId}` : `d${reader.task.mediaId}`) : '';
+  // One reader per chapter: nothing from the last chapter (scroll position, page shapes, spreads) can leak into the next.
+  const readerKey = reader ? (reader.kind === 'online' ? `o${reader.mediaId}:${reader.chapters[reader.index]?.id ?? reader.index}` : `d${reader.task.id}`) : '';
   const section = SECTION[route.name] ?? route.name;
   const badge = (r: Route['name']) =>
     r === 'downloads' ? activeDownloads : r === 'updates' ? newUpdates : r === 'extensions' ? extUpd : 0;
@@ -265,13 +296,37 @@ export function App() {
               {activeDownloads > 0 && <span className="dot" />}
             </button>
           </div>
+          <button
+            className={party.status === 'live' ? 'party-btn on no-drag' : 'party-btn no-drag'}
+            title="Watch party: watch in sync with up to 9 friends"
+            onClick={() => setPartyOpen((x) => !x)}
+          >
+            <IUsers size={15} />
+            {party.status === 'live' && <span>{party.members.length}</span>}
+          </button>
+          {partyOpen && (
+            <div className="party-pop no-drag" onClick={() => setPartyOpen(false)}>
+              <div className="party-pop-card glass strong" onClick={(e) => e.stopPropagation()}>
+                <PartyPanel onClose={() => setPartyOpen(false)} />
+              </div>
+            </div>
+          )}
+          <button
+            className={incognito ? 'incognito-toggle on no-drag' : 'incognito-toggle no-drag'}
+            title={incognito ? 'Incognito is on: nothing you watch or read is saved, synced or used for recommendations. Click to turn it off.' : 'Turn on Incognito: nothing you watch or read is saved, synced or used for recommendations.'}
+            aria-pressed={incognito}
+            onClick={() => updateSettings({ incognito: !incognito })}
+          >
+            <IIncognito size={15} />
+            {incognito && <span>Incognito</span>}
+          </button>
           {showAdult && (
-            <span className="adult-indicator no-drag" title="18+ content is visible">
+            <button className="adult-indicator no-drag" title="18+ content is visible. Click to hide it." onClick={() => void setShowAdult(false)}>
               <IShield size={14} /> 18+ on
-            </span>
+            </button>
           )}
           <div className="no-drag">
-            <AudioToggle size="sm" />
+            <KindToggle size="sm" />
           </div>
         </header>
         <main className="content" ref={contentRef}>
@@ -279,8 +334,10 @@ export function App() {
         </main>
       </div>
 
-      {player && <Player key={playerKey} {...player} />}
-      {reader && <Reader key={readerKey} {...reader} />}
+      <Suspense fallback={null}>
+        {player && <Player key={playerKey} {...player} />}
+        {reader && <Reader key={readerKey} {...reader} />}
+      </Suspense>
       <PinPromptHost />
       <UpdatePrompt />
       <Toasts />

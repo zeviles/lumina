@@ -19,6 +19,8 @@ dependencies {
     implementation(libs.jsoup)
     implementation(libs.rxjava)
     implementation(libs.bundles.okhttp)
+    // Local servers that newer extensions start (animesource.model.HttpServer)
+    implementation(libs.nanohttpd)
 
     // AndroidCompat
     implementation(project(":AndroidCompat"))

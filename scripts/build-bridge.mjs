@@ -22,6 +22,13 @@ if (!fs.existsSync(jar)) {
   console.error(`Expected ${jar}`);
   process.exit(1);
 }
+// Android stub methods throw "Stub!"; make constructors and void methods harmless (see StubPatcher.kt).
+{
+  const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', win ? 'java.exe' : 'java') : 'java';
+  const tmp = `${jar}.patched`;
+  run(java, ['-jar', jar, 'patchstubs', jar, tmp], root);
+  fs.renameSync(tmp, jar);
+}
 console.log(`Bridge jar: ${jar}`);
 
 if (process.argv.includes('--jre')) {

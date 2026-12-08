@@ -28,6 +28,13 @@ interface SAnime : Serializable {
 
     var initialized: Boolean
 
+    // extensions-lib 16 (Lumina)
+    var background_url: String?
+
+    var fetch_type: FetchType
+
+    var season_number: Double
+
     fun copyFrom(other: SAnime) {
         title = other.title
         is_thumbnail_loading = other.is_thumbnail_loading
@@ -67,6 +74,7 @@ interface SAnime : Serializable {
         const val PUBLISHING_FINISHED = 4
         const val CANCELLED = 5
         const val ON_HIATUS = 6
+        const val UPCOMING = 7
 
         fun create(): SAnime {
             return SAnimeImpl()
@@ -81,6 +89,7 @@ interface SAnime : Serializable {
                 PUBLISHING_FINISHED -> "PUBLISHING_FINISHED"
                 CANCELLED -> "CANCELLED"
                 ON_HIATUS -> "ON_HIATUS"
+                UPCOMING -> "UPCOMING"
                 else -> "UNKNOWN"
             }
         }

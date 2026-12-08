@@ -3,11 +3,33 @@ import type { Audio, ExtMeta } from './types';
 
 export type TitleLang = 'english' | 'romaji' | 'native';
 export type MediaKind = 'anime' | 'manga';
-export type ReaderMode = 'webtoon' | 'ltr' | 'rtl' | 'double';
+/** Lumina's own AniList API client (redirect http://127.0.0.1:47561/callback). Used unless you set your own in Settings. */
+export const BUILTIN_ANILIST_CLIENT = '59153';
+export const aniClientId = () => (state?.settings.anilistClientId || '').trim() || BUILTIN_ANILIST_CLIENT;
+/** Manga: read the original-language release or the English one (sources, covers). */
+export type MangaLang = 'original' | 'english';
+export type ReaderMode = 'webtoon' | 'ltr' | 'rtl' | 'vertical' | 'double';
+/** Reading modes in the order the reader offers (and M cycles through) them. */
+export const READER_MODES: { value: ReaderMode; label: string; short: string; hint: string }[] = [
+  { value: 'webtoon', label: 'Webtoon', short: 'Webtoon', hint: 'One long strip you scroll' },
+  { value: 'ltr', label: 'Left to right', short: 'L → R', hint: 'Pages turn right, like comics' },
+  { value: 'rtl', label: 'Right to left', short: 'R → L', hint: 'Pages turn left, like Japanese manga' },
+  { value: 'vertical', label: 'Vertical pages', short: 'Vertical', hint: 'One page at a time, turned up and down' },
+  { value: 'double', label: 'Two pages', short: '2 pages', hint: 'Side-by-side spreads, like a book' },
+];
+export type ReaderTapZones = 'normal' | 'reversed' | 'off';
+export type ReaderBg = 'black' | 'gray' | 'white';
+/** A series' own reading preferences: they win over the defaults. */
+export interface SeriesReaderPref {
+  mode?: ReaderMode;
+}
+/** How a page is sized in the paged layouts, before zoom. */
+export type ReaderFit = 'screen' | 'width' | 'height';
 
 export interface Settings {
   showAdult: boolean;
   audio: Audio;
+  mangaLang: MangaLang;
   trailerPreviews: boolean;
   anilistClientId: string;
   autoSync: boolean;
@@ -21,6 +43,8 @@ export interface Settings {
   // Content filters
   /** Genres / tags (lower case) hidden everywhere, e.g. "ecchi", "gore". */
   blockedTags: string[];
+  /** Sources whose watching / reading is kept out of History (private). */
+  historyHiddenExts: string[];
   /** Blur 18+ covers until hovered (when 18+ is shown). */
   blurAdult: boolean;
   /** SHA-256 of the PIN that guards the 18+ switch and hidden categories. Empty = no PIN. */
@@ -47,22 +71,46 @@ export interface Settings {
   readerNight: number; // 0 – 1 (warm tint)
   readerCrop: boolean;
   readerPrefetch: number;
+  readerFit: ReaderFit;
+  /** Webtoon: the widest a page gets, in px (the window is the other limit). */
+  readerWidth: number;
+  /** Webtoon auto-scroll speed, px per second. */
+  readerAutoSpeed: number;
+  /** Open chapters whose pages are long strips in Webtoon mode (when the series has no mode of its own). */
+  readerAutoDetect: boolean;
+  readerTapZones: ReaderTapZones;
+  readerBg: ReaderBg;
+  /** Keep a small page number on screen while the controls are hidden. */
+  readerPageNum: boolean;
+  /** Webtoon: go on to the next chapter by itself at the end of one. */
+  readerAutoNext: boolean;
+  /** Set once readerAutoNext was switched on by the 0.5.4 migration. */
+  readerAutoNextV2?: boolean;
   /** Chapter counts as read at the last page. */
   readerSync: boolean;
 
   // Library updates
   autoCheckUpdates: boolean;
+  /** Install newer versions of installed extensions from their repositories automatically. */
+  autoUpdateExts: boolean;
 
   // App updates
   /** Where new Lumina versions are published: a GitHub repo ("owner/repo") or a latest.json link. */
   updateFeed: string;
   /** Check for a new Lumina version on startup and every few hours. */
   appUpdateCheck: boolean;
+  /** Incognito: nothing watched or read is saved (history, resume spots, AniList progress, recommendations). */
+  incognito: boolean;
+  /** Your name in watch parties when not logged in to AniList. */
+  partyName: string;
 }
 
 export const defaultSettings: Settings = {
+  incognito: false,
+  partyName: "",
   showAdult: false,
   audio: 'sub',
+  mangaLang: 'english',
   trailerPreviews: true,
   anilistClientId: '',
   autoSync: true,
@@ -71,6 +119,7 @@ export const defaultSettings: Settings = {
   titleLang: 'english',
   kind: 'anime',
   blockedTags: [],
+  historyHiddenExts: [],
   blurAdult: true,
   pinHash: '',
   glassOpacity: 0.55,
@@ -89,8 +138,18 @@ export const defaultSettings: Settings = {
   readerNight: 0,
   readerCrop: false,
   readerPrefetch: 4,
+  readerFit: 'screen',
+  readerWidth: 900,
+  readerAutoSpeed: 120,
+  readerAutoDetect: true,
+  readerTapZones: 'normal',
+  readerBg: 'black',
+  readerPageNum: true,
+  readerAutoNext: true,
+  readerAutoNextV2: true,
   readerSync: true,
   autoCheckUpdates: true,
+  autoUpdateExts: true,
   updateFeed: __UPDATE_FEED__,
   appUpdateCheck: true,
 };
@@ -189,6 +248,8 @@ export interface AppState {
   readPos: Record<string, ReadPos>;
   /** Chapters read locally (when not tracked on AniList), key = mediaId */
   readLocal: Record<string, number>;
+  /** Preferred reading mode per series, key = mediaId */
+  readerSeries: Record<string, SeriesReaderPref>;
   categories: Category[];
   /** key = library key ('al:<id>' / 'src:..'), value = category ids */
   entryCategories: Record<string, string[]>;
@@ -201,6 +262,8 @@ export interface AppState {
   lastUpdateCheck: number;
   /** A Lumina version the user chose to skip. */
   skippedAppVersion: string;
+  /** The AniList account last logged in on this device, for one-click "Continue as …". */
+  lastAniUser: AniUser | null;
 }
 
 const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
@@ -213,6 +276,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   watch: {},
   readPos: {},
   readLocal: {},
+  readerSeries: {},
   categories: [],
   entryCategories: {},
   localLibrary: {},
@@ -222,10 +286,11 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   updates: [],
   lastUpdateCheck: 0,
   skippedAppVersion: '',
+  lastAniUser: null,
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'lastAniUser').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();
@@ -233,7 +298,16 @@ const listeners = new Set<() => void>();
 export async function initState() {
   const raw = await window.lumina.store.getAll();
   const s: any = { settings: { ...defaultSettings, ...(raw.settings ?? {}) }, auth: raw.auth?.token ? raw.auth : null };
+  // Copies saved before an update source was built in kept an empty one: use the built-in source.
+  if (!String(s.settings.updateFeed ?? '').trim()) s.settings.updateFeed = defaultSettings.updateFeed;
+  // 0.5.4: finishing a chapter goes straight on to the next one by default.
+  if (!raw.settings?.readerAutoNextV2) s.settings = { ...s.settings, readerAutoNext: true, readerAutoNextV2: true };
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
+  // Remember who's logged in, for one-click "Continue as …" if the login is ever lost.
+  if (s.auth?.user && !s.lastAniUser) {
+    s.lastAniUser = s.auth.user;
+    void window.lumina.store.set('lastAniUser', s.auth.user);
+  }
   state = s;
 }
 
@@ -268,7 +342,13 @@ export function sourceMediaId(extId: string, itemId: string): number {
   return -((h >>> 1) || 1);
 }
 
+/** True while Incognito is on: watching and reading leave no trace. */
+export const isIncognito = () => !!state.settings.incognito;
+
 export function addHistory(item: Omit<HistoryItem, 'key' | 'at'>) {
+  if (isIncognito()) return;
+  // Private sources never show up in History.
+  if (item.extId && (state.settings.historyHiddenExts ?? []).includes(item.extId)) return;
   const key = `${item.mediaId}:${item.kind}`;
   const next = [{ ...item, key, at: Date.now() }, ...state.history.filter((h) => h.key !== key)].slice(0, 300);
   setState('history', next);

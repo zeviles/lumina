@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, visible, type Media } from '../lib/anilist';
-import { AnimeCard } from '../components/AnimeCard';
-import { ErrorBox, Segmented, Spinner } from '../components/ui';
+import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, visible, type Media } from '../lib/anilist';
+import { AnimeCard, SourceCard } from '../components/AnimeCard';
+import { smartBrowse } from '../lib/smartSearch';
+import { searchSourcePage, usableExtensions } from '../lib/extensions';
+import { navigate } from '../nav';
+import type { ExtSearchItem } from '../types';
+import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
 import { ISearch } from '../components/icons';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 
@@ -41,7 +45,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     const id = ++reqId.current;
     setLoading(true);
     setError('');
-    browse({
+    smartBrowse({
       kind,
       search: q.trim(),
       genre,
@@ -55,7 +59,11 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     })
       .then((r) => {
         if (id !== reqId.current) return;
-        setResults((prev) => (p === 1 ? r.media : [...prev, ...r.media]));
+        setResults((prev) => {
+          if (p === 1) return r.media;
+          const seen = new Set(prev.map((m) => m.id));
+          return [...prev, ...r.media.filter((m) => !seen.has(m.id))];
+        });
         setHasNext(r.pageInfo.hasNextPage);
         setPage(p);
       })
@@ -64,7 +72,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   };
 
   useEffect(() => {
-    const t = setTimeout(() => run(1), q ? 400 : 0);
+    const t = setTimeout(() => run(1), q ? 450 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q, genre, format, season, year, status, sort, adult, showAdult, kind]);
@@ -167,13 +175,80 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       <div className="grid">
         {shown.map((m) => <AnimeCard key={m.id} media={m} />)}
       </div>
-      {loading && <div className="center-pad"><Spinner /></div>}
+      {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={18} />)}
       {!loading && !shown.length && !error && <div className="center-pad muted">No results.</div>}
+      {q.trim().length >= 2 && <SourceMatches query={q.trim()} kind={kind} />}
       {!loading && hasNext && (
         <div className="center-pad">
           <button className="btn glass" onClick={() => run(page + 1)}>Load more</button>
         </div>
       )}
     </div>
+  );
+}
+
+/** The same search on the user's installed sources, for titles AniList doesn't list (or lists under another name). */
+const MAX_SOURCES = 10;
+function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
+  const installed = useAppState((s) => s.installed);
+  const showAdult = useAppState((s) => s.settings.showAdult);
+  const sources = usableExtensions(installed, showAdult, kind).slice(0, MAX_SOURCES);
+  const [settled, setSettled] = useState('');
+  const [found, setFound] = useState<Record<string, ExtSearchItem[] | null>>({});
+  useEffect(() => {
+    const t = setTimeout(() => setSettled(query), 450);
+    return () => clearTimeout(t);
+  }, [query]);
+  const ids = sources.map((s) => s.id).join();
+  useEffect(() => {
+    if (!settled || !sources.length) return;
+    let alive = true;
+    setFound(Object.fromEntries(sources.map((s) => [s.id, null])));
+    for (const s of sources) {
+      searchSourcePage(s.id, settled, 1).then(
+        (r) => alive && setFound((f) => ({ ...f, [s.id]: r.items.filter((i) => showAdult || !i.nsfw) })),
+        () => alive && setFound((f) => ({ ...f, [s.id]: [] })),
+      );
+    }
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settled, ids, showAdult]);
+  if (!sources.length || !settled) return null;
+  const pending = sources.filter((s) => found[s.id] === null).length;
+  const withHits = sources.filter((s) => found[s.id]?.length);
+  return (
+    <section className="source-matches">
+      <div className="row-head">
+        <h2>
+          Found on your sources{' '}
+          {pending > 0 && (
+            <span className="muted small">
+              searching {pending} of {sources.length}…
+            </span>
+          )}
+        </h2>
+        <button className="btn sm glass" onClick={() => navigate({ name: 'source', extId: '*', q: settled })}>
+          Search all sources
+        </button>
+      </div>
+      {!pending && !withHits.length && <div className="muted small pad">None of your sources found “{settled}”.</div>}
+      {withHits.map((s) => (
+        <section key={s.id} className="row">
+          <div className="row-head">
+            <h3>{s.name}</h3>
+            <button className="btn sm glass" onClick={() => navigate({ name: 'source', extId: s.id, q: settled })}>
+              More
+            </button>
+          </div>
+          <div className="row-scroll">
+            {found[s.id]!.slice(0, 20).map((it) => (
+              <SourceCard key={it.id} item={it} extId={s.id} />
+            ))}
+          </div>
+        </section>
+      ))}
+    </section>
   );
 }
