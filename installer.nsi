@@ -44,11 +44,29 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Install"
-  ; Close a running copy so files can be replaced on update.
+; Closes a running copy so its files can be replaced, and the Aniyomi bridge's Java runtime, which runs from
+; Lumina's own folder and keeps those files locked (that is what made silent updates fail before 0.7.2).
+!macro CloseLumina
   nsExec::Exec 'taskkill /F /IM Lumina.exe'
+  nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-Process java,javaw -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' } | Stop-Process -Force"`
+  Sleep 1200
+!macroend
+
+Section "Install"
+  !insertmacro CloseLumina
   SetOutPath "$INSTDIR"
-  RMDir /r "$INSTDIR\resources"
+  ; A file that is still being let go of: close everything again, wait, and retry a few times.
+  StrCpy $0 0
+  retry_rm:
+    RMDir /r "$INSTDIR\resources"
+    IfFileExists "$INSTDIR\resources\*.*" 0 rm_done
+    IntOp $0 $0 + 1
+    IntCmp $0 5 rm_done
+    !insertmacro CloseLumina
+    Sleep 1500
+    Goto retry_rm
+  rm_done:
+  SetOverwrite on
   File /r "${SRC}${SEP}*"
   File "/oname=icon.ico" "build${SEP}icon.ico"
   WriteUninstaller "$INSTDIR\Uninstall Lumina.exe"
@@ -74,8 +92,15 @@ Function .onInstSuccess
     Exec '"$INSTDIR\Lumina.exe"'
 FunctionEnd
 
+; If it failed anyway, still open the copy that is there instead of leaving you with nothing.
+Function .onInstFailed
+  IfSilent 0 +3
+    IfFileExists "$INSTDIR\Lumina.exe" 0 +2
+      Exec '"$INSTDIR\Lumina.exe"'
+FunctionEnd
+
 Section "Uninstall"
-  nsExec::Exec 'taskkill /F /IM Lumina.exe'
+  !insertmacro CloseLumina
   Delete "$SMPROGRAMS\${APPNAME}.lnk"
   Delete "$DESKTOP\${APPNAME}.lnk"
   RMDir /r "$INSTDIR"

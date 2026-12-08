@@ -1127,3 +1127,37 @@ html.window-effect .grain { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .btn.primary::after, .loading-phase, .nav-item.on::before { animation: none; transition: none; }
 }
+
+/* ───── 0.7.2: phone top bar ───── */
+@media (max-width: 560px) {
+  .topbar { gap: 5px; }
+  .topbar .segmented.sm button { padding-inline: 7px; }
+  .topbar .top-shortcuts { gap: 5px; }
+  .topbar .top-search { flex: none; width: 38px; height: 38px; padding: 0; justify-content: center; border-radius: 50%; cursor: pointer; }
+  .topbar .top-search input { display: none; }
+  .topbar .adult-indicator span { display: none; }
+  .topbar .adult-indicator { padding: 0; width: 34px; height: 34px; justify-content: center; border-radius: 50%; }
+  .topbar .icon-btn.glass, .topbar .top-search { width: 36px; height: 36px; }
+  .topbar .party-btn, .topbar .incognito-toggle { width: 32px; height: 32px; padding: 0; border-radius: 50%; }
+}
+/* Discover: filters fold away on phones behind a button. */
+.filters-toggle { display: none; }
+@media (max-width: 560px) {
+  .filters-toggle { display: inline-flex; margin: 0 0 10px; width: max-content; align-self: flex-start; }
+  .filters-toggle.on { color: #fff; background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 59% / 0.5), hsl(calc(var(--hue) - 10) 95% 76% / 0.2)); }
+  .filters:not(.open) { display: none; }
+  .filters.open { animation: menuIn 0.25s var(--ease); }
+}
+/* Player: keyboard shortcuts (press ?) */
+.keys-overlay { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; background: rgba(0,0,0,0.45); animation: fade 0.2s; }
+.keys-card { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 40px); overflow: auto; padding: 18px 20px; border-radius: 20px; animation: modalIn 0.25s var(--ease); }
+.keys-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.keys-head h3 { margin: 0; font-size: 17px; }
+.keys-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 22px; }
+@media (max-width: 560px) { .keys-grid { grid-template-columns: 1fr; } }
+.keys-row { display: flex; align-items: center; gap: 12px; font-size: 13px; padding: 4px 0; }
+.keys-k { display: inline-flex; gap: 4px; min-width: 92px; }
+.keys-row kbd { font: 600 11.5px/1 ui-monospace, monospace; padding: 5px 7px; border-radius: 7px; background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.16); border-bottom-width: 2px; }
+.keys-btn { font-weight: 800; font-size: 15px; width: 32px; height: 32px; border-radius: 50%; background: rgba(255,255,255,0.08); }
+.discover-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 0 0 12px; }
+.discover-actions .filters-toggle { margin: 0; }

@@ -121,6 +121,7 @@ export function Player(props: PlayerProps) {
   /** Sleep timer: pause at the end of this episode ('end'), at a time (ms), or never (null). */
   const [sleep, setSleep] = useState<'end' | number | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [showKeys, setShowKeys] = useState(false);
   const streamsRef = useRef<{ list: ExtStream[] | null; idx: number }>({ list: null, idx: 0 });
   streamsRef.current = { list: streams, idx: streamIdx };
 
@@ -723,8 +724,13 @@ export function Player(props: PlayerProps) {
         case 'n':
           if (hasNext) goTo(1);
           break;
+        case '?':
+        case '/':
+          setShowKeys((x) => !x);
+          break;
         case 'Escape':
-          if (upNext != null) setUpNext(null);
+          if (showKeys) setShowKeys(false);
+          else if (upNext != null) setUpNext(null);
           else if (menu !== 'none') setMenu('none');
           else if (!document.fullscreenElement) close();
           break;
@@ -917,6 +923,40 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
+      {showKeys && (
+        <div className="keys-overlay" onClick={() => setShowKeys(false)}>
+          <div className="keys-card glass strong" onClick={(e) => e.stopPropagation()}>
+            <div className="keys-head">
+              <h3>Keyboard shortcuts</h3>
+              <button className="icon-btn" onClick={() => setShowKeys(false)} aria-label="Close">✕</button>
+            </div>
+            <div className="keys-grid">
+              {([
+                ['Space / K', 'Play or pause'],
+                ['← / →', 'Back or forward 5 s (Shift: 30 s)'],
+                ['↑ / ↓', 'Volume'],
+                ['M', 'Mute'],
+                ['0 – 9', 'Jump to 0% … 90%'],
+                ['S', 'Skip intro (or 85 s)'],
+                ['N', 'Next episode'],
+                ['[ / ]', 'Slower / faster'],
+                [', / .', 'Frame back / forward (paused)'],
+                ['Z / X', 'Subtitles earlier / later'],
+                ['A', 'Fit, Zoom, Stretch'],
+                ['F', 'Fullscreen'],
+                ['P', 'Picture-in-picture'],
+                ['?', 'Show or hide this list'],
+                ['Esc', 'Close'],
+              ] as const).map(([k, what]) => (
+                <div className="keys-row" key={k}>
+                  <span className="keys-k">{k.split(' / ').map((x, i) => <kbd key={i}>{x}</kbd>)}</span>
+                  <span>{what}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {flash && !loading && (
         <div key={flash.at} className="center-flash" aria-hidden>
           {flash.play ? <IPlay size={38} /> : <IPause size={38} />}
@@ -1002,6 +1042,11 @@ export function Player(props: PlayerProps) {
         {party.status === 'live' && (
           <button className={cx('party-pill', partyOpen && 'on')} onClick={(e) => (e.stopPropagation(), setPartyOpen((x) => !x))} title="Watch party">
             <IUsers size={15} /> Party · {party.members.length}
+          </button>
+        )}
+        {window.lumina.platform !== 'android' && (
+          <button className="icon-btn keys-btn" onClick={() => setShowKeys((x) => !x)} title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">
+            ?
           </button>
         )}
         {online && <AudioToggle size="sm" onChange={changeAudio} />}

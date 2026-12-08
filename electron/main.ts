@@ -1725,17 +1725,30 @@ function registerIpc() {
       await fsp.writeFile(path.join(dir, 'installed.txt'), path.basename(file));
       return;
     }
+    // Save everything first, so the new version starts with your login and settings, and stop the Aniyomi
+    // bridge: its Java runtime lives in Lumina's folder and, left running, locked the files so the install failed.
+    flushStore();
+    await stopBridge().catch(() => {});
     if (updateTarget === 'windows-portable' && portableDir) {
-      // Put the new portable build next to the old one and start it.
-      const dest = path.join(portableDir, path.basename(file));
+      // Replace this very file, so the shortcut you use opens the new version: Windows lets a running .exe be
+      // renamed (not overwritten), so the old one moves aside (deleted on the next start) and the new one takes its name.
+      const self = process.env.PORTABLE_EXECUTABLE_FILE;
+      let dest = path.join(portableDir, path.basename(file));
+      if (self && fs.existsSync(self)) {
+        const old = `${self}.old`;
+        await fsp.rm(old, { force: true }).catch(() => {});
+        try {
+          await fsp.rename(self, old);
+          dest = self;
+        } catch {
+          /* couldn't move it: the new version goes next to it instead */
+        }
+      }
       await fsp.copyFile(file, dest);
-      flushStore();
-      spawn(dest, [], { detached: true, stdio: 'ignore' }).unref();
+      spawn(dest, [], { detached: true, stdio: 'ignore', cwd: portableDir }).unref();
     } else if (updateTarget === 'windows') {
-      // Silent install over the current copy; the installer starts Lumina again when it's done.
-      // Save everything first, so the new version starts with your login and settings.
-      flushStore();
-      spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore' }).unref();
+      // Silent install over the current copy; the installer starts Lumina again when it's done (or the old copy, if it fails).
+      spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore', cwd: path.dirname(file), windowsHide: true }).unref();
     } else {
       throw new Error('Automatic install is not supported on this system.');
     }
@@ -1858,6 +1871,10 @@ app.on('before-quit', flushStore);
 app.on('browser-window-created', (_e, w) => w.on('close', flushStore));
 void app.whenReady().then(() => powerMonitor.on('shutdown', flushStore));
 app.on('will-quit', () => bridge?.kill());
+// A portable update leaves the previous .exe renamed to *.old: tidy it up once the new one runs.
+if (process.env.PORTABLE_EXECUTABLE_FILE) {
+  setTimeout(() => fs.rm(`${process.env.PORTABLE_EXECUTABLE_FILE}.old`, { force: true }, () => {}), 15_000);
+}
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

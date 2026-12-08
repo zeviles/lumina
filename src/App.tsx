@@ -284,6 +284,8 @@ export function App() {
           {route.name !== 'search' && (
             <form
               className="top-search glass no-drag"
+              // Phones: the search is a round button that opens the full search page.
+              onClick={() => window.matchMedia('(max-width: 560px)').matches && navigate({ name: 'search', q: '' })}
               onSubmit={(e) => {
                 e.preventDefault();
                 navigate({ name: 'search', q });
@@ -331,7 +333,7 @@ export function App() {
           </button>
           {showAdult && (
             <button className="adult-indicator no-drag" title="18+ content is visible. Click to hide it." onClick={() => void setShowAdult(false)}>
-              <IShield size={14} /> 18+ on
+              <IShield size={14} /> <span>18+ on</span>
             </button>
           )}
           <div className="no-drag">

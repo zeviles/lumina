@@ -6,7 +6,8 @@ import { searchSourcePage, usableExtensions } from '../lib/extensions';
 import { navigate } from '../nav';
 import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
-import { ISearch } from '../components/icons';
+import { IShuffle, ISearch, ISliders } from '../components/icons';
+import { cx } from '../lib/util';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { usePersisted } from '../lib/persist';
 
@@ -29,6 +30,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const [year, setYear] = useState('');
   const [status, setStatus] = useState('');
   const [sort, setSort] = usePersisted<string>('discover.sort', 'POPULARITY_DESC');
+  const [showFilters, setShowFilters] = useState(false);
   const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
   const [results, setResults] = useState<Media[]>([]);
   const [page, setPage] = useState(1);
@@ -94,7 +96,26 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         )}
       </div>
 
-      <div className="filters glass">
+      {(() => {
+        const active = [genre, format, season, year, status].filter(Boolean).length + (sort !== 'POPULARITY_DESC' ? 1 : 0);
+        return (
+          <div className="discover-actions">
+            <button className={cx('btn sm glass filters-toggle', showFilters && 'on')} onClick={() => setShowFilters((x) => !x)}>
+              <ISliders size={14} /> Filters{active ? ` · ${active}` : ''}
+            </button>
+            {shown.length > 1 && (
+              <button
+                className="btn sm glass"
+                title="Open a random title from these results"
+                onClick={() => navigate({ name: 'anime', id: shown[Math.floor(Math.random() * shown.length)].id })}
+              >
+                <IShuffle size={14} /> Surprise me
+              </button>
+            )}
+          </div>
+        );
+      })()}
+      <div className={cx('filters glass', showFilters && 'open')}>
         <label>
           Type
           <Segmented<MediaKind>
