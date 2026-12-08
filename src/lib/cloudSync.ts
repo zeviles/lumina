@@ -204,7 +204,7 @@ async function doSync(): Promise<string> {
       const avail = availableMap(await refreshRepos(true).catch(() => null));
       for (const id of toInstall) {
         const meta = (avail.get(id) ?? remote?.exts[id]) as ExtMeta | undefined;
-        if (!meta || (meta.apk && window.lumina.platform === 'android')) continue; // APK extensions only run on the desktop
+        if (!meta) continue;
         try {
           setState('installed', await window.lumina.ext.install(meta), false);
           added++;

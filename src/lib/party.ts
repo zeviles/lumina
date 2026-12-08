@@ -200,6 +200,16 @@ export function attachPartyPlayer(h: PartyPlayerHandle | null) {
   else if (snap.role === 'guest' && snap.playing) applyToPlayer(snap.playing);
 }
 
+/**
+ * The player finished swapping its stream (Sub ⇄ Dub, quality, another mirror) without the user doing anything.
+ * Guest: line up with the host again. Host: tell everyone where things are now.
+ */
+export function partyResync() {
+  if (snap.status !== 'live' || !player) return;
+  if (snap.role === 'host') void hostBroadcastNow();
+  else if (snap.playing) applyToPlayer(snap.playing);
+}
+
 /** The local user played/paused/seeked. Host: tell everyone. Guest: ask the host. */
 export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
   if (snap.status !== 'live' || !player) return;

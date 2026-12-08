@@ -13,6 +13,8 @@ const config: CapacitorConfig = {
   android: {
     // The page (https://localhost) loads media from the app's own local server on http://127.0.0.1.
     allowMixedContent: true,
+    // Test builds only (LUMINA_WEBDEBUG=1): lets Chrome DevTools attach to the app's WebView.
+    webContentsDebuggingEnabled: process.env.LUMINA_WEBDEBUG === '1',
   },
   plugins: {
     SystemBars: { insetsHandling: 'css', style: 'DARK' },

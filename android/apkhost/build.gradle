@@ -1,0 +1,42 @@
+// Runs Aniyomi / Mihon extension APKs inside Lumina for Android (see ApkHost.kt).
+plugins {
+    id 'com.android.library'
+    id 'org.jetbrains.kotlin.plugin.serialization' version '2.2.10'
+}
+
+android {
+    namespace = "app.lumina.apkhost"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        minSdkVersion rootProject.ext.minSdkVersion
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+// "api": extensions are loaded with Lumina's class loader as parent, so they find these libraries there.
+dependencies {
+    api "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+    api "org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0"
+    api "org.jetbrains.kotlinx:kotlinx-serialization-json-okio:1.9.0"
+    api "org.jetbrains.kotlinx:kotlinx-serialization-protobuf:1.9.0"
+    api "com.squareup.okhttp3:okhttp:5.5.1"
+    api "com.squareup.okhttp3:okhttp-brotli:5.5.1"
+    api "com.squareup.okhttp3:okhttp-dnsoverhttps:5.5.1"
+    api "com.squareup.okhttp3:okhttp-zstd:5.5.1"
+    api "com.squareup.okhttp3:logging-interceptor:5.5.1"
+    api "com.squareup.okio:okio:3.9.1"
+    api "org.jsoup:jsoup:1.24.1"
+    api "io.reactivex:rxjava:1.3.8"
+    api "io.reactivex:rxandroid:1.2.1"
+    api "com.github.mihonapp:injekt:91edab2317"
+    api "app.cash.quickjs:quickjs-android:0.9.2"
+    api "androidx.preference:preference-ktx:1.2.1"
+    api "org.nanohttpd:nanohttpd:2.3.1"
+}

@@ -1231,3 +1231,24 @@ html.window-effect .grain { display: none; }
   .ext-actions .icon-btn { width: 32px; height: 32px; }
 }
 @media (max-width: 560px) { .ext-name .chip.type { display: none; } }
+/* 0.7.5: the reader bar fits a phone — pinch zooms there, so the zoom buttons go */
+@media (max-width: 560px) {
+  .reader-bottom [title^="Zoom"] { display: none; }
+  .reader-bottom input.page-slider { min-width: 40px; }
+}
+/* 0.7.5: phone forms — inputs keep their height when a form stacks; a source's search stays on one row */
+@media (max-width: 560px) {
+  .inline-form .input { flex: 1 1 auto; min-height: 42px; min-width: 0; }
+  .ext-toolbar .inline-form { flex-direction: row; min-width: 0; width: 100%; }
+  .ext-toolbar .inline-form .btn { flex: none; }
+}
+/* 0.7.5: with the party panel open (beside the video on wide screens), Skip intro sits left of it, not under it */
+@media (min-width: 601px) and (min-height: 501px) {
+  .player.party-open .skip-chip { right: calc(min(340px, 100% - 24px) + 32px); }
+}
+@media (max-height: 500px) {
+  .player.party-open .skip-chip { right: calc(min(340px, 46%) + 20px); }
+}
+/* 0.7.5: Skip intro/outro floats over the video. (.btn.primary's position: relative for the shine knocked it into
+   the page flow, where the overflow clip cut its label off.) */
+.player .skip-chip.btn { position: absolute; overflow: visible; }

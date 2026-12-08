@@ -1,3 +1,4 @@
 include ':app'
+include ':apkhost'
 
 apply from: 'capacitor.settings.gradle'

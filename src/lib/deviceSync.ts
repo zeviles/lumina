@@ -152,7 +152,7 @@ async function apply(m: ReturnType<typeof merge>, settings?: Settings) {
   let added = 0;
   const have = getState().installed;
   for (const meta of Object.values(m.installed)) {
-    if (have[meta.id] || (meta.apk && window.lumina.platform === 'android')) continue;
+    if (have[meta.id]) continue;
     try {
       setState('installed', await window.lumina.ext.install(meta), false);
       added++;

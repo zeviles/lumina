@@ -9,7 +9,7 @@ import { cx, formatTime } from '../lib/util';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
-import { attachPartyPlayer, getParty, partyLocalAction, usePartyState } from '../lib/party';
+import { attachPartyPlayer, getParty, partyLocalAction, partyResync, usePartyState } from '../lib/party';
 import { PartyPanel } from '../components/PartyPanel';
 
 interface SubTrack {
@@ -64,6 +64,23 @@ export function Player(props: PlayerProps) {
   const syncedRef = useRef(false);
   const pendingSeek = useRef<number | null>(null);
   const lastSave = useRef(0);
+  /**
+   * Set while the stream is swapped under a playing episode (Sub ⇄ Dub, quality, failover): where it was and
+   * whether it was playing. The party sees this instead of the half-loaded video, and the events the swap
+   * fires (pause, seek) aren't the user's.
+   */
+  const swapRef = useRef<{ pos: number; paused: boolean; at: number } | null>(null);
+  const beginSwap = () => {
+    const v = videoRef.current;
+    if (!v || !v.duration || v.currentTime < 1) return;
+    if (!swapRef.current) swapRef.current = { pos: v.currentTime, paused: v.paused, at: Date.now() };
+    pendingSeek.current = v.currentTime;
+  };
+  /** Where the swap should resume: in a party, playing time keeps running while the new stream loads. */
+  const swapTarget = (rate = 1) => {
+    const s = swapRef.current!;
+    return s.paused || getParty().status !== 'live' ? s.pos : s.pos + ((Date.now() - s.at) / 1000) * rate;
+  };
 
   const [streams, setStreams] = useState<ExtStream[] | null>(null);
   const [streamIdx, setStreamIdx] = useState(0);
@@ -169,8 +186,10 @@ export function Player(props: PlayerProps) {
     const key = `${props.kind === 'online' ? props.extId : ''}|${ep?.id ?? task?.id}`;
     const v = videoRef.current;
     if (streamFor.current === key && v && v.currentTime > 1) {
-      pendingSeek.current = v.currentTime;
+      beginSwap();
       savePosition();
+    } else {
+      swapRef.current = null; // another episode: nothing to carry over
     }
     streamFor.current = key;
     syncedRef.current = false;
@@ -207,8 +226,7 @@ export function Player(props: PlayerProps) {
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
     if (list && idx < list.length - 1) {
-      const t = videoRef.current?.currentTime ?? 0;
-      if (t > 1) pendingSeek.current = t;
+      beginSwap();
       toast(`Stream ${idx + 1} didn't work, trying the next one…`);
       setStreamIdx(idx + 1);
     } else {
@@ -485,6 +503,24 @@ export function Player(props: PlayerProps) {
     if (malId && !skips.length) {
       fetchSkipTimes(malId, Math.floor(epNumber), v.duration).then(setSkips, () => setSkips([]));
     }
+    if (swapRef.current) {
+      // A swapped stream: same moment (in a party, where the others are now), same play/pause state.
+      const paused = swapRef.current.paused;
+      partyRemote.current = Date.now() + 1500;
+      v.currentTime = swapTarget(v.playbackRate);
+      pendingSeek.current = null;
+      if (paused) v.pause();
+      else void v.play().catch(() => {});
+      const done = () => {
+        v.removeEventListener('seeked', done);
+        setTimeout(() => {
+          swapRef.current = null;
+          partyResync();
+        }, 400);
+      };
+      v.addEventListener('seeked', done);
+      return;
+    }
     if (pendingSeek.current != null) {
       v.currentTime = pendingSeek.current;
       pendingSeek.current = null;
@@ -578,12 +614,20 @@ export function Player(props: PlayerProps) {
       }),
       read: () => {
         const el = videoRef.current;
-        return el ? { pos: el.currentTime, paused: el.paused, rate: el.playbackRate } : null;
+        if (!el) return null;
+        // Mid-swap the video is reloading: report where it really is, not 0:00 and paused.
+        if (swapRef.current) return { pos: swapTarget(el.playbackRate), paused: swapRef.current.paused, rate: el.playbackRate };
+        return { pos: el.currentTime, paused: el.paused, rate: el.playbackRate };
       },
       apply: ({ pos, paused, rate }) => {
         const el = videoRef.current;
         if (!el) return;
         partyRemote.current = Date.now() + 1200; // the events this causes aren't the user's
+        if (swapRef.current) {
+          // Still loading the other audio: remember what the host wants, it's applied once the stream is ready.
+          swapRef.current = { pos, paused, at: Date.now() };
+          return;
+        }
         if (!el.duration) pendingSeek.current = pos;
         else if (Math.abs(el.currentTime - pos) > 1.5) el.currentTime = pos;
         if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate;
@@ -592,7 +636,7 @@ export function Player(props: PlayerProps) {
       },
     });
     const local = (a: 'play' | 'pause' | 'seek' | 'rate') => () => {
-      if (Date.now() < partyRemote.current || v.ended) return;
+      if (Date.now() < partyRemote.current || v.ended || swapRef.current) return;
       partyLocalAction(a);
     };
     const handlers = { play: local('play'), pause: local('pause'), seeked: local('seek'), ratechange: local('rate') };
@@ -843,8 +887,8 @@ export function Player(props: PlayerProps) {
   }, [seekFlash]);
 
   const changeAudio = () => {
-    // keep position when switching Sub <-> Dub
-    pendingSeek.current = videoRef.current?.currentTime ?? null;
+    // keep position (and play state, and the party's sync) when switching Sub <-> Dub
+    beginSwap();
   };
 
   const pct = duration ? (time / duration) * 100 : 0;
@@ -853,7 +897,7 @@ export function Player(props: PlayerProps) {
   return (
     <div
       ref={wrapRef}
-      className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading')}
+      className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading', partyOpen && party.status === 'live' && 'party-open')}
       onMouseMove={poke}
       onMouseLeave={() => playing && setShowControls(false)}
       onWheel={onWheel}
@@ -1183,7 +1227,7 @@ export function Player(props: PlayerProps) {
                       key={s.url + i}
                       className={cx(i === streamIdx && 'on')}
                       onClick={() => {
-                        pendingSeek.current = videoRef.current?.currentTime ?? null;
+                        beginSwap();
                         setStreamIdx(i);
                         setMenu('none');
                       }}

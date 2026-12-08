@@ -22,7 +22,8 @@ const BUILTIN = 'builtin:sample-repo';
 const repoLabel = (url: string) => (url === BUILTIN ? 'Built-in sample repository' : url);
 const TYPE_LABEL: Record<ContentType, string> = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' };
 /** Aniyomi (anime) and Mihon (manga) APKs run on the desktop through the Java bridge; not on Android yet. */
-const runsApk = (e: ExtMeta) => !!e.apk && window.lumina.platform !== 'android';
+/** APK extensions run everywhere now: through the bridge on PC, natively on Android. */
+const runsApk = (e: ExtMeta) => !!e.apk;
 
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
@@ -438,9 +439,7 @@ function Repos({ data }: { data: RepoResult[] | null }) {
                 ) : d?.apk ? (
                   <div className="small muted">
                     {d.extensions.length} Android APK plugins for {d.apk} ·{' '}
-                    {window.lumina.platform !== 'android'
-                      ? 'run through the extension bridge'
-                      : 'listed for reference, they can’t run in Lumina'}{' '}
+                    {window.lumina.platform !== 'android' ? 'run through the extension bridge' : 'run right in Lumina'}{' '}
                     ·{' '}
                     {d.extensions.filter((e) => e.nsfw).length} marked 18+
                   </div>
@@ -492,7 +491,7 @@ function Repos({ data }: { data: RepoResult[] | null }) {
         </ul>
         {window.lumina.platform !== 'android'
           ? 'APK plugins run on PC through the extension bridge. '
-          : 'APK plugins are listed for reference on Android: they only run in the PC app. '}
+          : 'Aniyomi and Mihon APK plugins run right in Lumina, nothing else to install. '}
         Only add repositories you trust. Lumina hosts no content.
       </div>
     </div>
@@ -610,7 +609,7 @@ function AddExtension({ onClose, onAdded }: { onClose: () => void; onAdded: () =
         Paste any link and Lumina works out what it is:
         {desktop
           ? ' an Aniyomi or Mihon .apk, a Lumina .js extension, or a whole repository (GitHub, jsDelivr, Gitea, aniyomi://add-repo…). You can also choose a file.'
-          : ' a Lumina .js extension or a whole repository.'}{' '}
+          : ' an Aniyomi or Mihon .apk, a Lumina .js extension, or a whole repository (GitHub, jsDelivr, Gitea, aniyomi://add-repo…).'}{' '}
         A plain website link won't work: Lumina needs an extension that knows how that site lists episodes and finds its
         videos.
       </p>

@@ -29,6 +29,7 @@ interface NativePlugin {
   addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
   updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
   updateInstall(o: { path: string }): Promise<void>;
+  apk(o: { request: string }): Promise<{ response: string }>;
 }
 
 const Native = registerPlugin<NativePlugin>('LuminaNative');
@@ -85,8 +86,11 @@ async function sha256Hex(text: string) {
 }
 
 // ───────────── HTTP without CORS (native) ─────────────
+/** The app's own files (https://localhost/…, like the built-in sample repository) are served by the WebView, not the network. */
+const isLocal = (url: string) => !/^https?:\/\//.test(url) || url.startsWith(location.origin + '/');
+
 async function httpText(url: string, headers?: Record<string, string>): Promise<string> {
-  if (!/^https?:\/\//.test(url)) {
+  if (isLocal(url)) {
     const r = await fetch(url);
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
     return r.text();
@@ -97,7 +101,7 @@ async function httpText(url: string, headers?: Record<string, string>): Promise<
 }
 
 async function httpBytes(url: string): Promise<Uint8Array> {
-  if (!/^https?:\/\//.test(url)) {
+  if (isLocal(url)) {
     const r = await fetch(url);
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
     return new Uint8Array(await r.arrayBuffer());
@@ -233,7 +237,40 @@ function forgetExtCode(id: string) {
   for (const k of [...codeCache.keys()]) if (k.startsWith(id + '@')) codeCache.delete(k);
 }
 
+// ───────────── Aniyomi / Mihon APK extensions (run natively by app.lumina.apkhost.ApkHost) ─────────────
+const APK_METHODS = ['getPopular', 'getLatest', 'search', 'getFilters', 'getDetails', 'getEpisodes', 'getStreams'];
+const MANGA_APK_METHODS = ['getPopular', 'getLatest', 'search', 'getFilters', 'getDetails', 'getChapters', 'getPages'];
+
+async function apkOp(req: Record<string, unknown>): Promise<any> {
+  const { response } = await Native.apk({ request: JSON.stringify(req) });
+  const r = JSON.parse(response);
+  if (!r.ok) throw new Error(r.error || 'The extension failed');
+  return r.result;
+}
+
+/** The APK knows its real type and name; repositories built from bare .apk links only guess them. */
+function withApkInfo(meta: ExtMeta, info: any): ExtMeta {
+  if (info?.type === 'manga' || info?.type === 'anime') {
+    meta = { ...meta, type: info.type, apk: info.type === 'manga' ? 'Mihon/Tachiyomi' : 'Aniyomi' };
+  }
+  if (meta.id.startsWith('apk.') && Array.isArray(info?.sources) && info.sources[0]?.name) {
+    const first = info.sources.find((s: any) => s.lang === 'en') ?? info.sources[0];
+    meta = { ...meta, name: String(first.name), lang: info.sources.length > 1 ? 'all' : String(first.lang ?? meta.lang) };
+  }
+  return meta;
+}
+
+async function callApkExtension(meta: ExtMeta, method: string, args: unknown[]) {
+  const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
+  if (method === '__methods') return methods;
+  if (method === '__settings') return [];
+  if (!methods.includes(method)) throw new Error(`${meta.apk} extensions don't implement ${method}()`);
+  return apkOp({ op: 'call', id: meta.id, lang: meta.lang, method, args: args ?? [] });
+}
+
 async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>): Promise<unknown> {
+  const apkMeta = getState().installed[id];
+  if (apkMeta?.apk) return callApkExtension(apkMeta, method, args);
   try {
     return await callExtensionOnce(id, method, args, ctx);
   } catch (e: any) {
@@ -315,7 +352,12 @@ export async function installAndroidBridge() {
     ext: {
       install: async (meta) => {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
-        if (meta.apk) throw new Error(`it's an Android APK plugin that only runs inside ${meta.apk}`);
+        if (meta.apk) {
+          if (!/^https?:/.test(meta.script)) throw new Error('Invalid APK link');
+          const info = await apkOp({ op: 'install', id: meta.id, url: meta.script, sha256: meta.sha256 });
+          const m = withApkInfo(meta, info);
+          return setInstalled({ ...getState().installed, [m.id]: { ...m, installedAt: Date.now() } });
+        }
         const code = await httpText(meta.script);
         const want = meta.sha256?.toLowerCase();
         // Line-ending conversion (\r\n ↔ \n) by a checkout or host is the only difference accepted.
@@ -327,16 +369,47 @@ export async function installAndroidBridge() {
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
       },
       uninstall: async (id) => {
+        if (getState().installed[id]?.apk) await apkOp({ op: 'uninstall', id }).catch(() => {});
         await Preferences.remove({ key: `extcode:${id}` });
         forgetExtCode(id);
         const next = { ...getState().installed };
         delete next[id];
         return setInstalled(next);
       },
-      // Android: a direct link to a Lumina .js extension (APK extensions don't run here yet).
+      // Android: a direct link to an Aniyomi / Mihon .apk or a Lumina .js extension.
       addFrom: async (source) => {
         const url = source.trim();
-        if (!/^https?:\/\/.+\.js(\?.*)?$/i.test(url)) throw new Error('On Android, enter a direct https:// link to a Lumina .js extension');
+        if (!/^https?:\/\//i.test(url)) throw new Error('Enter a full https:// link to an .apk or .js extension');
+        if (!/\.js(\?.*)?$/i.test(new URL(url).pathname + new URL(url).search)) {
+          // An APK (or a link without a telling name): the package name is only known once it's loaded.
+          const tmpId = `custom-${Math.random().toString(36).slice(2, 10)}`;
+          let info: any;
+          try {
+            info = await apkOp({ op: 'install', id: tmpId, url });
+          } catch (e: any) {
+            throw new Error(/valid APK|not an Aniyomi/i.test(String(e?.message)) ? 'That link isn’t an Aniyomi or Mihon extension (.apk) or a Lumina .js file' : e.message);
+          }
+          const id = String(info.pkg);
+          if (!/^[\w.-]+$/.test(id)) throw new Error('Unexpected package name in the APK');
+          await apkOp({ op: 'rename', id: tmpId, to: id });
+          const sources: any[] = info.sources ?? [];
+          const first = sources.find((s) => s.lang === 'en') ?? sources[0] ?? {};
+          const meta: ExtMeta = {
+            id,
+            name: String(first.name ?? id),
+            version: String(info.version ?? '1.0'),
+            lang: sources.length > 1 ? 'all' : String(first.lang ?? 'all'),
+            type: info.type === 'manga' ? 'manga' : 'anime',
+            nsfw: false,
+            description: `Added from ${new URL(url).hostname}.` + (first.baseUrl ? ` Site: ${String(first.baseUrl).replace(/^https?:\/\//, '')}` : ''),
+            script: url,
+            repo: 'custom',
+            repoName: 'Added by you',
+            apk: info.type === 'manga' ? 'Mihon/Tachiyomi' : 'Aniyomi',
+          };
+          const installed = await setInstalled({ ...getState().installed, [id]: { ...meta, installedAt: Date.now() } });
+          return { installed, meta };
+        }
         const file = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? 'extension.js').replace(/\.js$/i, '');
         const id = `custom.${file.replace(/[^\w.-]+/g, '-').toLowerCase()}`;
         const meta: ExtMeta = { id, name: file, version: '1.0.0', lang: 'all', type: 'anime', nsfw: false, script: url, repo: 'custom', repoName: 'Added by you' };

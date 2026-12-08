@@ -51,9 +51,12 @@ import org.json.JSONObject;
 public class LuminaNativePlugin extends Plugin {
     private MediaServer server;
     private Downloader downloader;
+    /** Aniyomi / Mihon extension calls run here: they block on network I/O. */
+    private final java.util.concurrent.ExecutorService apkPool = java.util.concurrent.Executors.newCachedThreadPool();
 
     @Override
     public void load() {
+        app.lumina.apkhost.ApkHost.init((android.app.Application) getContext().getApplicationContext());
         File base = getContext().getExternalFilesDir(null);
         if (base == null) base = getContext().getFilesDir();
         File dlRoot = new File(base, "downloads");
@@ -63,6 +66,17 @@ public class LuminaNativePlugin extends Plugin {
             JSObject ev = new JSObject();
             ev.put("task", task.toString());
             notifyListeners("dlUpdate", ev);
+        });
+    }
+
+    /** One request to the extension host (app.lumina.apkhost.ApkHost): JSON in, JSON out. */
+    @PluginMethod
+    public void apk(PluginCall call) {
+        String request = call.getString("request", "{}");
+        apkPool.execute(() -> {
+            JSObject r = new JSObject();
+            r.put("response", app.lumina.apkhost.ApkHost.handle(request));
+            call.resolve(r);
         });
     }
 
