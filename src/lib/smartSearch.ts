@@ -8,8 +8,9 @@
 // Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
 import { adultFilter, browse, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
 import { refreshTitleIndex, titleIndex } from './titleIndex';
+import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, type CatalogTitle } from './catalogs';
 
-type Page = { media: Media[]; pageInfo: { hasNextPage: boolean } };
+type Page = { media: Media[]; pageInfo: { hasNextPage: boolean }; extras?: CatalogTitle[] };
 
 /** Common fan nicknames → the title to search. Lower-case, words only. */
 const NICKNAMES: Record<string, string> = {
@@ -163,6 +164,7 @@ const kitsuCache = new Map<string, Promise<{ al: number[]; mal: number[] }>>();
 /** Forget cached lookups (after the new-titles index refreshes, so new releases show up). */
 export function clearSearchCaches() {
   kitsuCache.clear();
+  clearCatalogCache();
   clearAniCache();
 }
 /** Kitsu's typo-tolerant search → AniList and MyAnimeList ids, best match first. */
@@ -231,9 +233,13 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const season = seasonOf(q);
   // Kitsu understands "season 4" itself, so it gets the query with nicknames expanded but seasons kept.
   const kq = season ? norm(q).split(' ').map((w) => NICKNAMES[w] ?? w).join(' ') : cleaned || q;
-  const [first, kitsu] = await Promise.all([
+  const allowAdult = adultFilter(o.adult);
+  const [first, kitsu, mal, mdx] = await Promise.all([
     (cleaned ? browseWithAlt(o, cleaned) : browse(o).then((main) => ({ main, alt: [] as Media[] }))).catch((e) => e as Error),
     withTimeout(kitsuIds(kq, kind), 4000, { al: [] as number[], mal: [] as number[] }),
+    // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read).
+    withTimeout(jikanSearch(kq, kind, allowAdult), 3200, NO_HITS),
+    kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 3200, NO_HITS) : Promise.resolve(NO_HITS),
   ]);
   const rawList = first instanceof Error ? [] : first.main.media;
   const clean = first instanceof Error ? [] : first.alt;
@@ -241,8 +247,8 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const haveMal = new Set([...rawList, ...clean].map((m) => m.idMal).filter(Boolean));
   const local = localMatches(cleaned || q, kind, o.adult);
   if (cleaned) for (const l of localMatches(q, kind, o.adult)) if (!local.some((x) => x.id === l.id)) local.push(l);
-  const needAl = [...new Set([...kitsu.al, ...local.map((l) => l.id)])].filter((id) => !have.has(id));
-  const needMal = kitsu.mal.filter((id) => !haveMal.has(id));
+  const needAl = [...new Set([...kitsu.al, ...mdx.al.slice(0, 8), ...local.map((l) => l.id)])].filter((id) => !have.has(id));
+  const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
   const fromKitsu =
     !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), 6000, [] as Media[]) : [];
   if (first instanceof Error && !fromKitsu.length) throw first;
@@ -274,6 +280,16 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
       trusted.add(m.id);
     }
   }
+  // Placing in the other catalogues: their top picks are trusted even under a name AniList spells differently.
+  const catRank = (m: Media) => {
+    const r = [mdx.al.indexOf(m.id), m.idMal ? mal.mal.indexOf(m.idMal) : -1, m.idMal ? mdx.mal.indexOf(m.idMal) : -1].filter((x) => x >= 0);
+    return r.length ? Math.min(...r) : 99;
+  };
+  for (const m of media.values()) {
+    const c = catRank(m);
+    if (c < 10) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 0.35 * (1 - c / 10));
+    if (c < 3) trusted.add(m.id);
+  }
   for (const m of media.values()) {
     const k = kRank(m);
     if (k < 10) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 0.3 * (1 - k / 10));
@@ -291,5 +307,23 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     .filter((x) => x.match >= 0.5 || trusted.has(x.m.id))
     .sort((a, b) => b.s - a.s)
     .map((x) => x.m);
-  return { media: ranked, pageInfo: { hasNextPage: first instanceof Error ? false : first.main.pageInfo.hasNextPage } };
+
+  // Titles the other catalogues know that AniList doesn't (or that didn't link up): shown separately.
+  const knownMal = new Set(ranked.map((m) => m.idMal).filter(Boolean));
+  const knownAl = new Set(ranked.map((m) => m.id));
+  const all = norm(cleaned || q).split(' ').filter(Boolean);
+  const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
+  const seenTitle = new Set(ranked.flatMap((m) => [m.title.english, m.title.romaji].filter(Boolean).map((t) => norm(t!))));
+  const extras: CatalogTitle[] = [];
+  for (const t of [...mal.titles, ...mdx.titles]) {
+    if ((t.mal && knownMal.has(t.mal)) || (t.al && knownAl.has(t.al))) continue;
+    if (allowAdult === false && t.adult) continue;
+    const n = norm(t.title);
+    if (seenTitle.has(n)) continue;
+    const score = Math.max(...[t.title, ...t.alt].map((x) => titleScore(qWords, x)));
+    if (score < 0.55) continue;
+    seenTitle.add(n);
+    extras.push(t);
+  }
+  return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first instanceof Error ? false : first.main.pageInfo.hasNextPage } };
 }

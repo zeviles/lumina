@@ -1408,3 +1408,22 @@ button.link { background: none; border: 0; padding: 0; font: inherit; color: hsl
 .sub-swatch.on { border-color: var(--primary); box-shadow: 0 0 0 2px hsl(var(--hue) var(--acc-sat) 59% / 0.45); }
 .dl-toggle { align-self: flex-start; }
 @media (max-width: 820px) { .dl-head { flex-wrap: wrap; } }
+
+/* 0.8.0: your devices */
+.devices-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.device-me { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin: 12px 0; }
+.device-me-col { display: flex; flex-direction: column; gap: 8px; }
+.device-add { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; border-top: 1px solid rgba(255,255,255,0.07); }
+.pair-code.big { font-size: 22px; letter-spacing: 0.12em; padding: 8px 14px; }
+.pair-input { text-transform: uppercase; letter-spacing: 0.1em; font-family: ui-monospace, Consolas, monospace; max-width: 220px; }
+.device-list { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.07); }
+.device-list-head { display: flex; align-items: center; justify-content: space-between; }
+.device-row { display: flex; align-items: center; gap: 10px; padding: 8px 4px; }
+.device-row-body { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.label-chip { font: inherit; font-size: 12px; font-weight: 600; padding: 4px 11px; border-radius: 99px; border: 1px solid var(--glass-border, rgba(255,255,255,0.15)); background: rgba(255,255,255,0.05); color: var(--muted); cursor: pointer; }
+.label-chip.on { color: var(--text); background: hsl(var(--hue) var(--acc-sat) 59% / 0.3); border-color: hsl(var(--hue) var(--acc-sat) 59% / 0.6); }
+.danger-text { color: var(--danger, #ff6b81); align-self: flex-start; }
+/* Search: titles from other catalogues */
+.catalog-card { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; }
+.catalog-empty { position: absolute; inset: 0; display: grid; place-items: center; font-size: 40px; font-weight: 800; color: var(--muted); background: rgba(255,255,255,0.04); }

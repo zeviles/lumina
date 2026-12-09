@@ -10,6 +10,7 @@ import { IShuffle, ISearch, ISliders } from '../components/icons';
 import { cx } from '../lib/util';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { usePersisted } from '../lib/persist';
+import type { CatalogTitle } from '../lib/catalogs';
 
 const SORTS: [string, string][] = [
   ['POPULARITY_DESC', 'Popularity'],
@@ -33,6 +34,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const [showFilters, setShowFilters] = useState(false);
   const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
   const [results, setResults] = useState<Media[]>([]);
+  const [extras, setExtras] = useState<CatalogTitle[]>([]);
   const [page, setPage] = useState(1);
   const [hasNext, setHasNext] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -69,6 +71,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         });
         setHasNext(r.pageInfo.hasNextPage);
         setPage(p);
+        if (p === 1) setExtras(q.trim() ? r.extras ?? [] : []);
       })
       .catch((e) => id === reqId.current && setError(e.message))
       .finally(() => id === reqId.current && setLoading(false));
@@ -199,6 +202,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       </div>
       {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={18} />)}
       {!loading && !shown.length && !error && <div className="center-pad muted">No results.</div>}
+      {!loading && extras.length > 0 && <MoreTitles items={extras} />}
       {q.trim().length >= 2 && <SourceMatches query={q.trim()} kind={kind} />}
       {!loading && hasNext && (
         <div className="center-pad">
@@ -271,6 +275,33 @@ function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
           </div>
         </section>
       ))}
+    </section>
+  );
+}
+
+/** Titles found on MyAnimeList or MangaDex that AniList doesn't list: opening one searches your sources for it. */
+function MoreTitles({ items }: { items: CatalogTitle[] }) {
+  return (
+    <section className="row more-titles">
+      <div className="row-head">
+        <h2>
+          More titles <span className="muted small">from MyAnimeList and MangaDex</span>
+        </h2>
+      </div>
+      <div className="row-scroll">
+        {items.map((t) => (
+          <button key={t.key} className="card catalog-card" onClick={() => navigate({ name: 'source', extId: '*', q: t.title })} title={`Find “${t.title}” on your sources`}>
+            <div className="card-img">
+              {t.cover ? <img src={t.cover} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <div className="catalog-empty">{t.title.slice(0, 1)}</div>}
+              {t.type && <span className="chip badge">{t.type}</span>}
+            </div>
+            <div className="card-title">{t.title}</div>
+            <div className="card-sub muted small">
+              {[t.year, t.from].filter(Boolean).join(' · ')}
+            </div>
+          </button>
+        ))}
+      </div>
     </section>
   );
 }

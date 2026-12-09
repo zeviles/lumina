@@ -218,6 +218,8 @@ export interface LocalEntry {
   list?: import('./lib/anilist').ListStatus;
   nsfw?: boolean;
   addedAt: number;
+  /** Last time its list changed (newest wins when devices sync). */
+  changedAt?: number;
 }
 
 export interface HistoryItem {

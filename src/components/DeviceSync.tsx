@@ -1,95 +1,164 @@
-// Settings section: sync this device with another one directly (no cloud, nothing to host).
-import { useState } from 'react';
-import { cancelDeviceSync, hostDeviceSync, joinDeviceSync, useDeviceSync } from '../lib/deviceSync';
+// Settings section: your devices. Each one has its own pairing code; entering any device's code on a new one
+// links the new device with all of them.
+import { useEffect, useState } from 'react';
+import {
+  clearPairStatus,
+  formatCode,
+  leaveGroup,
+  newPairingCode,
+  pairWith,
+  removeDevice,
+  renameThisDevice,
+  setDeviceSyncOn,
+  syncDevicesNow,
+  useDevices,
+} from '../lib/devices';
 import { toast } from '../lib/toast';
-import { unlinkDevices, useLiveSync } from '../lib/liveSync';
 import { Spinner, Toggle } from './ui';
 
+const LABELS = ['PC', 'Laptop', 'Tablet', 'Phone', 'iPad', 'TV'];
+
+const ago = (t?: number) => {
+  if (!t) return 'not yet';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return new Date(t).toLocaleDateString();
+};
+
 export function DeviceSync() {
-  const st = useDeviceSync();
-  const live = useLiveSync();
+  const d = useDevices();
   const [code, setCode] = useState('');
-  const [withSettings, setWithSettings] = useState(true);
-  const busy = st.phase === 'waiting' || st.phase === 'connecting' || st.phase === 'syncing';
+  const [name, setName] = useState(d.name);
+  useEffect(() => setName(d.name), [d.name]);
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(st.code);
+      await navigator.clipboard.writeText(formatCode(d.code));
       toast('Code copied', 'success');
     } catch {
       toast('Select the code and copy it', 'error');
     }
   };
+  const busy = d.pairing === 'working';
+  const onlineCount = d.peers.filter((p) => p.online).length;
+
   return (
-    <section className="glass card-section">
-      <h2>Sync with another device</h2>
+    <section className="glass card-section devices">
+      <div className="devices-head">
+        <h2>Your devices</h2>
+        <Toggle checked={d.on} onChange={setDeviceSyncOn} />
+      </div>
       <p className="muted small">
-        Your phone, tablet and computer can swap your library, history, where you are in every episode and chapter,
-        categories, repositories, extensions and their settings, straight from one to the other. No cloud and no server
-        to set up: the devices connect directly, end-to-end encrypted with a key that's only in the code. Downloaded files
-        stay on each device. Keep Lumina open on both until it finishes.
+        Link your PC, laptop, tablet and phone once and they keep your library, history and where you are in every
+        episode and chapter the same, every 30 seconds while they're open. Add a new device by typing any linked device's
+        code on it: it joins all of them. End-to-end encrypted; no account, nothing stored online.
       </p>
-      <p className="muted small">
-        Paired devices stay linked: whenever two of them are open, they keep your progress in episodes and chapters in
-        step by themselves, every 30 seconds, still straight from one to the other.
-      </p>
-      {live.linked > 0 && (
-        <div className="live-sync row-center small">
-          <span className={live.online.length ? 'live-dot on' : 'live-dot'} />
-          <span>
-            Live sync with {live.linked} device{live.linked > 1 ? 's' : ''}
-            {live.online.length ? `: ${live.online.join(', ')} connected now` : ': none open right now'}
-            {live.last ? ` · last update ${new Date(live.last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
-          </span>
-          <button
-            className="btn sm ghost"
-            onClick={() => {
-              unlinkDevices();
-              toast('This device is no longer linked', 'success');
-            }}
-          >
-            Unlink
-          </button>
-        </div>
-      )}
-      {st.phase === 'waiting' ? (
-        <div className="device-code">
-          <code className="pair-code">{st.code}</code>
-          <div className="row-actions">
-            <button className="btn sm glass" onClick={copy}>Copy</button>
-            <button className="btn sm ghost" onClick={cancelDeviceSync}>Cancel</button>
+
+      {d.on && (
+        <>
+          <div className="device-me">
+            <div className="device-me-col">
+              <b>This device</b>
+              <form
+                className="inline-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  renameThisDevice(name);
+                  toast(`This device is now called ${name.trim()}`, 'success');
+                }}
+              >
+                <input className="input glass" value={name} maxLength={30} onChange={(e) => setName(e.target.value)} aria-label="This device's name" />
+                {name.trim() !== d.name && name.trim() && <button className="btn sm glass">Save</button>}
+              </form>
+              <div className="chip-row">
+                {LABELS.map((l) => (
+                  <button key={l} className={d.name === l ? 'label-chip on' : 'label-chip'} onClick={() => renameThisDevice(l)}>
+                    {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="device-me-col">
+              <b>Its pairing code</b>
+              <div className="device-code">
+                <code className="pair-code big">{formatCode(d.code)}</code>
+                <div className="row-actions">
+                  <button className="btn sm glass" onClick={copy}>Copy</button>
+                  <button className="btn sm ghost" onClick={newPairingCode} title="The old code stops working. Devices already linked stay linked.">
+                    New code
+                  </button>
+                </div>
+              </div>
+              <span className="muted small">Type this on a new device to link it.</span>
+            </div>
           </div>
-        </div>
-      ) : busy ? (
-        <div className="row-center">
-          <Spinner size={18} /> <span className="muted">{st.message}</span>
-          <button className="btn sm ghost" onClick={cancelDeviceSync}>Cancel</button>
-        </div>
-      ) : (
-        <div className="device-sync-forms">
-          <div className="device-sync-col">
-            <b>On this device</b>
-            <label className="row-center small">
-              <Toggle checked={withSettings} onChange={setWithSettings} /> Also copy my app settings to the other device
-            </label>
-            <button className="btn primary" onClick={() => void hostDeviceSync(withSettings)}>Show a pairing code</button>
-          </div>
-          <div className="device-sync-col">
-            <b>Got a code from your other device?</b>
+
+          <div className="device-add">
+            <b>Add a device</b>
+            <span className="muted small">On the new device, type the code of any device you've already linked (or the other way round).</span>
             <form
               className="inline-form"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (code.trim()) void joinDeviceSync(code.trim());
+                if (code.trim()) void pairWith(code);
               }}
             >
-              <input className="input glass" placeholder="LDS-…" value={code} onChange={(e) => setCode(e.target.value)} autoCapitalize="off" autoCorrect="off" spellCheck={false} />
-              <button className="btn glass" disabled={!code.trim()}>Connect</button>
+              <input
+                className="input glass pair-input"
+                placeholder="XXXXX-XXXXX"
+                value={code}
+                onChange={(e) => {
+                  setCode(e.target.value);
+                  if (d.pairing === 'error' || d.pairing === 'done') clearPairStatus();
+                }}
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                maxLength={16}
+              />
+              <button className="btn primary" disabled={!code.trim() || busy}>
+                {busy ? <Spinner size={14} /> : null} Link
+              </button>
             </form>
+            {d.pairing && <p className={d.pairing === 'error' ? 'small err-text' : d.pairing === 'done' ? 'small ok-text' : 'small muted'}>{d.pairMsg}</p>}
           </div>
-        </div>
+
+          <div className="device-list">
+            <div className="device-list-head">
+              <b>
+                Linked devices{d.peers.length ? ` · ${onlineCount} of ${d.peers.length} online` : ''}
+              </b>
+              {d.peers.length > 0 && (
+                <button className="btn sm ghost" onClick={() => void syncDevicesNow().then(() => toast('Syncing with your devices…', 'success'))}>
+                  Sync now
+                </button>
+              )}
+            </div>
+            {!d.peers.length && <p className="muted small">None yet.</p>}
+            {d.peers.map((p) => (
+              <div key={p.id} className="device-row">
+                <span className={p.online ? 'live-dot on' : 'live-dot'} />
+                <div className="device-row-body">
+                  <b>{p.name}</b>
+                  <span className="muted small">
+                    {p.online ? 'Online' : `Last seen ${ago(p.seen)}`} · synced {ago(p.synced)}
+                  </span>
+                </div>
+                <button className="btn sm ghost" onClick={() => removeDevice(p.id)} title="Stop syncing with this device">
+                  Remove
+                </button>
+              </div>
+            ))}
+            {!d.connected && <p className="small muted">Connecting to the sync relay…</p>}
+            {d.peers.length > 0 && (
+              <button className="btn sm ghost danger-text" onClick={() => leaveGroup()}>
+                Unlink this device from all of them
+              </button>
+            )}
+          </div>
+        </>
       )}
-      {st.phase === 'waiting' && <p className="muted small">{st.message}</p>}
-      {(st.phase === 'done' || st.phase === 'error') && <p className={st.phase === 'error' ? 'small err-text' : 'small ok-text'}>{st.message}</p>}
     </section>
   );
 }
