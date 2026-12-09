@@ -1635,3 +1635,5 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
   .hide-sm { display: none; }
   .disc-bar { gap: 8px; }
 }
+.source-offer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px; margin: 6px 0 10px; border-radius: 16px; border: 1px solid hsl(var(--hue) 70% 68% / 0.4); }
+.source-offer > div { flex: 1; min-width: 200px; }

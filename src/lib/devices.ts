@@ -380,7 +380,8 @@ function collect(m: any): string | null {
 }
 
 async function sendGroup(o: Record<string, unknown>, to?: string) {
-  if (!gKey || !topics || !st().on || getState().settings.incognito) return;
+  // Incognito still sends (so this device shows as online and gets everything); only progress is held back (tickOnce).
+  if (!gKey || !topics || !st().on) return;
   const s = st();
   const msg = { ...o, from: s.me, name: s.name, peers: s.peers };
   await publish(to ? topics.inbox(to) : topics.all, await seal(gKey, msg));
@@ -430,7 +431,7 @@ async function onGroup(raw: any) {
   if (!m || m.from === st().me) return;
   if (removed.has(m.from)) return;
   learn(m);
-  if (!st().on || getState().settings.incognito) return;
+  if (!st().on) return;
   switch (m.t) {
     case 'hi': {
       // A device just started or joined: send it everything (and its own data comes with its 'full').
@@ -499,14 +500,18 @@ async function tickOnce() {
   const now = Date.now();
   const pick = <T extends { at: number }>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v && v.at > since));
   const p: Progress = {};
+  // Incognito: what you watch or read now isn't shared (it isn't saved either).
+  const quiet = getState().settings.incognito;
   const watch = pick(s.watch);
   const readPos = pick(s.readPos);
   const history = s.history.filter((h) => h.at > since);
   const rl = JSON.stringify(s.readLocal);
-  if (Object.keys(watch).length) p.watch = watch;
-  if (Object.keys(readPos).length) p.readPos = readPos;
-  if (history.length) p.history = history;
-  if (rl !== lastReadLocal) p.readLocal = s.readLocal;
+  if (!quiet) {
+    if (Object.keys(watch).length) p.watch = watch;
+    if (Object.keys(readPos).length) p.readPos = readPos;
+    if (history.length) p.history = history;
+    if (rl !== lastReadLocal) p.readLocal = s.readLocal;
+  }
   const big = bigSig();
   if (big !== lastBig) await sendGroup({ t: 'full', data: fullPayload() });
   else if (Object.keys(p).length) await sendGroup({ t: 'up', p });

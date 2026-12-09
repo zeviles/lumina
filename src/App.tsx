@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { cleanupTrials } from './lib/sourceFinder';
 import { BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { UI_FONTS } from './lib/uiFonts';
 import { createPortal } from 'react-dom';
@@ -110,6 +111,8 @@ function useBackgroundJobs() {
     window.addEventListener('online', resumeDownloads);
     const stopCloud = startCloudSync();
     const stopLive = startDevices();
+    // Extensions tried out while looking for a title, left over if the app closed mid-search.
+    cleanupTrials();
     const syncTimer = setInterval(flush, 5 * 60_000);
     // Keep extensions current: now, then every 6 hours while the app is open.
     const updateExts = () =>

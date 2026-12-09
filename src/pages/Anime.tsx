@@ -24,6 +24,7 @@ import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
+import { dropTrial, findInRepos, findOnInstalled, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, type MediaKind } from '../state';
@@ -697,7 +698,31 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const audio = useAppState((s) => s.settings.audio);
   const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
-  const [autoState, setAutoState] = useState<'idle' | 'searching' | 'elsewhere' | 'failed'>('idle');
+  const [autoState, setAutoState] = useState<'idle' | 'searching' | 'elsewhere' | 'repos' | 'offer' | 'failed'>('idle');
+  /** An extension you don't have that has this title (trial-installed until you decide). */
+  const [offer, setOffer] = useState<RepoFind | null>(null);
+  const offerRef = useRef<RepoFind | null>(null);
+  offerRef.current = offer;
+  // Leaving the page without deciding: the trial install goes.
+  useEffect(() => () => void (offerRef.current && dropTrial(offerRef.current.meta.id)), []);
+  const takeOffer = () => {
+    if (!offer) return;
+    const kindKey = kind === 'manga' ? 'manga' : 'anime';
+    const s = getState();
+    keepTrial(offer.meta.id);
+    setState('installed', { ...s.installed, [offer.meta.id]: offer.installed });
+    setState('mappings', { ...s.mappings, [mappingKey(media.id, offer.meta.id, s.settings.audio, kindKey)]: { extId: offer.meta.id, itemId: offer.hit.id, title: offer.hit.title } });
+    setState('preferredSource', { ...s.preferredSource, [media.id]: offer.meta.id });
+    setOffer(null);
+    setAutoState('idle');
+    setExtId(offer.meta.id);
+    toast(`${offer.meta.name} installed`, 'success');
+  };
+  const declineOffer = () => {
+    if (offer) void dropTrial(offer.meta.id);
+    setOffer(null);
+    setAutoState('failed');
+  };
   /** Titles already looked for on the other sources (once each, so a source you pick yourself stays picked). */
   const tried = useRef(new Set<number>());
   const [autoError, setAutoError] = useState('');
@@ -721,6 +746,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     setAutoState('searching');
     setAutoError('');
     setSuggest([]);
+    // The other installed sources are searched alongside, so falling back to one costs no extra wait.
+    const elsewhere = tried.current.has(media.id) ? Promise.resolve(null) : findOnInstalled(media, sources, extId);
     (async () => {
       // All titles are searched at once; the first one (English, then romaji, …) with a close match wins.
       let lastError = '';
@@ -740,37 +767,38 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           return;
         }
       }
-      // Not on this source: look on your other sources, and switch to the first that has it.
+      // Not on this source: the other installed sources (already searching), then the extensions in your repositories.
       if (!tried.current.has(media.id)) {
         tried.current.add(media.id);
         setAutoState('elsewhere');
         const s = getState();
-        const others = sources.filter((o) => o.id !== extId && healthOf(o.id) !== 'down').slice(0, 6);
         const kindKey = kind === 'manga' ? 'manga' : 'anime';
         // Already matched on another source: just use that.
-        const known = others.find((o) => findMapping(s.mappings, media.id, o.id, s.settings.audio, kindKey));
+        const known = sources.find((o) => o.id !== extId && findMapping(s.mappings, media.id, o.id, s.settings.audio, kindKey));
         if (known) {
           if (alive) setExtId(known.id);
           return;
         }
-        const found = await Promise.all(
-          others.map(async (o) => {
-            for (const q of searchQueries(media).slice(0, 2)) {
-              const r = await searchSource(o.id, q).catch(() => [] as ExtSearchItem[]);
-              const hit = autoMatch(r, media, getState().settings.audio);
-              if (hit) return { o, hit };
-            }
-            return null;
-          }),
-        );
+        const first = await elsewhere;
         if (!alive) return;
-        const first = found.find(Boolean);
         if (first) {
           const st2 = getState();
-          setState('mappings', { ...st2.mappings, [mappingKey(media.id, first.o.id, st2.settings.audio, kindKey)]: { extId: first.o.id, itemId: first.hit.id, title: first.hit.title } });
-          setState('preferredSource', { ...st2.preferredSource, [media.id]: first.o.id });
+          setState('mappings', { ...st2.mappings, [mappingKey(media.id, first.ext.id, st2.settings.audio, kindKey)]: { extId: first.ext.id, itemId: first.hit.id, title: first.hit.title } });
+          setState('preferredSource', { ...st2.preferredSource, [media.id]: first.ext.id });
           setAutoState('idle');
-          setExtId(first.o.id);
+          setExtId(first.ext.id);
+          return;
+        }
+        // None of your sources has it: try the extensions in your repositories you haven't installed.
+        setAutoState('repos');
+        const found = await findInRepos(media, kindKey, () => alive);
+        if (!alive) {
+          if (found) void dropTrial(found.meta.id);
+          return;
+        }
+        if (found) {
+          setOffer(found);
+          setAutoState('offer');
           return;
         }
       }
@@ -841,6 +869,10 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           <span className="muted">Searching {installed[extId]?.name}…</span>
         ) : autoState === 'elsewhere' ? (
           <span className="muted">Not on {installed[extId]?.name}: looking on your other sources…</span>
+        ) : autoState === 'repos' ? (
+          <span className="muted">Not on any of your sources: checking the extensions in your repositories…</span>
+        ) : autoState === 'offer' && offer ? (
+          <span className="muted">Not on any of your sources.</span>
         ) : (
           <span className="muted">
             {suggest.length ? 'Not sure which one this is. Is it one of these?' : `Couldn't match this title automatically.${autoError ? ` (${autoError})` : ''}`}
@@ -855,6 +887,22 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           <ISearch size={14} /> {mapping ? 'Wrong match?' : 'Search manually'}
         </button>
       </div>
+      {!mapping && autoState === 'offer' && offer && (
+        <div className="source-offer glass">
+          <div>
+            <b>{offer.meta.name}</b> has it{offer.meta.repoName ? <span className="muted"> · from {offer.meta.repoName}</span> : null}
+            <div className="muted small">
+              Found as “{offer.hit.title}”. Install this extension to {kind === 'manga' ? 'read' : 'watch'} it?
+            </div>
+          </div>
+          <button className="btn primary sm" onClick={takeOffer}>
+            Install
+          </button>
+          <button className="btn glass sm" onClick={declineOffer}>
+            No thanks
+          </button>
+        </div>
+      )}
       {!mapping && autoState === 'failed' && suggest.length > 0 && (
         <div className="match-suggest">
           {suggest.map((r) => (
