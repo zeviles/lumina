@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
-import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, visible, type Media } from '../lib/anilist';
+import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { smartBrowse } from '../lib/smartSearch';
 import { searchSourcePage, usableExtensions } from '../lib/extensions';
 import { navigate } from '../nav';
 import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
-import { IShuffle, ISearch, ISliders } from '../components/icons';
+import { IGrid, IMenu, IShuffle, ISearch, ISliders, IStar, IX } from '../components/icons';
 import { cx } from '../lib/util';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { usePersisted } from '../lib/persist';
@@ -27,19 +27,33 @@ const ORIGINS: [string, string][] = [
   ['KR', 'Manhwa'],
   ['CN', 'Manhua'],
 ];
+const SEASONS = ['WINTER', 'SPRING', 'SUMMER', 'FALL'];
+const SCORES = [60, 70, 80, 90];
+const STATUSES = (manga: boolean): [string, string][] => [
+  ['RELEASING', manga ? 'Publishing' : 'Airing'],
+  ['FINISHED', 'Finished'],
+  ['NOT_YET_RELEASED', 'Upcoming'],
+];
+const cap = (s: string) => s[0] + s.slice(1).toLowerCase();
 
 export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?: string; initialGenre?: string }) {
   const showAdult = useAppState((s) => s.settings.showAdult);
   const kind = useAppState((s) => s.settings.kind);
+  const loggedIn = useAppState((s) => !!s.auth);
   useAppState((s) => s.settings.blockedTags);
   const [q, setQ] = useState(initialQuery);
-  const [genre, setGenre] = useState(initialGenre);
+  const [genres, setGenres] = useState<string[]>(initialGenre ? [initialGenre] : []);
+  const [notGenres, setNotGenres] = useState<string[]>([]);
   const [format, setFormat] = useState('');
   const [season, setSeason] = useState('');
   const [year, setYear] = useState('');
   const [status, setStatus] = useState('');
+  const [minScore, setMinScore] = useState(0);
+  const [notOnList, setNotOnList] = usePersisted<boolean>('discover.notOnList', false);
   const [country, setCountry] = usePersisted<string>('discover.country', '');
+  const [view, setView] = usePersisted<'grid' | 'list'>('discover.view', 'grid');
   const more = useRef<HTMLDivElement>(null);
+  const input = useRef<HTMLInputElement>(null);
   const [sort, setSort] = usePersisted<string>('discover.sort', 'POPULARITY_DESC');
   const [showFilters, setShowFilters] = useState(false);
   const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
@@ -53,8 +67,22 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
 
   useEffect(() => setQ(initialQuery), [initialQuery]);
   useEffect(() => {
+    if (initialGenre) setGenres([initialGenre]);
+  }, [initialGenre]);
+  useEffect(() => {
     if (!showAdult) setAdult('safe');
   }, [showAdult]);
+  // "/" jumps to the search box.
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.key !== '/' || e.ctrlKey || e.metaKey || /input|textarea|select/i.test(t.tagName) || t.isContentEditable) return;
+      e.preventDefault();
+      input.current?.focus();
+    };
+    window.addEventListener('keydown', on);
+    return () => window.removeEventListener('keydown', on);
+  }, []);
 
   const run = (p: number) => {
     const id = ++reqId.current;
@@ -63,11 +91,14 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     smartBrowse({
       kind,
       search: q.trim(),
-      genre,
+      genres,
+      excludeGenres: notGenres,
       format,
       season,
       seasonYear: year ? Number(year) : undefined,
       status,
+      minScore: minScore || undefined,
+      notOnList: loggedIn && notOnList,
       country: kind === 'manga' ? country : '',
       sort: q.trim() ? 'SEARCH_MATCH' : sort,
       adult,
@@ -88,11 +119,12 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       .finally(() => id === reqId.current && setLoading(false));
   };
 
+  const filterKey = JSON.stringify([genres, notGenres, format, season, year, status, minScore, notOnList && loggedIn]);
   useEffect(() => {
     const t = setTimeout(() => run(1), q ? 450 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, genre, format, season, year, status, sort, adult, showAdult, kind, country]);
+  }, [q, filterKey, sort, adult, showAdult, kind, country]);
 
   // Endless results: the next page loads as you near the bottom (no "Load more").
   const next = useRef(() => {});
@@ -118,58 +150,73 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     }, 150);
     return () => clearTimeout(t);
   }, [loading, hasNext, error, results]);
+
   const reset = () => {
-    setGenre('');
+    setGenres([]);
+    setNotGenres([]);
     setFormat('');
     setSeason('');
     setYear('');
     setStatus('');
-    setCountry('');
-    setSort('POPULARITY_DESC');
+    setMinScore(0);
+    setNotOnList(false);
   };
+  /** Genre chips: off → include → exclude → off. */
+  const cycleGenre = (g: string) => {
+    if (genres.includes(g)) {
+      setGenres(genres.filter((x) => x !== g));
+      setNotGenres([...notGenres, g]);
+    } else if (notGenres.includes(g)) setNotGenres(notGenres.filter((x) => x !== g));
+    else setGenres([...genres, g]);
+  };
+  const thisSeason = currentSeason();
+  const isThisSeason = season === thisSeason.season && year === String(thisSeason.year);
 
-  const years = Array.from({ length: 40 }, (_, i) => currentSeason().year + 1 - i);
-  const genres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
-  const filtersOn = !!(genre || format || season || year || status || (kind === 'manga' && country) || adult === 'only');
-  const shown = results.filter((m) => visible(m) && (kind !== 'manga' || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
+  const manga = kind === 'manga';
+  const formats = manga ? MANGA_FORMAT_LABEL : FORMAT_LABEL;
+  const years = Array.from({ length: 40 }, (_, i) => thisSeason.year + 1 - i);
+  const allGenres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
+  // What's narrowing the results, as removable chips.
+  const chips: { key: string; label: string; off: () => void; neg?: boolean }[] = [
+    ...genres.map((g) => ({ key: 'g' + g, label: g, off: () => setGenres(genres.filter((x) => x !== g)) })),
+    ...notGenres.map((g) => ({ key: 'n' + g, label: `No ${g}`, neg: true, off: () => setNotGenres(notGenres.filter((x) => x !== g)) })),
+    ...(format ? [{ key: 'f', label: (formats as Record<string, string>)[format] ?? format, off: () => setFormat('') }] : []),
+    ...(status ? [{ key: 's', label: STATUSES(manga).find(([k]) => k === status)?.[1] ?? status, off: () => setStatus('') }] : []),
+    ...(season || year
+      ? [{ key: 'y', label: [season && cap(season), year].filter(Boolean).join(' '), off: () => (setSeason(''), setYear('')) }]
+      : []),
+    ...(minScore ? [{ key: 'sc', label: `${minScore}%+`, off: () => setMinScore(0) }] : []),
+    ...(notOnList && loggedIn ? [{ key: 'l', label: 'Not on my list', off: () => setNotOnList(false) }] : []),
+  ];
+  const filtersOn = chips.length > 0 || (manga && !!country) || adult === 'only';
+  const shown = results.filter((m) => visible(m) && (!manga || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
+  const sortLabel = SORTS.find(([k]) => k === sort)?.[1] ?? 'Popular';
+  const noun = manga ? (country === 'KR' ? 'manhwa' : country === 'CN' ? 'manhua' : 'manga') : 'anime';
+  const heading = q.trim() ? `Results for “${q.trim()}”` : `${sortLabel} ${noun}`;
 
   return (
-    <div className="page">
+    <div className="page discover">
       <div className="search-bar glass strong">
         <ISearch size={20} />
-        <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={kind === 'manga' ? 'Search manga…' : 'Search anime…'} />
+        <input
+          ref={input}
+          autoFocus
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder={manga ? 'Search manga, manhwa, manhua…' : 'Search anime…'}
+        />
         {q && (
-          <button className="icon-btn" onClick={() => setQ('')} aria-label="Clear">
-            ✕
+          <button className="icon-btn" onClick={() => setQ('')} aria-label="Clear search">
+            <IX size={16} />
           </button>
         )}
+        <button className={cx('filters-btn', (showFilters || chips.length > 0) && 'on')} onClick={() => setShowFilters((x) => !x)} aria-expanded={showFilters}>
+          <ISliders size={15} /> <span className="hide-sm">Filters</span>
+          {chips.length > 0 && <span className="count">{chips.length}</span>}
+        </button>
       </div>
 
-      {(() => {
-        const active = [genre, format, season, year, status].filter(Boolean).length;
-        return (
-          <div className="discover-actions">
-            <button className={cx('btn sm glass filters-toggle', showFilters && 'on')} onClick={() => setShowFilters((x) => !x)}>
-              <ISliders size={14} /> Filters{active ? ` · ${active}` : ''}
-            </button>
-            {active > 0 && (
-              <button className="btn sm glass" onClick={reset}>
-                Clear filters
-              </button>
-            )}
-            {shown.length > 1 && (
-              <button
-                className="btn sm glass"
-                title="Open a random title from these results"
-                onClick={() => navigate({ name: 'anime', id: shown[Math.floor(Math.random() * shown.length)].id })}
-              >
-                <IShuffle size={14} /> Surprise me
-              </button>
-            )}
-          </div>
-        );
-      })()}
-      <div className="quick-filters">
+      <div className="disc-bar">
         <Segmented<MediaKind>
           size="sm"
           value={kind}
@@ -184,7 +231,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
             { value: 'manga', label: 'Read' },
           ]}
         />
-        {kind === 'manga' && (
+        {manga && (
           <div className="pill-group">
             {ORIGINS.map(([k, v]) => (
               <button key={k || 'all'} className={cx('pill', country === k && 'on')} onClick={() => setCountry(k)}>
@@ -193,78 +240,182 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
             ))}
           </div>
         )}
+        <div className="grow" />
         {!q.trim() && (
-          <div className="pill-group">
-            {SORTS.map(([k, v]) => (
-              <button key={k} className={cx('pill', sort === k && 'on')} onClick={() => setSort(k)}>
-                {v}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-      <div className={cx('filters glass', showFilters && 'open')}>
-        <label>
-          Genre
-          <select value={genre} onChange={(e) => setGenre(e.target.value)}>
-            <option value="">Any</option>
-            {genres.map((g) => <option key={g}>{g}</option>)}
-          </select>
-        </label>
-        <label>
-          Format
-          <select value={format} onChange={(e) => setFormat(e.target.value)}>
-            <option value="">Any</option>
-            {Object.entries(kind === 'manga' ? MANGA_FORMAT_LABEL : FORMAT_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
-        </label>
-        {kind === 'anime' && <label>
-          Season
-          <select value={season} onChange={(e) => setSeason(e.target.value)}>
-            <option value="">Any</option>
-            {['WINTER', 'SPRING', 'SUMMER', 'FALL'].map((s) => <option key={s} value={s}>{s[0] + s.slice(1).toLowerCase()}</option>)}
-          </select>
-        </label>}
-        {kind === 'anime' && <label>
-          Year
-          <select value={year} onChange={(e) => setYear(e.target.value)}>
-            <option value="">Any</option>
-            {years.map((y) => <option key={y}>{y}</option>)}
-          </select>
-        </label>}
-        <label>
-          Status
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            <option value="">Any</option>
-            <option value="RELEASING">{kind === 'manga' ? 'Publishing' : 'Airing'}</option>
-            <option value="FINISHED">Finished</option>
-            <option value="NOT_YET_RELEASED">Upcoming</option>
-          </select>
-        </label>
-
-        {showAdult && (
-          <label>
-            Content
-            <Segmented
-              size="sm"
-              value={adult}
-              onChange={setAdult}
-              options={[
-                { value: 'safe', label: 'Safe' },
-                { value: 'all', label: 'All' },
-                { value: 'only', label: '18+' },
-              ]}
-            />
+          <label className="sort-pick" title="Sort">
+            <span className="muted">Sort</span>
+            <select value={sort} onChange={(e) => setSort(e.target.value)}>
+              {SORTS.map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
           </label>
         )}
+        <div className="view-pick" role="group" aria-label="View">
+          <button className={cx('icon-btn', view === 'grid' && 'on')} onClick={() => setView('grid')} title="Covers" aria-pressed={view === 'grid'}>
+            <IGrid size={16} />
+          </button>
+          <button className={cx('icon-btn', view === 'list' && 'on')} onClick={() => setView('list')} title="List" aria-pressed={view === 'list'}>
+            <IMenu size={16} />
+          </button>
+        </div>
+        <button
+          className="icon-btn"
+          disabled={shown.length < 2}
+          title="Surprise me: open a random title from these results"
+          onClick={() => navigate({ name: 'anime', id: shown[Math.floor(Math.random() * shown.length)].id })}
+        >
+          <IShuffle size={16} />
+        </button>
+      </div>
+
+      {chips.length > 0 && (
+        <div className="active-chips">
+          {chips.map((c) => (
+            <button key={c.key} className={cx('chip-x', c.neg && 'neg')} onClick={c.off} title="Remove">
+              {c.label} <IX size={12} />
+            </button>
+          ))}
+          <button className="link-btn" onClick={reset}>
+            Clear all
+          </button>
+        </div>
+      )}
+
+      {showFilters && (
+        <div className="disc-panel glass">
+          <div className="fp-row">
+            <div className="fp-label">
+              Genres <span className="muted small">tap twice to exclude</span>
+            </div>
+            <div className="chip-cloud">
+              {allGenres.map((g) => (
+                <button key={g} className={cx('fchip', genres.includes(g) && 'on', notGenres.includes(g) && 'neg')} onClick={() => cycleGenre(g)}>
+                  {notGenres.includes(g) && '− '}
+                  {g}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="fp-row">
+            <div className="fp-label">Format</div>
+            <div className="chip-cloud">
+              {Object.entries(formats).map(([k, v]) => (
+                <button key={k} className={cx('fchip', format === k && 'on')} onClick={() => setFormat(format === k ? '' : k)}>
+                  {v}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="fp-row">
+            <div className="fp-label">Status</div>
+            <div className="chip-cloud">
+              {STATUSES(manga).map(([k, v]) => (
+                <button key={k} className={cx('fchip', status === k && 'on')} onClick={() => setStatus(status === k ? '' : k)}>
+                  {v}
+                </button>
+              ))}
+            </div>
+          </div>
+          {!manga && (
+            <div className="fp-row">
+              <div className="fp-label">Season</div>
+              <div className="chip-cloud">
+                <button
+                  className={cx('fchip accent', isThisSeason && 'on')}
+                  onClick={() => (isThisSeason ? (setSeason(''), setYear('')) : (setSeason(thisSeason.season), setYear(String(thisSeason.year))))}
+                >
+                  This season
+                </button>
+                {SEASONS.map((s) => (
+                  <button key={s} className={cx('fchip', season === s && 'on')} onClick={() => setSeason(season === s ? '' : s)}>
+                    {cap(s)}
+                  </button>
+                ))}
+                <select className="fchip-select" value={year} onChange={(e) => setYear(e.target.value)} aria-label="Year">
+                  <option value="">Any year</option>
+                  {years.map((y) => (
+                    <option key={y}>{y}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+          <div className="fp-row">
+            <div className="fp-label">Score</div>
+            <div className="chip-cloud">
+              <button className={cx('fchip', !minScore && 'on')} onClick={() => setMinScore(0)}>
+                Any
+              </button>
+              {SCORES.map((s) => (
+                <button key={s} className={cx('fchip', minScore === s && 'on')} onClick={() => setMinScore(minScore === s ? 0 : s)}>
+                  <IStar size={11} /> {s}%+
+                </button>
+              ))}
+            </div>
+          </div>
+          {(loggedIn || showAdult) && (
+            <div className="fp-row">
+              <div className="fp-label">More</div>
+              <div className="chip-cloud">
+                {loggedIn && (
+                  <button
+                    className={cx('fchip', notOnList && 'on')}
+                    onClick={() => setNotOnList(!notOnList)}
+                    title={adult !== 'safe' ? 'Only for Safe searches (18+ searches go out without your login)' : undefined}
+                  >
+                    Hide titles on my list
+                  </button>
+                )}
+                {showAdult && (
+                  <Segmented
+                    size="sm"
+                    value={adult}
+                    onChange={setAdult}
+                    options={[
+                      { value: 'safe', label: 'Safe' },
+                      { value: 'all', label: 'All' },
+                      { value: 'only', label: '18+' },
+                    ]}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="results-head">
+        <h2>{heading}</h2>
       </div>
 
       {error && <ErrorBox error={error} onRetry={() => run(1)} />}
-      <div className="grid">
-        {shown.map((m) => <AnimeCard key={m.id} media={m} />)}
-      </div>
+      {view === 'grid' ? (
+        <div className="grid">
+          {shown.map((m) => (
+            <AnimeCard key={m.id} media={m} />
+          ))}
+        </div>
+      ) : (
+        <div className="disc-list">
+          {shown.map((m) => (
+            <ListRow key={m.id} m={m} />
+          ))}
+        </div>
+      )}
       {loading && !shown.length && <SkeletonCards count={18} />}
-      {!loading && !hasNext && !shown.length && !error && <div className="center-pad muted">No results.</div>}
+      {!loading && !hasNext && !shown.length && !error && (
+        <div className="center-pad muted">
+          No results.{' '}
+          {filtersOn && (
+            <button className="link-btn" onClick={reset}>
+              Clear filters
+            </button>
+          )}
+        </div>
+      )}
       {!loading && extras.length > 0 && <MoreTitles items={extras} />}
       {q.trim().length >= 2 &&
         (filtersOn ? (
@@ -274,6 +425,41 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         ))}
       <div ref={more} className="load-sentinel">{loading && shown.length > 0 && <Spinner />}</div>
     </div>
+  );
+}
+
+/** One title in the compact list view: cover, name, the key facts and score at a glance. */
+function ListRow({ m }: { m: Media }) {
+  const manga = m.type === 'MANGA';
+  const count = manga ? m.chapters : m.episodes;
+  const facts = [
+    m.format && ((manga ? MANGA_FORMAT_LABEL : FORMAT_LABEL) as Record<string, string>)[m.format],
+    m.seasonYear ?? undefined,
+    count ? `${count} ${manga ? 'ch' : 'ep'}` : undefined,
+    m.status === 'RELEASING' ? (manga ? 'Publishing' : 'Airing') : m.status === 'NOT_YET_RELEASED' ? 'Upcoming' : undefined,
+  ].filter(Boolean);
+  const entry = m.mediaListEntry;
+  return (
+    <button className="disc-row" onClick={() => navigate({ name: 'anime', id: m.id })}>
+      <img src={m.coverImage.large ?? m.coverImage.extraLarge ?? ''} alt="" loading="lazy" />
+      <div className="dr-main">
+        <div className="dr-title">{titleOf(m)}</div>
+        <div className="dr-facts muted small">{facts.join(' · ')}</div>
+        <div className="dr-genres">
+          {(m.genres ?? []).slice(0, 3).map((g) => (
+            <span key={g} className="chip">
+              {g}
+            </span>
+          ))}
+          {entry && <span className="chip on-list">On your list</span>}
+        </div>
+      </div>
+      {m.averageScore ? (
+        <div className="dr-score">
+          <IStar size={12} /> {m.averageScore}%
+        </div>
+      ) : null}
+    </button>
   );
 }
 

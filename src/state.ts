@@ -302,6 +302,11 @@ export interface AppState {
   pendingAppUpdate: string;
   /** The AniList account last logged in on this device, for one-click "Continue as …". */
   lastAniUser: AniUser | null;
+  /**
+   * When each synced setting / source match was last changed on this device or the one it came from
+   * ("s:<setting>", "m:<mappingKey>", "p:<mediaId>"). Device sync keeps the newest change.
+   */
+  syncStamps: Record<string, number>;
 }
 
 const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
@@ -326,10 +331,11 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   skippedAppVersion: '',
   pendingAppUpdate: '',
   lastAniUser: null,
+  syncStamps: {},
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'syncStamps').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();
@@ -344,6 +350,13 @@ export async function initState() {
   // 0.7.0: with 18+ on, adult covers show plainly (blurring stays available in Settings).
   if (!raw.settings?.blurAdultV2) s.settings = { ...s.settings, blurAdult: false, blurAdultV2: true };
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
+  // 0.8.5: settings changed before they were synced count as old changes (any newer one on another device wins).
+  if (!raw.syncStamps) {
+    const stamps: Record<string, number> = {};
+    for (const [k, v] of Object.entries(s.settings)) if (JSON.stringify(v) !== JSON.stringify((defaultSettings as any)[k])) stamps['s:' + k] = 1;
+    s.syncStamps = stamps;
+    void window.lumina.store.set('syncStamps', stamps);
+  }
   // Remember who's logged in, for one-click "Continue as …" if the login is ever lost.
   if (s.auth?.user && !s.lastAniUser) {
     s.lastAniUser = s.auth.user;
@@ -354,7 +367,38 @@ export async function initState() {
 
 export const getState = () => state;
 
+/** Settings that belong to one device and are never synced to the others. */
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['windowEffect', 'railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'appUpdateCheck', 'incognito', 'pinHash', 'showAdult', 'blurAdultV2', 'readerAutoNextV2'];
+/** Off while device sync writes what another device sent (that keeps its own times). */
+let stamping = true;
+export function withoutStamps(fn: () => void) {
+  stamping = false;
+  try {
+    fn();
+  } finally {
+    stamping = true;
+  }
+}
+function stampChanges(prefix: string, before: Record<string, unknown>, after: Record<string, unknown>, skip: string[] = []) {
+  const now = Date.now();
+  let stamps: Record<string, number> | null = null;
+  for (const k of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
+    if (skip.includes(k) || before?.[k] === after?.[k]) continue;
+    if (JSON.stringify(before?.[k]) === JSON.stringify(after?.[k])) continue;
+    (stamps ??= { ...state.syncStamps })[prefix + k] = now;
+  }
+  if (stamps) {
+    state = { ...state, syncStamps: stamps };
+    void window.lumina.store.set('syncStamps', stamps);
+  }
+}
+
 export function setState<K extends keyof AppState>(key: K, value: AppState[K], persist = true) {
+  if (stamping && state) {
+    if (key === 'settings') stampChanges('s:', state.settings as any, value as any, DEVICE_SETTINGS);
+    else if (key === 'mappings') stampChanges('m:', state.mappings, value as any);
+    else if (key === 'preferredSource') stampChanges('p:', state.preferredSource, value as any);
+  }
   state = { ...state, [key]: value };
   listeners.forEach((l) => l());
   if (persist) void window.lumina.store.set(key, value);
@@ -368,6 +412,8 @@ function subscribe(l: () => void) {
   listeners.add(l);
   return () => listeners.delete(l);
 }
+/** Calls `l` after every state change. Returns the unsubscribe function. */
+export const subscribeState = (l: () => void) => subscribe(l);
 
 /** Select a slice of state. The selector must return an existing reference (no new objects). */
 export function useAppState<T>(selector: (s: AppState) => T): T {

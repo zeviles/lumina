@@ -10,7 +10,7 @@ import { adultFilter, browse, clearAniCache, browseWithAlt, mediaByIds, type Bro
 import { refreshTitleIndex, titleIndex } from './titleIndex';
 import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, type CatalogTitle } from './catalogs';
 
-type Page = { media: Media[]; pageInfo: { hasNextPage: boolean }; extras?: CatalogTitle[] };
+type Page = { media: Media[]; pageInfo: { hasNextPage: boolean; total?: number }; extras?: CatalogTitle[] };
 
 /** Common fan nicknames → the title to search. Lower-case, words only. */
 const NICKNAMES: Record<string, string> = {
@@ -243,6 +243,10 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     (!o.season || m.season === o.season) &&
     (!o.seasonYear || m.seasonYear === o.seasonYear) &&
     (!o.country || m.countryOfOrigin === o.country) &&
+    (o.genres ?? []).every((g) => m.genres?.includes(g)) &&
+    !(o.excludeGenres ?? []).some((g) => m.genres?.includes(g)) &&
+    (!o.minScore || (m.averageScore ?? 0) >= o.minScore) &&
+    (!o.notOnList || !m.mediaListEntry) &&
     (allowAdult === null || !!m.isAdult === allowAdult);
   const lc = (x: string) => x.toLowerCase();
   const extraPasses = (t: CatalogTitle) =>
@@ -252,6 +256,9 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     (!o.season || t.season === o.season) &&
     (!o.seasonYear || t.year === o.seasonYear) &&
     (!o.country || t.country === o.country) &&
+    (o.genres ?? []).every((g) => (t.genres ?? []).map(lc).includes(lc(g))) &&
+    !(o.excludeGenres ?? []).some((g) => (t.genres ?? []).map(lc).includes(lc(g))) &&
+    !o.minScore &&
     (allowAdult === null || !!t.adult === allowAdult);
   // AniList's search drops some matches when filters are added (e.g. "hunter" + Manhwa + Action + Releasing
   // misses Metro Hunter), so with filters on, the plain search is fetched too and filtered here.

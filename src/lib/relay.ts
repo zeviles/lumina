@@ -39,6 +39,8 @@ class Broker {
   private ping: number | undefined;
   private closed = false;
   private retry = 0;
+  /** When anything last arrived from the broker (its ping answers included). */
+  private lastRx = 0;
   constructor(
     private url: string,
     private topics: () => string[],
@@ -60,7 +62,10 @@ class Broker {
       const id = 'lm' + Math.random().toString(36).slice(2, 14);
       ws.send(packet(0x10, [...mstr('MQTT'), 4, 0x02, ...u16(45), ...mstr(id)]));
     };
-    ws.onmessage = (e) => this.feed(new Uint8Array(e.data as ArrayBuffer));
+    ws.onmessage = (e) => {
+      this.lastRx = Date.now();
+      this.feed(new Uint8Array(e.data as ArrayBuffer));
+    };
     ws.onclose = ws.onerror = () => {
       if (this.ws !== ws) return;
       this.ready = false;
@@ -71,7 +76,8 @@ class Broker {
   }
   private later() {
     if (this.closed) return;
-    setTimeout(() => this.connect(), Math.min(15_000, 1000 * 2 ** this.retry++));
+    const ws = this.ws;
+    setTimeout(() => this.ws === ws && !this.ws && this.connect(), Math.min(15_000, 1000 * 2 ** this.retry++));
   }
   private feed(chunk: Uint8Array) {
     const b = new Uint8Array(this.buf.length + chunk.length);
@@ -106,7 +112,14 @@ class Broker {
       this.ready = true;
       this.retry = 0;
       for (const t of this.topics()) this.subscribe(t);
-      this.ping = window.setInterval(() => this.ws?.readyState === 1 && this.ws.send(new Uint8Array([0xc0, 0])), 25_000);
+      this.lastRx = Date.now();
+      // Ping every 20 s. The broker always answers, so a minute of silence means the connection died without
+      // saying so (Wi-Fi change, sleep, a router dropping it): reconnect instead of sending into nothing.
+      clearInterval(this.ping);
+      this.ping = window.setInterval(() => {
+        if (this.stale()) return this.reconnect();
+        if (this.ws?.readyState === 1) this.ws.send(new Uint8Array([0xc0, 0]));
+      }, 20_000);
     } else if (type === 3) {
       // PUBLISH
       const tl = (body[0] << 8) | body[1];
@@ -115,6 +128,34 @@ class Broker {
       const start = 2 + tl + (qos ? 2 : 0);
       this.onPublish(topic, body.subarray(start));
     }
+  }
+  /** Connected on paper, but nothing heard for a minute. */
+  stale() {
+    return this.ready && Date.now() - this.lastRx > 60_000;
+  }
+  /** Drops the current connection (if any) and connects again right away. */
+  reconnect() {
+    if (this.closed) return;
+    const old = this.ws;
+    this.ws = null;
+    this.ready = false;
+    clearInterval(this.ping);
+    try {
+      old?.close();
+    } catch {
+      /* already gone */
+    }
+    this.retry = 0;
+    this.connect();
+  }
+  /** Back online or back in front: reconnect now if this link is down or silent. */
+  check() {
+    if (this.closed) return;
+    if (this.stale()) this.reconnect();
+    else if (!this.ws) {
+      this.retry = 0;
+      this.connect();
+    } else if (this.ws.readyState === 1 && this.ready) this.ws.send(new Uint8Array([0xc0, 0]));
   }
   subscribe(topic: string) {
     if (!this.ready || !this.ws) return;
@@ -157,6 +198,14 @@ export class Relay {
       };
       tick();
     });
+  }
+  /** At least one broker is connected and answering. */
+  isUp() {
+    return this.brokers.some((b) => b.ready && !b.stale());
+  }
+  /** Reconnects any broker that is down or silent (after the network comes back, or the app returns). */
+  check() {
+    for (const b of this.brokers) b.check();
   }
   listen(topic: string, h: Handler) {
     this.handlers.set(topic, h);

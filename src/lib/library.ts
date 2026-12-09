@@ -1,7 +1,7 @@
 // Local library, categories, update checks and backups.
 import { useSyncExternalStore } from 'react';
 import { BACKUP_KEYS, getState, setState, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
-import { sourceChapters, sourceEpisodes, supports } from './extensions';
+import { findMapping, sourceChapters, sourceEpisodes, supports } from './extensions';
 import { toast } from './toast';
 
 export const alKey = (mediaId: number) => `al:${mediaId}`;
@@ -76,14 +76,15 @@ function trackedTitles(): Tracked[] {
     let itemId = e.itemId;
     if (!extId && e.mediaId > 0) {
       extId = s.preferredSource[e.mediaId];
-      itemId = extId ? s.mappings[`${e.mediaId}:${extId}`]?.itemId : undefined;
+      itemId = extId ? findMapping(s.mappings, e.mediaId, extId, s.settings.audio, e.kind === 'manga' ? 'manga' : 'anime')?.itemId : undefined;
     }
     if (!extId || !itemId || !s.installed[extId]) continue;
     out.set(`${e.mediaId}:${extId}`, { key: e.key, mediaId: e.mediaId, kind: e.kind, title: e.title, cover: e.cover, extId, itemId });
   }
   // Titles you are watching / reading from a source (picked a source on the title page).
   for (const [mediaId, extId] of Object.entries(s.preferredSource)) {
-    const m = s.mappings[`${mediaId}:${extId}`];
+    const hk = s.history.find((h) => h.mediaId === Number(mediaId))?.kind;
+    const m = findMapping(s.mappings, mediaId, extId, s.settings.audio, hk === 'manga' ? 'manga' : 'anime');
     const meta = s.installed[extId];
     const k = `${mediaId}:${extId}`;
     if (!m || !meta || out.has(k)) continue;

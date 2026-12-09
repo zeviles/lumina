@@ -433,6 +433,28 @@ function words(t: string) {
   return s.replace(/\b(the|tv|season|uncensored)\b/g, ' ').split(' ').filter(Boolean);
 }
 
+/**
+ * Which title on a source an anime is linked to, for the Sub / Dub switch. Many sites list the dub as its own
+ * title ("… (Dub)"), so dub has its own link (key "<mediaId>:<extId>:dub"); a link that already is the dub, or a
+ * site that serves both audios from one title, is shared. Manga have one link.
+ */
+export function mappingKey(mediaId: number | string, extId: string, audio: Audio = getState().settings.audio, kind: 'anime' | 'manga' = 'anime') {
+  return kind === 'anime' && audio === 'dub' ? `${mediaId}:${extId}:dub` : `${mediaId}:${extId}`;
+}
+export function findMapping(
+  mappings: Record<string, { extId: string; itemId: string; title: string }>,
+  mediaId: number | string,
+  extId: string,
+  audio: Audio = getState().settings.audio,
+  kind: 'anime' | 'manga' = 'anime',
+) {
+  const base = mappings[`${mediaId}:${extId}`];
+  if (kind !== 'anime') return base;
+  const dub = mappings[`${mediaId}:${extId}:dub`];
+  if (audio === 'dub') return dub ?? (base && isDub(base.title) ? base : undefined);
+  return base ?? (dub && !isDub(dub.title) ? dub : undefined);
+}
+
 const isDub = (t: string) => /[([]\s*(eng(lish)?\s*)?dub(bed)?\s*[)\]]|\bdub(bed)?\b/i.test(t);
 const stripAudio = (t: string) => t.replace(/[([]\s*(eng(lish)?\s*)?(dub(bed)?|sub(bed)?)\s*[)\]]/gi, ' ').replace(/\b(english )?(dub(bed)?|sub(bed)?)\b/gi, ' ');
 

@@ -14,6 +14,7 @@ import { toast } from './toast';
 import type { ExtMeta } from '../types';
 import { gql, SYNC_MEDIA_IDS } from './anilist';
 import { availableMap, refreshRepos } from './repos';
+import { mergeBy, pickWatch } from './progressMerge';
 
 const MARK = 'LUMINA-SYNC:1:';
 
@@ -264,15 +265,16 @@ async function doSync(): Promise<string> {
       const e = nowInstalled[id] ? mini(nowInstalled[id]) : remote?.exts[id] ?? local.exts[id];
       if (e) exts[id] = e;
     }
-    // Resume spots: per episode, the newest one wins on both sides.
+    // Resume spots: per episode, the furthest point wins on both sides (see progressMerge).
     const localWatch = getState().watch;
-    const watch: Record<string, WatchPos> = { ...(remote?.watch ?? {}) };
-    for (const [k, v] of Object.entries(recentWatch(localWatch))) if (!watch[k] || v.at > watch[k].at) watch[k] = v;
+    const remoteWatch: Record<string, WatchPos> = remote?.watch ?? {};
+    const watch = mergeBy(remoteWatch, recentWatch(localWatch), pickWatch) ?? { ...remoteWatch };
     const cloudWatch = recentWatch(watch);
-    const pulled: Record<string, WatchPos> = {};
-    for (const [k, v] of Object.entries(cloudWatch)) if (!localWatch[k] || v.at > localWatch[k].at) pulled[k] = v;
-    const watchPulled = Object.keys(pulled).length;
-    if (watchPulled && !getState().settings.incognito) setState('watch', { ...getState().watch, ...pulled });
+    // Merged into the positions as they are now (one may have been saved while this ran), never replacing them.
+    const nowWatch = getState().watch;
+    const pulledWatch = getState().settings.incognito ? null : mergeBy(nowWatch, cloudWatch, pickWatch);
+    const watchPulled = pulledWatch ? Object.keys(cloudWatch).filter((k) => pulledWatch[k] !== nowWatch[k]).length : 0;
+    if (pulledWatch) setState('watch', pulledWatch);
 
     const merged: Snapshot = { at: Date.now(), repos: cloudRepos, exts, disabled, stamps, settings, watch: cloudWatch };
     const changed =

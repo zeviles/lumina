@@ -14,15 +14,18 @@
 // devices. The group key itself is sent under an ECDH key agreement, so even someone who recorded the pairing
 // and later guessed the code could not read it.
 import { useSyncExternalStore } from 'react';
-import { getState, setState, type AppState } from '../state';
+import { DEVICE_SETTINGS, defaultSettings, getState, setState, subscribeState, withoutStamps, type AppState, type Settings } from '../state';
 import type { ExtMeta } from '../types';
 import { Relay } from './relay';
 import { availableMap, refreshRepos } from './repos';
 import { toast } from './toast';
+import { mergeBy, pickHistory, pickRead, pickWatch } from './progressMerge';
 
 const STORE = 'lumina.devices.v1';
-const TICK_MS = 30_000;
-const ONLINE_MS = 75_000;
+/** Heartbeat: devices say they're here this often, even with nothing new. */
+const TICK_MS = 20_000;
+/** Seen within this long counts as online (three heartbeats, so one lost message doesn't matter). */
+const ONLINE_MS = 65_000;
 const CODE_ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32: no I, L, O, U
 
 export interface DevicePeer {
@@ -189,11 +192,22 @@ function getView(): DevicesView {
   return view;
 }
 export const useDevices = () => useSyncExternalStore((f) => (listeners.add(f), () => listeners.delete(f)), getView);
-setInterval(() => listeners.size && emit(), 15_000); // online dots age
+setInterval(() => {
+  // Online dots age, and the connection light follows the relay's real state.
+  const up = !!relay?.isUp();
+  if (relay && up !== connected) connected = up;
+  if (listeners.size) emit();
+}, 10_000);
 
 // ───── what is synced ─────
-const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'mappings', 'preferredSource', 'repos', 'installed', 'disabledExts', 'extSettings'] as const;
-type Full = Partial<Pick<AppState, (typeof FULL_KEYS)[number]>>;
+const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'mappings', 'preferredSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
+type Full = Partial<Pick<AppState, (typeof FULL_KEYS)[number]>> & { settings?: Partial<Settings>; stamps?: Record<string, number> };
+/** Settings shared with your other devices (Sub / Dub, player, reader, look…). Device-only ones stay. */
+function sharedSettings(): Partial<Settings> {
+  const out: any = { ...getState().settings };
+  for (const k of DEVICE_SETTINGS) delete out[k];
+  return out;
+}
 type Progress = Partial<Pick<AppState, 'watch' | 'readPos' | 'readLocal' | 'history'>>;
 
 /** Everything worth sharing. Extension code isn't sent: each device installs it from the repository. */
@@ -201,6 +215,8 @@ function fullPayload(): Full {
   const s = getState();
   const out: any = {};
   for (const k of FULL_KEYS) out[k] = s[k];
+  out.settings = sharedSettings();
+  out.stamps = s.syncStamps;
   out.installed = Object.fromEntries(Object.entries(s.installed).map(([id, e]) => [id, { ...e, script: undefined }]));
   // Passwords and tokens in extension settings stay on the device.
   out.extSettings = Object.fromEntries(
@@ -210,7 +226,8 @@ function fullPayload(): Full {
 }
 const bigSig = () => {
   const s = getState();
-  return JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings]).length + ':' + hashStr(JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.repos, Object.keys(s.installed)]));
+  const all = JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings, s.readerSeries, sharedSettings()]);
+  return all.length + ':' + hashStr(all);
 };
 function hashStr(s: string) {
   let h = 2166136261;
@@ -218,25 +235,13 @@ function hashStr(s: string) {
   return (h >>> 0).toString(36);
 }
 
-const newer = <T extends { at: number }>(a?: T, b?: T) => (!a ? b : !b ? a : b.at > a.at ? b : a);
-function byAt<T extends { at: number }>(mine: Record<string, T>, theirs?: Record<string, T>) {
-  if (!theirs) return null;
-  let changed = false;
-  const out = { ...mine };
-  for (const [k, v] of Object.entries(theirs)) {
-    if (!v || typeof v.at !== 'number') continue;
-    if (!out[k] || v.at > out[k].at) {
-      out[k] = v;
-      changed = true;
-    }
-  }
-  return changed ? out : null;
-}
 function absorbProgress(p: Progress) {
   const s = getState();
-  const w = byAt(s.watch, p.watch);
+  // Furthest point wins for the same episode / chapter (see progressMerge): a second device that opened it
+  // before your progress arrived no longer resets it.
+  const w = mergeBy(s.watch, p.watch, pickWatch);
   if (w) setState('watch', w);
-  const r = byAt(s.readPos, p.readPos);
+  const r = mergeBy(s.readPos, p.readPos, pickRead);
   if (r) setState('readPos', r);
   if (p.readLocal && typeof p.readLocal === 'object') {
     const out = { ...s.readLocal };
@@ -250,14 +255,15 @@ function absorbProgress(p: Progress) {
     for (const h of p.history) {
       if (!h?.key || typeof h.at !== 'number') continue;
       const cur = map.get(h.key);
-      if (!cur || h.at > cur.at) ((map.set(h.key, h), (changed = true)));
+      const next = pickHistory(cur, h);
+      if (next && JSON.stringify(next) !== JSON.stringify(cur)) ((map.set(h.key, next), (changed = true)));
     }
     if (changed) setState('history', [...map.values()].sort((a, b) => b.at - a.at).slice(0, 300));
   }
 }
 const union = (a: string[] = [], b: string[] = []) => [...new Set([...a, ...b])];
 /** Adds what another device has. Newest wins for times; nothing here is deleted by syncing. */
-async function absorbFull(f: Full) {
+export async function absorbFull(f: Full) {
   const s = getState();
   absorbProgress(f);
   const set = <K extends keyof AppState>(k: K, v: AppState[K]) => {
@@ -279,8 +285,42 @@ async function absorbFull(f: Full) {
     for (const [k, v] of Object.entries(f.entryCategories)) ec[k] = union(ec[k], v);
     set('entryCategories', ec);
   }
-  if (f.mappings) set('mappings', { ...f.mappings, ...s.mappings });
-  if (f.preferredSource) set('preferredSource', { ...f.preferredSource, ...s.preferredSource });
+  // Settings and source matches: the newest change wins (a re-matched title, Sub ⇄ Dub, a new theme…).
+  const theirs = f.stamps && typeof f.stamps === 'object' ? f.stamps : {};
+  const mine = s.syncStamps ?? {};
+  const stamps = { ...mine };
+  const newer = (k: string) => (theirs[k] ?? 0) > (mine[k] ?? 0);
+  const take = <T extends Record<string, any>>(cur: T, incoming: Record<string, any> | undefined, prefix: string, skip: string[] = []) => {
+    if (!incoming || typeof incoming !== 'object') return cur;
+    const out: Record<string, any> = { ...cur };
+    for (const [k, v] of Object.entries(incoming)) {
+      if (skip.includes(k) || v === undefined) continue;
+      // Something this device never had is taken as it is; something both have, only if theirs is newer.
+      if (!(k in cur) || newer(prefix + k)) {
+        out[k] = v;
+        if (theirs[prefix + k]) stamps[prefix + k] = theirs[prefix + k];
+      }
+    }
+    return out as T;
+  };
+  withoutStamps(() => {
+    if (f.mappings) set('mappings', take(s.mappings, f.mappings, 'm:'));
+    if (f.preferredSource) set('preferredSource', take(s.preferredSource, f.preferredSource, 'p:'));
+    if (f.settings) {
+      const next = { ...s.settings };
+      for (const [k, v] of Object.entries(f.settings)) {
+        const d = (defaultSettings as any)[k];
+        if ((DEVICE_SETTINGS as string[]).includes(k) || v === undefined || (d !== undefined && typeof v !== typeof d)) continue;
+        if (newer('s:' + k)) {
+          (next as any)[k] = v;
+          stamps['s:' + k] = theirs['s:' + k];
+        }
+      }
+      set('settings', next);
+    }
+    if (f.readerSeries && typeof f.readerSeries === 'object') set('readerSeries', { ...f.readerSeries, ...s.readerSeries });
+    set('syncStamps', stamps);
+  });
   if (f.repos) set('repos', union(s.repos, f.repos));
   if (f.extSettings) {
     const es = { ...s.extSettings };
@@ -395,7 +435,7 @@ async function onGroup(raw: any) {
     case 'hi': {
       // A device just started or joined: send it everything (and its own data comes with its 'full').
       const last = answered.get(m.from) ?? 0;
-      if (Date.now() - last < 45_000) return;
+      if (Date.now() - last < 20_000) return;
       answered.set(m.from, Date.now());
       return sendGroup({ t: 'full', data: fullPayload() }, m.from);
     }
@@ -433,10 +473,29 @@ function markSynced(id: string) {
   if (s.peers[id]) save({ ...s, peers: { ...s.peers, [id]: { ...s.peers[id], synced: Date.now() } } });
 }
 
-async function tickNow() {
+let ticking: Promise<void> | null = null;
+let tickAgain = false;
+/** Sends what changed (or a heartbeat). Calls made while one is sending run once more afterwards. */
+function tickNow(): Promise<void> {
+  if (ticking) {
+    tickAgain = true;
+    return ticking;
+  }
+  ticking = tickOnce().finally(() => {
+    ticking = null;
+    if (tickAgain) {
+      tickAgain = false;
+      void tickNow();
+    }
+  });
+  return ticking;
+}
+async function tickOnce() {
   if (!st().on || !gKey) return;
   const s = getState();
-  const since = lastSent;
+  // Changes from the last minute go out again with each send: relay messages can be lost on the way, and
+  // merging the same change twice is harmless (the newest one always wins).
+  const since = lastSent - 60_000;
   const now = Date.now();
   const pick = <T extends { at: number }>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v && v.at > since));
   const p: Progress = {};
@@ -599,10 +658,40 @@ async function begin(announce: boolean) {
   }
   clearInterval(tick);
   tick = window.setInterval(() => void tickNow(), TICK_MS);
+  watchChanges();
+}
+
+// ───── sync as you go ─────
+/** The parts of the app's state that other devices get. */
+const SYNCED = ['watch', 'readPos', 'readLocal', 'history', 'settings', ...FULL_KEYS] as const;
+let unwatch: (() => void) | null = null;
+let soon: number | undefined;
+let firstChange = 0;
+/** Sends changes within a couple of seconds of them happening, instead of waiting for the next heartbeat. */
+function watchChanges() {
+  unwatch?.();
+  let last = SYNCED.map((k) => getState()[k]);
+  unwatch = subscribeState(() => {
+    const now = SYNCED.map((k) => getState()[k]);
+    if (now.every((v, i) => v === last[i])) return;
+    last = now;
+    if (!gKey || !st().on) return;
+    if (!firstChange) firstChange = Date.now();
+    clearTimeout(soon);
+    // Wait for a quiet moment (progress saves come in bursts), but never longer than 5 s after the first change.
+    const wait = Math.max(0, Math.min(1500, firstChange + 5000 - Date.now()));
+    soon = window.setTimeout(() => {
+      firstChange = 0;
+      void tickNow();
+    }, wait);
+  });
 }
 function stop() {
   clearInterval(tick);
   tick = undefined;
+  unwatch?.();
+  unwatch = null;
+  clearTimeout(soon);
   relay?.close();
   relay = null;
   gKey = null;
@@ -623,15 +712,35 @@ export function startDevices(): () => void {
   void begin(false);
   const onVis = () => {
     if (document.visibilityState === 'hidden') void tickNow();
-    else if (relay && Date.now() - lastHi > 60_000) {
-      lastHi = Date.now();
-      void sendGroup({ t: 'hi' });
+    else if (relay) {
+      // Back in front (a phone waking up, say): reconnect if the link died meanwhile, then catch up.
+      relay.check();
+      if (Date.now() - lastHi > 30_000) {
+        lastHi = Date.now();
+        void relay.whenReady(8000).then(() => sendGroup({ t: 'hi' }));
+      }
+      void tickNow();
     }
   };
+  // Network back after a drop: reconnect at once and catch up.
+  const onOnline = () => {
+    if (!relay) return;
+    relay.check();
+    void relay.whenReady(8000).then(() => {
+      void sendGroup({ t: 'hi' });
+      void tickNow();
+    });
+  };
+  // Closing the app: send the last changes.
+  const onLeave = () => void tickNow();
   document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('online', onOnline);
+  window.addEventListener('pagehide', onLeave);
   return () => {
     running = false;
     document.removeEventListener('visibilitychange', onVis);
+    window.removeEventListener('online', onOnline);
+    window.removeEventListener('pagehide', onLeave);
     stop();
   };
 }

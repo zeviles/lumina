@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
-import { addHistory, getState, isIncognito, setState, updateSettings, useAppState } from '../state';
+import { addHistory, getState, isIncognito, setState, updateSettings, useAppState, type WatchPos } from '../state';
+import { pickWatch } from '../lib/progressMerge';
 import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
@@ -193,8 +194,12 @@ export function Player(props: PlayerProps) {
   const savePosition = useCallback(() => {
     const v = videoRef.current;
     if (!v || !v.duration || v.currentTime < 5 || isIncognito()) return;
-    const watch = { ...getState().watch, [watchKey]: { t: v.currentTime, d: v.duration, at: Date.now() } };
-    setState('watch', watch);
+    const here: WatchPos = { t: v.currentTime, d: v.duration, at: Date.now() };
+    // In a watch party the host decides where everyone is: watching an episode again with friends mustn't
+    // move your own saved spot backwards. (On your own, the spot is simply where you stopped.)
+    const prev = getState().watch[watchKey];
+    const spot = getParty().status === 'live' ? pickWatch(prev, here)! : here;
+    setState('watch', { ...getState().watch, [watchKey]: spot });
   }, [watchKey]);
 
   const goTo = useCallback(
@@ -641,6 +646,9 @@ export function Player(props: PlayerProps) {
       return;
     }
     const w = getState().watch[watchKey];
+    const ptNow = getParty();
+    // A party guest starts where the host is: resuming at their own spot made everyone jump there.
+    if (ptNow.status === 'live' && ptNow.role === 'guest') return;
     if (w && w.t > 5 && w.t < v.duration - 60) {
       v.currentTime = w.t;
       toast(`Resumed at ${formatTime(w.t)}`);
@@ -674,7 +682,9 @@ export function Player(props: PlayerProps) {
     const s = getState();
     // Intro / outro skipping
     const sk = skips.findIndex((r) => v.currentTime >= r.start && v.currentTime < r.end - 1);
-    if (sk >= 0 && s.settings.autoSkipIntro && !skippedRef.current.has(sk)) {
+    const guest = getParty().status === 'live' && getParty().role === 'guest';
+    // In a party only the host skips (it reaches everyone); a guest skipping on their own made everyone jump.
+    if (sk >= 0 && s.settings.autoSkipIntro && !guest && !skippedRef.current.has(sk)) {
       skippedRef.current.add(sk);
       v.currentTime = skips[sk].end;
       toast(skips[sk].type === 'op' ? 'Skipped intro' : 'Skipped outro');
@@ -711,6 +721,8 @@ export function Player(props: PlayerProps) {
   const party = usePartyState();
   const [partyOpen, setPartyOpen] = useState(false);
   const partyRemote = useRef(0);
+  /** A seek the party asked for is under way (its 'seeked' event isn't the user's). */
+  const remoteSeek = useRef(false);
   useEffect(() => {
     const v = videoRef.current;
     if (party.status !== 'live' || !v) return;
@@ -753,13 +765,21 @@ export function Player(props: PlayerProps) {
           return;
         }
         if (!el.duration) pendingSeek.current = pos;
-        else if (Math.abs(el.currentTime - pos) > 1.5) el.currentTime = pos;
+        else if (Math.abs(el.currentTime - pos) > 1.5) {
+          // The 'seeked' this causes can arrive late (a slow network): it must not be taken for the user's.
+          remoteSeek.current = true;
+          el.currentTime = pos;
+        }
         if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate;
         if (paused && !el.paused) el.pause();
         else if (!paused && el.paused) el.play().catch(() => {});
       },
     });
     const local = (a: 'play' | 'pause' | 'seek' | 'rate') => () => {
+      if (a === 'seek' && remoteSeek.current) {
+        remoteSeek.current = false;
+        return;
+      }
       if (Date.now() < partyRemote.current || v.ended || swapRef.current) return;
       partyLocalAction(a);
     };

@@ -6,6 +6,7 @@ import {
   entryLists,
   fetchCustomLists,
   fetchMedia,
+  peekMedia,
   formatLabel,
   isManga,
   saveCustomLists,
@@ -19,7 +20,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, clearSourceDown, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
+import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
@@ -57,13 +58,12 @@ export function AnimePage({ id }: { id: number }) {
   const load = useCallback(
     (fresh = false) => {
       setError('');
-      fetchMedia(id, fresh).then(
-        (m) => {
-          setMedia(m);
-          setEntry(m.mediaListEntry ?? null);
-        },
-        (e) => setError(e.message),
-      );
+      const fill = (m: MediaDetail) => {
+        setMedia(m);
+        setEntry(m.mediaListEntry ?? null);
+      };
+      // A saved copy shows at once; AniList's fresh answer replaces it in place when it arrives.
+      fetchMedia(id, fresh, fill).then(fill, (e) => setError(e.message));
     },
     [id],
   );
@@ -76,9 +76,13 @@ export function AnimePage({ id }: { id: number }) {
     return () => window.removeEventListener('lumina:entry', on);
   }, [id]);
   useEffect(() => {
-    setMedia(null);
+    // Instant: what the list or search you came from already knows (title, cover, score, your list status).
+    // Related titles and recommendations fill in when the full page arrives.
+    const p = peekMedia(id);
+    setMedia(p ? ({ ...p, relations: { edges: [] }, recommendations: { nodes: [] } } as MediaDetail) : null);
+    setEntry(p?.mediaListEntry ?? null);
     load();
-  }, [load]);
+  }, [load, id]);
 
   if (error) return <ErrorBox error={error} onRetry={() => load(true)} />;
   if (!media) return <div className="center-fill"><Spinner /></div>;
@@ -687,7 +691,9 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mangaLang]);
 
-  const mapping = extId ? mappings[`${media.id}:${extId}`] : undefined;
+  // Sub and Dub can be different titles on a source: each audio has its own link (see findMapping).
+  const audio = useAppState((s) => s.settings.audio);
+  const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
   const [autoState, setAutoState] = useState<'idle' | 'searching' | 'failed'>('idle');
   const [autoError, setAutoError] = useState('');
@@ -697,11 +703,11 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const saveMapping = useCallback(
     (item: ExtSearchItem) => {
       const s = getState();
-      setState('mappings', { ...s.mappings, [`${media.id}:${extId}`]: { extId, itemId: item.id, title: item.title } });
+      setState('mappings', { ...s.mappings, [mappingKey(media.id, extId, s.settings.audio, kind === 'manga' ? 'manga' : 'anime')]: { extId, itemId: item.id, title: item.title } });
       setState('preferredSource', { ...s.preferredSource, [media.id]: extId });
       setMatcher(false);
     },
-    [extId, media.id],
+    [extId, media.id, kind],
   );
 
   // Find this title on the chosen source automatically.

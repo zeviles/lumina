@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ExtMeta } from '../types';
 import { useAppState } from '../state';
-import { useExtHealth, type ExtHealth } from '../lib/extensions';
+import { findMapping, useExtHealth, type ExtHealth } from '../lib/extensions';
 import { cx } from '../lib/util';
 import { IChevronR, IX } from './icons';
 
@@ -110,7 +110,9 @@ function SourceSheet({
 
 function SourceOption({ meta, n, on, mediaId, onPick }: { meta: ExtMeta; n: number; on: boolean; mediaId: number; onPick: () => void }) {
   const health = useExtHealth(meta.id);
-  const match = useAppState((s) => s.mappings[`${mediaId}:${meta.id}`]);
+  const mappings = useAppState((s) => s.mappings);
+  const audio = useAppState((s) => s.settings.audio);
+  const match = findMapping(mappings, mediaId, meta.id, audio, meta.type === 'manga' ? 'manga' : 'anime');
   return (
     <button className={cx('source-opt', on && 'on')} role="radio" aria-checked={on} onClick={onPick}>
       <span className="radio" />

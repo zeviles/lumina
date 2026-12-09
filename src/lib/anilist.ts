@@ -97,8 +97,9 @@ let pausedUntil = 0;
 let active = 0;
 const waiting: (() => void)[] = [];
 const inflight = new Map<string, Promise<unknown>>();
-async function slot() {
-  if (active >= 3) await new Promise<void>((r) => waiting.push(r));
+async function slot(priority = false) {
+  // The page you just opened gets a fourth lane and jumps the line (Discover and Home rows load behind it).
+  if (priority ? active >= 4 : active >= 3) await new Promise<void>((r) => (priority ? waiting.unshift(r) : waiting.push(r)));
   active++;
   for (;;) {
     const now = Date.now();
@@ -124,7 +125,18 @@ const KEEP_MS = 3 * 24 * 3600_000;
 const STALE_OK_MS = 30 * 60_000;
 let pruned = false;
 
-export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true } = {}): Promise<T> {
+export interface GqlOptions<T = unknown> {
+  useCache?: boolean;
+  /** Goes ahead of other waiting requests (the page the user just opened). */
+  priority?: boolean;
+  /**
+   * Answer at once from any saved copy (up to 3 days old) and call this with AniList's fresh answer when it
+   * arrives. For pages that can update in place.
+   */
+  onFresh?: (data: T) => void;
+}
+
+export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true, priority = false, onFresh }: GqlOptions<T> = {}): Promise<T> {
   const isMutation = /^\s*mutation\b/.test(query);
   // Logged in, AniList applies the account's own "18+ content" setting and silently drops every adult title,
   // whatever the query asks for. Searches that ask for 18+ (isAdult true, or null for "All") go out anonymously,
@@ -133,11 +145,14 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
   const token = wantsAdult ? undefined : getState().auth?.token;
   const key = JSON.stringify([query, variables, !!token]);
   let hit = cache.get(key);
-  // Viewer-specific answers (list entries) aren't kept on disk; public catalogue answers are.
-  const persist = !isMutation && !token;
+  // Answers are kept on this device (logged in too: logging in or out clears them), so pages open at once.
+  const persist = !isMutation;
   if (!hit && useCache && persist) {
     const d = await idbGet<{ at: number; data: unknown }>(key);
-    if (d && Date.now() - d.at < KEEP_MS) cache.set(key, (hit = d));
+    if (d && Date.now() - d.at < KEEP_MS) {
+      cache.set(key, (hit = d));
+      remember(d.data);
+    }
     if (!pruned) {
       pruned = true;
       void idbPrune(KEEP_MS);
@@ -145,6 +160,10 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
   }
   if (useCache && hit) {
     if (Date.now() - hit.at < FRESH_MS) return hit.data as T;
+    if (onFresh) {
+      void fetchGql<T>(query, variables, token, key, persist, priority).then(onFresh, () => {});
+      return hit.data as T;
+    }
     // Stale: answer now, refresh in the background.
     // Up to 30 minutes old, so new titles reach Discover quickly; older answers are fetched again first.
     if (persist && Date.now() - hit.at < STALE_OK_MS) {
@@ -153,7 +172,7 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
     }
   }
   try {
-    return await fetchGql<T>(query, variables, token, key, persist);
+    return await fetchGql<T>(query, variables, token, key, persist, priority);
   } catch (e) {
     if (hit && !(e instanceof AuthError)) return hit.data as T;
     throw e;
@@ -161,7 +180,7 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
 }
 class AuthError extends Error {}
 
-function fetchGql<T>(query: string, variables: Record<string, unknown>, token: string | undefined, key: string, persist: boolean): Promise<T> {
+function fetchGql<T>(query: string, variables: Record<string, unknown>, token: string | undefined, key: string, persist: boolean, priority = false): Promise<T> {
   const isMutation = /^\s*mutation\b/.test(query);
   if (!isMutation && inflight.has(key)) return inflight.get(key) as Promise<T>;
   const p = (async () => {
@@ -170,7 +189,7 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
     const sendable = isMutation ? variables : Object.fromEntries(Object.entries(variables).filter(([, v]) => v !== null && v !== undefined));
     let res: Response;
     for (let attempt = 0; ; attempt++) {
-      await slot();
+      await slot(priority);
       try {
         res = await fetch(API, {
           method: 'POST',
@@ -209,6 +228,7 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
       throw new Error(msg);
     }
     const entry = { at: Date.now(), data: json.data };
+    if (!isMutation) remember(json.data);
     if (!isMutation) cache.set(key, entry);
     if (persist) void idbSet(key, entry);
     if (cache.size > 400) cache.delete(cache.keys().next().value!);
@@ -221,7 +241,30 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
   return p;
 }
 
+// ── Instant previews ──
+// Every title any list or search returned, so its page can show the title, cover, score and your list status
+// the moment it's opened, while the rest (related titles, recommendations) loads.
+const previews = new Map<number, Media>();
+function remember(data: unknown, depth = 0) {
+  if (!data || typeof data !== 'object' || depth > 8) return;
+  if (Array.isArray(data)) {
+    for (const x of data) remember(x, depth + 1);
+    return;
+  }
+  const o = data as Record<string, unknown>;
+  if (typeof o.id === 'number' && o.title && o.coverImage && 'format' in o) {
+    const cur = previews.get(o.id);
+    previews.delete(o.id);
+    previews.set(o.id, cur ? { ...cur, ...(o as unknown as Media) } : (o as unknown as Media));
+    if (previews.size > 3000) previews.delete(previews.keys().next().value!);
+  }
+  for (const v of Object.values(o)) if (v && typeof v === 'object') remember(v, depth + 1);
+}
+/** What's already known about a title (from any list it appeared in), or null. */
+export const peekMedia = (id: number): Media | null => previews.get(id) ?? null;
+
 export function clearAniCache() {
+  previews.clear();
   cache.clear();
   void idbClear();
 }
@@ -348,17 +391,40 @@ export interface BrowseOptions {
   page?: number;
   /** Country of origin: JP (manga), KR (manhwa), CN (manhua), TW. */
   country?: string;
+  /** Every one of these genres (on top of `genre`). */
+  genres?: string[];
+  /** None of these genres. */
+  excludeGenres?: string[];
+  /** Average score above this (0–100). */
+  minScore?: number;
+  /** Leave out titles already on your AniList list (logged in only). */
+  notOnList?: boolean;
+}
+
+/** The extra Discover filters, as GraphQL variable definitions, arguments and values. */
+const EXTRA_DEFS = '$genres: [String], $notGenres: [String], $score: Int, $onList: Boolean';
+const EXTRA_ARGS = 'genre_in: $genres, genre_not_in: $notGenres, averageScore_greater: $score, onList: $onList';
+function extraVars(o: BrowseOptions) {
+  const genres = [...new Set([...(o.genre ? [o.genre] : []), ...(o.genres ?? [])])];
+  return {
+    genres: genres.length > 1 || (genres.length === 1 && !o.genre) ? genres : null,
+    notGenres: o.excludeGenres?.length ? o.excludeGenres : null,
+    score: o.minScore || null, // AniList's "greater" includes the number itself
+    // Only with the login, which 18+ searches don't send (see gql).
+    onList: o.notOnList && getState().auth && adultFilter(o.adult) === false ? false : null,
+  };
 }
 
 export async function browse(o: BrowseOptions) {
   const type = kindToType(o.kind ?? 'anime');
-  const q = `query ($page: Int, $search: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $sort: [MediaSort], $isAdult: Boolean, $country: CountryCode) {
+  const q = `query ($page: Int, $search: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $sort: [MediaSort], $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
     Page(page: $page, perPage: ${o.search ? 30 : 42}) {
-      pageInfo { hasNextPage }
-      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult, countryOfOrigin: $country) { ${MEDIA_FIELDS} }
+      pageInfo { hasNextPage total }
+      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} }
     }
   }`;
-  const data = await gql<{ Page: { pageInfo: { hasNextPage: boolean }; media: Media[] } }>(q, {
+  const data = await gql<{ Page: { pageInfo: { hasNextPage: boolean; total?: number }; media: Media[] } }>(q, {
+    ...extraVars(o),
     page: o.page ?? 1,
     search: o.search || null,
     genre: o.genre || null,
@@ -376,12 +442,13 @@ export async function browse(o: BrowseOptions) {
 /** browse() for the query as typed plus a second spelling of it, in one request (AniList limits requests per minute). */
 export async function browseWithAlt(o: BrowseOptions, alt: string) {
   const type = kindToType(o.kind ?? 'anime');
-  const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult, countryOfOrigin: $country`;
-  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode) {
+  const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}`;
+  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
     main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${MEDIA_FIELDS} } }
     alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }
   }`;
   const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt: { media: Media[] } }>(q, {
+    ...extraVars(o),
     search: o.search || null,
     alt,
     country: o.country || null,
@@ -395,19 +462,21 @@ export async function browseWithAlt(o: BrowseOptions, alt: string) {
   return { main: data.main, alt: data.alt.media };
 }
 
-export async function fetchMedia(id: number, fresh = false) {
+export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaDetail) => void) {
   const q = `query ($id: Int) { Media(id: $id) {
     ${MEDIA_FIELDS}
     staff(perPage: 4, sort: RELEVANCE) { edges { role node { name { full } } } }
     relations { edges { relationType(version: 2) node { ${MEDIA_FIELDS} } } }
     recommendations(perPage: 16, sort: RATING_DESC) { nodes { mediaRecommendation { ${MEDIA_FIELDS} } } }
   } }`;
-  const data = await gql<{ Media: MediaDetail }>(q, { id }, { useCache: !fresh });
-  const m = data.Media;
   // Apply changes still waiting in the offline queue.
-  const pend = getState().pendingSync.filter((p) => p.mediaId === id);
-  if (pend.length) m.mediaListEntry = applyPending(m.mediaListEntry ?? null, pend);
-  return m;
+  const withPending = (m: MediaDetail) => {
+    const pend = getState().pendingSync.filter((p) => p.mediaId === id);
+    if (pend.length) m.mediaListEntry = applyPending(m.mediaListEntry ?? null, pend);
+    return m;
+  };
+  const data = await gql<{ Media: MediaDetail }>(q, { id }, { useCache: !fresh, priority: true, onFresh: onFresh && ((d) => onFresh(withPending(d.Media))) });
+  return withPending(data.Media);
 }
 
 /** Titles by AniList or MyAnimeList id, with the same filters as browse() (used by the fuzzy search). */
@@ -416,11 +485,12 @@ export async function mediaByIds(o: BrowseOptions & { ids?: number[]; malIds?: n
   const malIds = o.malIds?.length ? o.malIds : null;
   if (!ids && !malIds) return [];
   const type = kindToType(o.kind ?? 'anime');
-  const q = `query ($ids: [Int], $malIds: [Int], $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean) {
-    a: Page(perPage: 30) { media(type: ${type}, id_in: $ids, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
-    b: Page(perPage: 30) { media(type: ${type}, idMal_in: $malIds, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+  const q = `query ($ids: [Int], $malIds: [Int], $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, ${EXTRA_DEFS}) {
+    a: Page(perPage: 30) { media(type: ${type}, id_in: $ids, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} } }
+    b: Page(perPage: 30) { media(type: ${type}, idMal_in: $malIds, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} } }
   }`;
   const data = await gql<{ a: { media: Media[] }; b: { media: Media[] } }>(q, {
+    ...extraVars(o),
     ids: ids ?? [0],
     malIds: malIds ?? [0],
     genre: o.genre || null,

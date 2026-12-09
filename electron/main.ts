@@ -1937,6 +1937,9 @@ function createWindow() {
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
+      // Minimised, Chromium slows the window's timers to about once a minute: device sync then looked
+      // "last seen 1 min" on your other devices and changes waited. Keep them on time.
+      backgroundThrottling: false,
       additionalArguments: [`--lumina-effect=${effect}`],
     },
     ...windowEffectOptions(effect),

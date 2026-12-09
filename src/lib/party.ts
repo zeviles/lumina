@@ -13,9 +13,9 @@
 //   - Each person's AniList is updated by their own Lumina (their own account), as with normal watching.
 import Peer, { type DataConnection } from 'peerjs';
 import { useSyncExternalStore } from 'react';
-import { getState } from '../state';
+import { getState, subscribeState, updateSettings } from '../state';
 import { openPlayer, navigate } from '../nav';
-import { sourceEpisodes } from './extensions';
+import { findMapping, sourceEpisodes } from './extensions';
 import { toast } from './toast';
 import { Relay, RelayConn, relayTopics } from './relay';
 
@@ -72,6 +72,8 @@ export interface PartyPlayback {
   pos: number;
   paused: boolean;
   rate: number;
+  /** Sub or Dub: the whole party watches the same one. */
+  audio?: 'sub' | 'dub';
 }
 
 export interface ChatMsg {
@@ -182,7 +184,60 @@ function cleanPlayback(p: any): PartyPlayback | null {
     pos: Math.max(0, num(p.pos)),
     paused: !!p.paused,
     rate: Math.min(4, Math.max(0.25, num(p.rate, 1))),
+    audio: p.audio === 'dub' ? 'dub' : p.audio === 'sub' ? 'sub' : undefined,
   };
+}
+
+// ───────────── Sub / Dub for everyone ─────────────
+/** The audio this guest had before the party changed it (put back when they leave), if they didn't pick one since. */
+let audioBefore: 'sub' | 'dub' | null = null;
+/** Set while the party itself switches this device's audio (so it isn't taken for the user's choice). */
+let applyingAudio = false;
+/** When this guest last switched it themselves: a state the host sent before it arrived must not switch it back. */
+let audioPickedAt = 0;
+let unwatchAudio: (() => void) | null = null;
+function watchAudio() {
+  unwatchAudio?.();
+  let last = getState().settings.audio;
+  unwatchAudio = subscribeState(() => {
+    const a = getState().settings.audio;
+    if (a === last) return;
+    last = a;
+    if (snap.status !== 'live' || applyingAudio) return;
+    const label = a === 'dub' ? 'Dub' : 'Sub';
+    if (snap.role === 'host') {
+      system(`You switched everyone to ${label}`);
+      void broadcast({ t: 'note', text: `The host switched to ${label}` });
+      void hostBroadcastNow();
+    } else if (hostConn) {
+      audioBefore = null; // their own choice now: kept after the party
+      audioPickedAt = Date.now();
+      sendReliable(hostConn, { t: 'cmd', action: 'audio', audio: a });
+    }
+  });
+}
+/** Guests: use the party's Sub / Dub. */
+function matchAudio(a?: 'sub' | 'dub') {
+  const mine = getState().settings.audio;
+  if (!a || a === mine || Date.now() - audioPickedAt < 4000) return;
+  if (audioBefore == null) audioBefore = mine;
+  applyingAudio = true;
+  try {
+    updateSettings({ audio: a });
+  } finally {
+    applyingAudio = false;
+  }
+  system(`Switched to ${a === 'dub' ? 'Dub' : 'Sub'} to match the party`);
+}
+function stopAudio() {
+  unwatchAudio?.();
+  unwatchAudio = null;
+  if (audioBefore && audioBefore !== getState().settings.audio) {
+    applyingAudio = true;
+    updateSettings({ audio: audioBefore });
+    applyingAudio = false;
+  }
+  audioBefore = null;
 }
 
 // ───────────── Player link ─────────────
@@ -311,6 +366,96 @@ function startTogether(someoneLate: boolean) {
   system(someoneLate ? 'Starting now. Anyone still loading catches up in a moment.' : "Everyone's loaded. Starting together.");
 }
 
+// ───────────── Waiting for everyone ─────────────
+// Someone's video buffering (a slow connection, a jump) would leave them behind while the others play on.
+// So the whole party pauses until everyone's ready, then starts again together: nobody is ahead or behind.
+/** Who is buffering right now (host side): member id ('host' for the host) → name. */
+const stalled = new Map<string, string>();
+/** The party is paused because someone is buffering (not because someone pressed pause). */
+let holding = false;
+let holdTimer: number | undefined;
+/** Longest the party waits for one person: after this it goes on, and they catch up on their own. */
+const HOLD_MAX_MS = 20_000;
+const curKey = () => {
+  const i = player?.info();
+  return i ? `${i.mediaId}:${i.ep}` : '';
+};
+function hostStall(id: string, name: string, key: string) {
+  if (snap.role !== 'host' || gate || key !== curKey() || !player) return;
+  stalled.set(id, name);
+  const r = player.read();
+  if (holding || !r || r.paused) return;
+  holding = true;
+  player.apply({ pos: r.pos, paused: true, rate: r.rate });
+  const text = id === 'host' ? 'Waiting for the host to load…' : `Waiting for ${name} to load…`;
+  system(text);
+  void broadcast({ t: 'note', text });
+  void hostBroadcastNow();
+  clearTimeout(holdTimer);
+  holdTimer = window.setTimeout(() => {
+    if (!holding) return;
+    stalled.clear();
+    resumeTogether();
+  }, HOLD_MAX_MS);
+}
+function hostUnstall(id: string) {
+  if (!stalled.delete(id)) return;
+  if (holding && !stalled.size) resumeTogether();
+}
+/** Ends a hold: everyone presses play at the same moment (like the start of an episode). */
+function resumeTogether() {
+  clearTimeout(holdTimer);
+  holding = false;
+  const key = curKey();
+  const r = player?.read();
+  if (!r || !player || !key) return;
+  const startAt = Date.now() + LEAD_MS;
+  void broadcastReliable({ t: 'go', key, pos: r.pos, rate: r.rate, startAt });
+  window.setTimeout(() => {
+    player?.apply({ pos: r.pos, paused: false, rate: r.rate });
+    window.setTimeout(() => void hostBroadcastNow(), 400);
+  }, LEAD_MS);
+}
+/** Someone pressed play or pause themselves: that decides, the hold is over. */
+function endHold() {
+  clearTimeout(holdTimer);
+  holding = false;
+  stalled.clear();
+}
+
+/** Every device watches its own video: buffering for more than a moment is reported (to the host). */
+let stallWatch: number | undefined;
+let stallSince = 0;
+let stallSent = '';
+function watchStalls() {
+  clearInterval(stallWatch);
+  stallSince = 0;
+  stallSent = '';
+  stallWatch = window.setInterval(() => {
+    if (snap.status !== 'live') return clearInterval(stallWatch);
+    const r = player?.read();
+    const key = curKey();
+    if (!player || !r || !key || gate) return;
+    const loading = !(player.ready?.() ?? true);
+    if (loading && (!r.paused || stallSent === key)) {
+      if (!stallSince) stallSince = Date.now();
+      if (stallSent !== key && Date.now() - stallSince > 1500) {
+        stallSent = key;
+        if (snap.role === 'host') hostStall('host', 'the host', key);
+        else if (hostConn) sendReliable(hostConn, { t: 'stall', key });
+      }
+    } else if (!loading) {
+      stallSince = 0;
+      if (stallSent) {
+        const k = stallSent;
+        stallSent = '';
+        if (snap.role === 'host') hostUnstall('host');
+        else if (hostConn) sendReliable(hostConn, { t: 'unstall', key: k });
+      }
+    }
+  }, 400);
+}
+
 /** Guests: tell the host once this episode can play smoothly. */
 let readyPoll: number | undefined;
 let readySent = '';
@@ -354,6 +499,7 @@ export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
   if (snap.status !== 'live' || !player) return;
   const r = player.read();
   if (!r) return;
+  if (action === 'play' || action === 'pause') endHold();
   if (snap.role === 'host') {
     // Pressing play while everyone is loading: start now.
     // (The first seconds are the player starting by itself: that is held, not a press.)
@@ -367,26 +513,58 @@ export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
 
 let rttMs = 120;
 let nudgeTimer: number | undefined;
+/** Direction of the speed-up / slow-down in progress (0: none). */
+let nudging = 0;
+/** No second jump within this long of the last one (a jump makes the video buffer, which looks like drift). */
+let lastJump = 0;
+const JUMP_COOLDOWN_MS = 8000;
+/** Further off than this: jump. Less: catch up by playing slightly faster or slower. */
+const JUMP_S = 3;
+/** Closer than this counts as together (nothing is done). */
+const TOGETHER_S = 0.4;
+function endNudge(rate: number) {
+  clearTimeout(nudgeTimer);
+  nudgeTimer = undefined;
+  if (!nudging) return;
+  nudging = 0;
+  const now = player?.read();
+  if (now) player!.apply({ pos: now.pos, paused: now.paused, rate });
+}
 function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
   const info = player?.info();
   if (!player || !info || info.mediaId !== p.mediaId || info.ep !== p.ep) return;
   // Account for the time the message spent travelling.
   const pos = p.paused ? p.pos : p.pos + (travelMs / 1000) * p.rate;
   const r = player.read();
-  clearTimeout(nudgeTimer);
-  if (r && !p.paused && !r.paused) {
-    const drift = pos - r.pos;
-    if (Math.abs(drift) > 0.3 && Math.abs(drift) <= 1.5) {
-      // A little off: play 6% faster or slower for a few seconds instead of jumping.
-      player.apply({ pos: r.pos, paused: false, rate: p.rate * (drift > 0 ? 1.06 : 0.94) });
-      nudgeTimer = window.setTimeout(() => {
-        const now = player?.read();
-        if (now) player!.apply({ pos: now.pos, paused: now.paused, rate: p.rate });
-      }, Math.min(25_000, (Math.abs(drift) / 0.06) * 1000));
-      return;
-    }
+  if (!r || p.paused || r.paused) {
+    // Pause, play and the spot to start from: follow exactly.
+    endNudge(p.rate);
+    if (r && !p.paused && r.paused) lastJump = Date.now();
+    player.apply({ pos, paused: p.paused, rate: p.rate });
+    return;
   }
-  player.apply({ pos, paused: p.paused, rate: p.rate });
+  const drift = pos - r.pos;
+  const off = Math.abs(drift);
+  // Still loading here: a jump would only make it load again (the stutter loop). Let it catch up by itself,
+  // unless it's far behind.
+  const loading = !(player.ready?.() ?? true);
+  if (loading && off < 10) return;
+  if (off <= TOGETHER_S) return endNudge(p.rate);
+  if (off <= JUMP_S || Date.now() - lastJump < JUMP_COOLDOWN_MS) {
+    // A little off: play 5% faster or slower until together, without jumping. A correction already running
+    // the right way is left alone (restarting it every heartbeat made the sound wobble).
+    const dir = drift > 0 ? 1 : -1;
+    if (nudging === dir) return;
+    clearTimeout(nudgeTimer);
+    nudging = dir;
+    player.apply({ pos: r.pos, paused: false, rate: p.rate * (dir > 0 ? 1.05 : 0.95) });
+    nudgeTimer = window.setTimeout(() => endNudge(p.rate), Math.min(30_000, (off / 0.05) * 1000 + 500));
+    return;
+  }
+  // Far off: jump once, then give the video time to settle before judging again.
+  endNudge(p.rate);
+  lastJump = Date.now();
+  player.apply({ pos, paused: false, rate: p.rate });
 }
 
 // ───────────── Shared state ─────────────
@@ -411,6 +589,9 @@ function system(text: string) {
 export function leaveParty(reason = '') {
   clearInterval(heartbeat);
   clearInterval(pinger);
+  clearInterval(stallWatch);
+  endHold();
+  stopAudio();
   try {
     for (const g of guests.values()) g.conn.close();
     hostConn?.close();
@@ -482,6 +663,8 @@ export async function startParty(): Promise<void> {
   const goLive = (id: string) => {
     if (snap.status === 'live') return;
     set({ status: 'live', myId: id, members: [{ ...me(), id, host: true }] });
+    watchStalls();
+    watchAudio();
     system('Party started. Tell your friends the code: it works from phones, tablets and PCs, on any network.');
     heartbeat = window.setInterval(() => void hostBroadcastNow(), HEARTBEAT_MS);
   };
@@ -534,8 +717,24 @@ function acceptGuest(conn: Link) {
         case 'ready':
           if (gate && str(m.key, 200) === gate.key) gate.ready.add(conn.peer);
           return;
+        case 'stall':
+          return hostStall(conn.peer, g.member.name, str(m.key, 200));
+        case 'unstall':
+          return hostUnstall(conn.peer);
         case 'cmd': {
+          if (m.action === 'audio') {
+            const a = m.audio === 'dub' ? 'dub' : 'sub';
+            if (a === getState().settings.audio) return;
+            applyingAudio = true;
+            updateSettings({ audio: a });
+            applyingAudio = false;
+            const text = `${g.member.name} switched everyone to ${a === 'dub' ? 'Dub' : 'Sub'}`;
+            system(text);
+            broadcast({ t: 'note', text }, conn.peer);
+            return void hostBroadcastNow();
+          }
           if (!player) return;
+          if (m.action === 'play' || m.action === 'pause') endHold();
           // While everyone loads, a guest's player starting by itself is put back on hold.
           if (gate) return void hostBroadcastNow();
           const pos = Math.max(0, num(m.pos));
@@ -561,6 +760,7 @@ function acceptGuest(conn: Link) {
     conn.on('close', () => {
       clearTimeout(helloTimer);
       guests.delete(conn.peer);
+      hostUnstall(conn.peer);
       if (g.member) {
         set({ members: snap.members.filter((x) => x.id !== conn.peer) });
         system(`${g.member.name} left`);
@@ -589,7 +789,7 @@ async function hostBroadcastNow() {
   if (snap.role !== 'host' || snap.status !== 'live') return;
   const info = player?.info();
   const r = player?.read();
-  const playing = info && r ? { ...info, ...r } : null;
+  const playing = info && r ? { ...info, ...r, audio: getState().settings.audio } : null;
   set({ playing });
   // `sent` is on the host's clock: guests work out exactly how long it was on the way.
   await broadcastReliable({ t: 'state', playing, sent: Date.now(), gate: !!gate });
@@ -685,6 +885,8 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
           });
           system('You joined the party. The host controls what plays; anyone can pause or skip.');
           pinger = window.setInterval(() => void sendToHost({ t: 'ping', n: Date.now() }), 5000);
+          watchStalls();
+          watchAudio();
           return;
         case 'members':
           return set({ members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: str(x.avatar, 500) || undefined, host: !!x.host })) : [] });
@@ -740,6 +942,7 @@ let lastStateSent = 0;
 async function onRemotePlayback(p: PartyPlayback | null, travelMs?: number) {
   set({ playing: p });
   if (!p) return;
+  matchAudio(p.audio);
   const info = player?.info();
   if (info && info.mediaId === p.mediaId && info.ep === p.ep) return applyToPlayer(p, travelMs);
   const k = `${p.mediaId}:${p.ep}`;
@@ -772,11 +975,15 @@ async function openForGuest(p: PartyPlayback) {
   } else {
     // Use the source you already matched this title on.
     const preferred = s.preferredSource[String(p.mediaId)];
-    const keys = Object.keys(s.mappings).filter((k) => k.startsWith(`${p.mediaId}:`));
-    const pick = keys.find((k) => k === `${p.mediaId}:${preferred}` && usable(preferred)) ?? keys.find((k) => usable(k.slice(String(p.mediaId).length + 1)));
-    if (pick) {
-      extId = pick.slice(String(p.mediaId).length + 1);
-      itemId = s.mappings[pick].itemId;
+    const exts = [...new Set(Object.keys(s.mappings).filter((k) => k.startsWith(`${p.mediaId}:`)).map((k) => k.split(':')[1]))];
+    const order = [preferred, ...exts].filter((e): e is string => !!e && usable(e));
+    for (const e of order) {
+      const m = findMapping(s.mappings, p.mediaId, e) ?? findMapping(s.mappings, p.mediaId, e, s.settings.audio === 'dub' ? 'sub' : 'dub');
+      if (m) {
+        extId = e;
+        itemId = m.itemId;
+        break;
+      }
     }
   }
   if (!extId || !itemId) {
