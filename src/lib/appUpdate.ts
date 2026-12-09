@@ -64,20 +64,27 @@ export async function fetchLatest(feed: string, target = window.lumina.update.ta
     const rel = await window.lumina.update.fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
     if (!rel?.tag_name) throw new Error(rel?.message === 'Not Found' ? `No published release found in ${repo}.` : 'Unexpected answer from GitHub.');
     const assets: any[] = rel.assets ?? [];
-    // A latest.json attached to the release wins (it carries checksums for every platform).
+    const version = String(rel.tag_name).replace(/^v/i, '');
+    // GitHub's own list first: the file for this device, with the checksum GitHub computed when it was
+    // uploaded. Nothing hand-made can be missing or out of date there.
+    const pat = ASSET_PATTERNS[target];
+    const asset = pat ? assets.find((a) => pat.test(a.name) && a.state !== 'starter') : undefined;
+    const digest = typeof asset?.digest === 'string' && asset.digest.startsWith('sha256:') ? asset.digest.slice(7).toLowerCase() : undefined;
+    if (asset && digest) {
+      return { version, notes: String(rel.body ?? '').trim(), page: rel.html_url, url: asset.browser_download_url, sha256: digest, size: asset.size };
+    }
+    // Backup: the latest.json attached to the release (older releases, or no checksum from GitHub).
     const manifest = assets.find((a) => a.name === 'latest.json');
     if (manifest) {
       try {
-        return await fetchManifest(manifest.browser_download_url, target, rel.html_url);
+        const m = await fetchManifest(manifest.browser_download_url, target, rel.html_url);
+        if (m.url) return m;
       } catch {
-        /* fall back to matching asset names */
+        /* use what GitHub listed */
       }
     }
-    const pat = ASSET_PATTERNS[target];
-    const asset = pat ? assets.find((a) => pat.test(a.name)) : undefined;
-    const digest = typeof asset?.digest === 'string' && asset.digest.startsWith('sha256:') ? asset.digest.slice(7) : undefined;
     return {
-      version: String(rel.tag_name).replace(/^v/i, ''),
+      version,
       notes: String(rel.body ?? '').trim(),
       page: rel.html_url,
       url: asset?.browser_download_url,
@@ -163,6 +170,8 @@ export const reopenUpdate = () => set({ open: true });
 export async function installUpdate() {
   const u = state.update;
   if (!u) return;
+  // Already downloading or installing: a second click does nothing (two downloads garbled the file).
+  if (state.phase === 'downloading' || state.phase === 'installing') return;
   const api = window.lumina.update;
   if (!api.canInstall || !u.url) {
     if (u.page || u.url) void window.lumina.openExternal(u.page ?? u.url!);

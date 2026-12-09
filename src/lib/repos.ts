@@ -18,11 +18,31 @@ export async function refreshRepos(force = false) {
   try {
     data = await window.lumina.repos.fetch(getState().repos);
     lastKey = key;
+    void syncAdultMarks(data);
   } finally {
     loading = false;
     emit();
   }
   return data;
+}
+
+/**
+ * Installed extensions take their 18+ mark from the repository as it is now. Older Lumina versions read none
+ * from Mihon's index.pb repositories, so 18+ sources from those were treated as general ones.
+ */
+async function syncAdultMarks(repoData: RepoResult[] | null) {
+  const avail = availableMap(repoData);
+  const flags: Record<string, boolean> = {};
+  for (const e of Object.values(getState().installed)) {
+    const r = avail.get(e.id);
+    if (r && e.repo !== 'custom' && !!r.nsfw !== !!e.nsfw) flags[e.id] = !!r.nsfw;
+  }
+  if (!Object.keys(flags).length || !window.lumina.ext.setNsfw) return;
+  try {
+    setState('installed', await window.lumina.ext.setNsfw(flags), false);
+  } catch {
+    /* next refresh */
+  }
 }
 
 const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));

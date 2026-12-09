@@ -237,7 +237,8 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
     { value: 'search' as Mode, label: 'Search' },
   ].filter(Boolean) as { value: Mode; label: string }[];
   const marked = useMemo(() => markAdult(items, meta), [items, meta]);
-  const shown = marked.filter((i) => passesAdult(i.nsfw, showAdult, adultFilter));
+  // An 18+ source's own page has no General / 18+ switch, so a saved "General" choice mustn't empty it.
+  const shown = marked.filter((i) => passesAdult(i.nsfw, showAdult, meta.nsfw ? 'all' : adultFilter));
   const hiddenAdult = marked.length - shown.length;
 
   return (

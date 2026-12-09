@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { downloadUpdate } from './updateDownload';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -357,7 +358,10 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
       throw new Error(`${cfUrl.hostname}'s Cloudflare check wasn't passed a moment ago. Try again in a few minutes.`);
     let cookies: Electron.Cookie[];
     try {
-      cookies = await solveCloudflare(String(args.url), String(args.userAgent || ''));
+      // A pass you already earned is reused: if Lumina's browser still gets through with it, hand it back
+      // instead of throwing it away and asking you to tick the box again. (The bridge then makes the
+      // requests through this browser engine if Java alone is still turned away.)
+      cookies = (await stillPasses(String(args.url), String(args.userAgent || '') || BROWSER_UA)) ?? (await solveCloudflare(String(args.url), String(args.userAgent || '')));
       cfFailedAt.delete(cfUrl.origin);
     } catch (e) {
       if ((e as Error).message === CF_BLOCKED) {
@@ -383,6 +387,20 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
     });
   } catch (e: any) {
     send({ ok: false, error: e?.message ?? String(e) });
+  }
+}
+
+/** The saved Cloudflare pass for this URL, if Lumina's browser engine still gets through with it; else null. */
+async function stillPasses(url: string, userAgent: string): Promise<Electron.Cookie[] | null> {
+  const ses = cfSession();
+  if (!(await ses.cookies.get({ url, name: 'cf_clearance' }).catch(() => [])).length) return null;
+  try {
+    const r = await ses.fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(15_000) });
+    void r.body?.cancel().catch(() => {});
+    if (isCfChallenge(r)) return null;
+    return await ses.cookies.get({ url });
+  } catch {
+    return null;
   }
 }
 
@@ -523,8 +541,16 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
       autoHideMenuBar: true,
       title: `Checking ${host}…`,
       backgroundColor: '#09080f',
-      webPreferences: { session: ses, sandbox: true, contextIsolation: true },
+      skipTaskbar: true,
+      focusable: false,
+      // Chromium slows down and pauses hidden windows, and Cloudflare's automatic check then never finishes
+      // (it did in Aniyomi's WebView, which isn't throttled). So the window runs "visible" but fully
+      // transparent and click-through: the check runs at full speed and you don't see it.
+      webPreferences: { session: ses, sandbox: true, contextIsolation: true, backgroundThrottling: false },
     });
+    cf.setOpacity(0);
+    cf.setIgnoreMouseEvents(true);
+    cf.showInactive();
     cfOpen++;
     let finished = false;
     const finish = (err: Error | null, cookies?: Electron.Cookie[]) => {
@@ -541,6 +567,10 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
     const reveal = setTimeout(() => {
       if (cf.isDestroyed()) return;
       cf.setTitle(`${host}: confirm you're human, then this window closes by itself`);
+      cf.setIgnoreMouseEvents(false);
+      cf.setFocusable(true);
+      cf.setSkipTaskbar(false);
+      cf.setOpacity(1);
       cf.show();
       cf.focus();
     }, 8000);
@@ -1501,6 +1531,21 @@ function registerIpc() {
 
   ipcMain.handle('repos:fetch', (_e, urls: string[]) => Promise.all(urls.map(fetchRepo)));
 
+  ipcMain.handle('ext:setNsfw', (_e, flags: Record<string, boolean>) => {
+    const installed = { ...(store.installed ?? {}) };
+    let changed = false;
+    for (const [id, nsfw] of Object.entries(flags ?? {})) {
+      if (installed[id] && typeof nsfw === 'boolean' && installed[id].nsfw !== nsfw) {
+        installed[id] = { ...installed[id], nsfw };
+        changed = true;
+      }
+    }
+    if (changed) {
+      store.installed = installed;
+      saveStore();
+    }
+    return store.installed ?? {};
+  });
   ipcMain.handle('ext:install', async (_e, meta: ExtMeta) => {
     if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
     if (meta.apk) {
@@ -1771,36 +1816,20 @@ function registerIpc() {
     if (!r.ok && !json?.message) throw new Error(`Update source answered ${r.status}.`);
     return json;
   });
+  // One download at a time: a second request (a retry, or the automatic check) joins the running one instead
+  // of writing into the same file at once, which garbled it and locked the folder ("EBUSY").
+  let updateDl: { key: string; p: Promise<string> } | null = null;
   ipcMain.handle('update:download', async (e, url: string, sha256?: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Bad download link.');
-    const dir = path.join(app.getPath('temp'), 'lumina-update');
-    await fsp.rm(dir, { recursive: true, force: true });
-    await fsp.mkdir(dir, { recursive: true });
-    const name = decodeURIComponent(new URL(url).pathname.split('/').pop() || 'Lumina-update.exe').replace(/[^\w.-]/g, '_');
-    const file = path.join(dir, name);
-    const r = await net.fetch(url, { headers: { 'User-Agent': `Lumina/${app.getVersion()}` } });
-    if (!r.ok || !r.body) throw new Error(`Download failed (${r.status}).`);
-    const total = Number(r.headers.get('content-length')) || 0;
-    const hash = crypto.createHash('sha256');
-    let received = 0;
-    let last = 0;
-    const body = Readable.fromWeb(r.body as any);
-    body.on('data', (chunk: Buffer) => {
-      hash.update(chunk);
-      received += chunk.length;
-      if (Date.now() - last > 150) {
-        last = Date.now();
-        e.sender.send('update:progress', { received, total });
-      }
-    });
-    await pipeline(body, fs.createWriteStream(file));
-    e.sender.send('update:progress', { received, total: total || received });
-    const digest = hash.digest('hex');
-    if (sha256 && digest !== sha256.toLowerCase()) {
-      await fsp.rm(file, { force: true });
-      throw new Error('The downloaded update is damaged or was changed (checksum mismatch). Nothing was installed.');
+    const key = `${url}#${sha256 ?? ''}`;
+    if (updateDl?.key === key) return updateDl.p;
+    const p = downloadUpdate((ch, data) => e.sender.send(ch, data), url, sha256, path.join(app.getPath('temp'), 'lumina-update'), app.getVersion());
+    updateDl = { key, p };
+    try {
+      return await p;
+    } finally {
+      if (updateDl?.p === p) updateDl = null;
     }
-    return file;
   });
   ipcMain.handle('update:install', async (_e, file: string) => {
     const dir = path.join(app.getPath('temp'), 'lumina-update');

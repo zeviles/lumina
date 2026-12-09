@@ -368,6 +368,11 @@ export async function installAndroidBridge() {
         forgetExtCode(meta.id);
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
       },
+      setNsfw: async (flags) => {
+        const next = { ...getState().installed };
+        for (const [id, nsfw] of Object.entries(flags)) if (next[id]) next[id] = { ...next[id], nsfw };
+        return setInstalled(next);
+      },
       uninstall: async (id) => {
         if (getState().installed[id]?.apk) await apkOp({ op: 'uninstall', id }).catch(() => {});
         await Preferences.remove({ key: `extcode:${id}` });

@@ -48,6 +48,12 @@ export function installWebMock() {
     repos: { fetch: async () => [{ url: 'mock', name: 'Mock repo', extensions: exts }] },
     ext: {
       install: async (m: ExtMeta) => ((store.installed = { ...(store.installed as object), [m.id]: { ...m, installedAt: Date.now() } }), save(), store.installed),
+      setNsfw: async (flags: Record<string, boolean>) => {
+        const inst = store.installed as Record<string, ExtMeta>;
+        for (const [id, nsfw] of Object.entries(flags)) if (inst[id]) inst[id] = { ...inst[id], nsfw };
+        save();
+        return inst;
+      },
       uninstall: async (id: string) => {
         const n: any = { ...(store.installed as object) };
         delete n[id];

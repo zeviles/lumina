@@ -36,6 +36,8 @@ declare global {
       ext: {
         install(meta: ExtMeta): Promise<Record<string, ExtMeta>>;
         uninstall(id: string): Promise<Record<string, ExtMeta>>;
+        /** Corrects installed extensions' 18+ marks (from their repository). */
+        setNsfw(flags: Record<string, boolean>): Promise<Record<string, ExtMeta>>;
         /** Installs one extension from a link or local path: an Aniyomi .apk or a Lumina .js. */
         addFrom(source: string): Promise<{ installed: Record<string, ExtMeta>; meta: ExtMeta }>;
         /** Opens a file picker for an extension file. Resolves to its path, or '' if cancelled. */

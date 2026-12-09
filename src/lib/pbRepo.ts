@@ -26,6 +26,8 @@ export async function maybeGunzip(bytes: Uint8Array): Promise<Uint8Array> {
 export interface PbNode {
   strings: string[];
   children: PbNode[];
+  /** Number fields as [field, value]. */
+  ints: [number, number][];
 }
 
 const utf8 = new TextDecoder('utf-8', { fatal: true });
@@ -62,7 +64,7 @@ function asText(b: Uint8Array): string | null {
  */
 export function decodePb(b: Uint8Array, depth = 0, budget = { n: 0 }): PbNode | null {
   if (depth > 24) return null;
-  const node: PbNode = { strings: [], children: [] };
+  const node: PbNode = { strings: [], children: [], ints: [] };
   let p = 0;
   let fields = 0;
   while (p < b.length) {
@@ -77,6 +79,7 @@ export function decodePb(b: Uint8Array, depth = 0, budget = { n: 0 }): PbNode | 
     if (wire === 0) {
       const v = readVarint(b, p);
       if (!v) return null;
+      node.ints.push([field, v[0]]);
       p = v[1];
     } else if (wire === 1) {
       p += 8;
@@ -140,6 +143,8 @@ export interface PbExtInfo {
   pkg?: string;
   icon?: string;
   site?: string;
+  /** Marked 18+ by the repository. */
+  nsfw?: boolean;
 }
 
 const PKG_RE = /^[a-z][\w]*(?:\.[\w]+){3,}$/i;
@@ -153,6 +158,8 @@ function extInfoOf(leaf: PbNode, parents: Map<PbNode, PbNode>): PbExtInfo {
   const info: PbExtInfo = {};
   info.icon = own.find((s) => /^https?:\/\//i.test(s) && IMAGE_RE.test(s));
   info.pkg = own.find((s) => PKG_RE.test(s));
+  // Mihon's index.pb: field 7 of an extension entry is its content warning (1 safe, 2 suggestive, 3 18+).
+  if (info.pkg && n.ints.some(([f, v]) => f === 7 && v === 3)) info.nsfw = true;
   info.name = own.find((s) => s && s.length <= 60 && !/^https?:\/\//i.test(s) && !PKG_RE.test(s) && /\p{L}/u.test(s) && !/^v?\d+(\.\d+)+$/.test(s));
   for (const c of walk(n)) {
     if (c === n || c === leaf) continue;
@@ -275,6 +282,7 @@ export async function parsePbRepo(raw: Uint8Array, indexUrl: string, repoUrl: st
         const i = found.info?.[e.script];
         if (!i) continue;
         if (i.icon) e.icon = i.icon;
+        if (i.nsfw) e.nsfw = true;
         if (i.name) e.name = i.name.replace(/^(Aniyomi|Tachiyomi|Mihon):\s*/i, '');
         if (i.pkg) {
           const anime = i.pkg.includes('animeextension');

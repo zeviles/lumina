@@ -24,6 +24,7 @@ contextBridge.exposeInMainWorld('lumina', {
   ext: {
     install: (meta: unknown) => invoke('ext:install', meta),
     uninstall: (id: string) => invoke('ext:uninstall', id),
+    setNsfw: (flags: Record<string, boolean>) => invoke('ext:setNsfw', flags),
     addFrom: (source: string) => invoke('ext:addFrom', source),
     pickFile: () => invoke('ext:pickFile'),
     call: (id: string, method: string, args: unknown[], ctx: unknown) => invoke('ext:call', id, method, args, ctx),
