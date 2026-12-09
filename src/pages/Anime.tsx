@@ -84,7 +84,9 @@ export function AnimePage({ id }: { id: number }) {
     load();
   }, [load, id]);
 
-  if (error) return <ErrorBox error={error} onRetry={() => load(true)} />;
+  // AniList failing (offline, a title it won't show this account…) doesn't block the page when the title is already
+  // known from where you came from: its sources still work.
+  if (error && !media) return <ErrorBox error={/not found/i.test(error) ? "AniList couldn't load this title. Retry, or search for it on your sources." : error} onRetry={() => load(true)} />;
   if (!media) return <div className="center-fill"><Spinner /></div>;
   if (!visible(media))
     return (
@@ -695,7 +697,9 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const audio = useAppState((s) => s.settings.audio);
   const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
-  const [autoState, setAutoState] = useState<'idle' | 'searching' | 'failed'>('idle');
+  const [autoState, setAutoState] = useState<'idle' | 'searching' | 'elsewhere' | 'failed'>('idle');
+  /** Titles already looked for on the other sources (once each, so a source you pick yourself stays picked). */
+  const tried = useRef(new Set<number>());
   const [autoError, setAutoError] = useState('');
   const [autoRetry, setAutoRetry] = useState(0);
   const [suggest, setSuggest] = useState<ExtSearchItem[]>([]);
@@ -733,6 +737,40 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         if (hit) {
           saveMapping(hit);
           setAutoState('idle');
+          return;
+        }
+      }
+      // Not on this source: look on your other sources, and switch to the first that has it.
+      if (!tried.current.has(media.id)) {
+        tried.current.add(media.id);
+        setAutoState('elsewhere');
+        const s = getState();
+        const others = sources.filter((o) => o.id !== extId && healthOf(o.id) !== 'down').slice(0, 6);
+        const kindKey = kind === 'manga' ? 'manga' : 'anime';
+        // Already matched on another source: just use that.
+        const known = others.find((o) => findMapping(s.mappings, media.id, o.id, s.settings.audio, kindKey));
+        if (known) {
+          if (alive) setExtId(known.id);
+          return;
+        }
+        const found = await Promise.all(
+          others.map(async (o) => {
+            for (const q of searchQueries(media).slice(0, 2)) {
+              const r = await searchSource(o.id, q).catch(() => [] as ExtSearchItem[]);
+              const hit = autoMatch(r, media, getState().settings.audio);
+              if (hit) return { o, hit };
+            }
+            return null;
+          }),
+        );
+        if (!alive) return;
+        const first = found.find(Boolean);
+        if (first) {
+          const st2 = getState();
+          setState('mappings', { ...st2.mappings, [mappingKey(media.id, first.o.id, st2.settings.audio, kindKey)]: { extId: first.o.id, itemId: first.hit.id, title: first.hit.title } });
+          setState('preferredSource', { ...st2.preferredSource, [media.id]: first.o.id });
+          setAutoState('idle');
+          setExtId(first.o.id);
           return;
         }
       }
@@ -801,6 +839,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           </>
         ) : autoState === 'searching' ? (
           <span className="muted">Searching {installed[extId]?.name}…</span>
+        ) : autoState === 'elsewhere' ? (
+          <span className="muted">Not on {installed[extId]?.name}: looking on your other sources…</span>
         ) : (
           <span className="muted">
             {suggest.length ? 'Not sure which one this is. Is it one of these?' : `Couldn't match this title automatically.${autoError ? ` (${autoError})` : ''}`}

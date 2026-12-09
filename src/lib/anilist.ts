@@ -127,6 +127,8 @@ let pruned = false;
 
 export interface GqlOptions<T = unknown> {
   useCache?: boolean;
+  /** Ask without the login (titles the account hides). */
+  anon?: boolean;
   /** Goes ahead of other waiting requests (the page the user just opened). */
   priority?: boolean;
   /**
@@ -136,13 +138,13 @@ export interface GqlOptions<T = unknown> {
   onFresh?: (data: T) => void;
 }
 
-export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true, priority = false, onFresh }: GqlOptions<T> = {}): Promise<T> {
+export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true, priority = false, onFresh, anon = false }: GqlOptions<T> = {}): Promise<T> {
   const isMutation = /^\s*mutation\b/.test(query);
   // Logged in, AniList applies the account's own "18+ content" setting and silently drops every adult title,
   // whatever the query asks for. Searches that ask for 18+ (isAdult true, or null for "All") go out anonymously,
   // so they find everything; safe searches keep the login (for the list badges).
   const wantsAdult = !isMutation && 'isAdult' in variables && variables.isAdult !== false && !/\bViewer\b/.test(query);
-  const token = wantsAdult ? undefined : getState().auth?.token;
+  const token = wantsAdult || anon ? undefined : getState().auth?.token;
   const key = JSON.stringify([query, variables, !!token]);
   let hit = cache.get(key);
   // Answers are kept on this device (logged in too: logging in or out clears them), so pages open at once.
@@ -475,8 +477,28 @@ export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaD
     if (pend.length) m.mediaListEntry = applyPending(m.mediaListEntry ?? null, pend);
     return m;
   };
-  const data = await gql<{ Media: MediaDetail }>(q, { id }, { useCache: !fresh, priority: true, onFresh: onFresh && ((d) => onFresh(withPending(d.Media))) });
-  return withPending(data.Media);
+  const opts = { useCache: !fresh, priority: true, onFresh: onFresh && ((d: { Media: MediaDetail }) => onFresh(withPending(d.Media))) };
+  try {
+    const data = await gql<{ Media: MediaDetail }>(q, { id }, opts);
+    return withPending(data.Media);
+  } catch (e: any) {
+    // Logged in, AniList answers "Not Found" for 18+ titles when the account's own 18+ setting is off, even though
+    // Discover (which looks without the login) lists them. Open those without the login.
+    if (!/not found/i.test(String(e?.message ?? e))) throw e;
+    if (getState().auth?.token) {
+      const data = await gql<{ Media: MediaDetail }>(q, { id }, { ...opts, anon: true }).catch(() => null);
+      if (data?.Media) return withPending(data.Media);
+    }
+    // Last try: the same search Discover uses (a list query, without the login), which also lists 18+ titles.
+    const list = await gql<{ Page: { media: Media[] } }>(
+      `query ($id: Int, $isAdult: Boolean) { Page(perPage: 1) { media(id: $id, isAdult: $isAdult) { ${MEDIA_FIELDS} } } }`,
+      { id, isAdult: null },
+      { useCache: !fresh, priority: true, anon: true },
+    ).catch(() => null);
+    const m = list?.Page?.media?.[0];
+    if (!m) throw e;
+    return withPending({ ...m, relations: { edges: [] }, recommendations: { nodes: [] } } as unknown as MediaDetail);
+  }
 }
 
 /** Titles by AniList or MyAnimeList id, with the same filters as browse() (used by the fuzzy search). */
