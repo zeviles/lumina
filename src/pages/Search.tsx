@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { RowScroller } from '../components/Row';
 import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, visible, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { smartBrowse } from '../lib/smartSearch';
@@ -13,11 +14,17 @@ import { usePersisted } from '../lib/persist';
 import type { CatalogTitle } from '../lib/catalogs';
 
 const SORTS: [string, string][] = [
-  ['POPULARITY_DESC', 'Popularity'],
+  ['POPULARITY_DESC', 'Popular'],
   ['TRENDING_DESC', 'Trending'],
-  ['SCORE_DESC', 'Score'],
+  ['SCORE_DESC', 'Top rated'],
   ['START_DATE_DESC', 'Newest'],
-  ['FAVOURITES_DESC', 'Favourites'],
+  ['FAVOURITES_DESC', 'Most loved'],
+];
+const ORIGINS: [string, string][] = [
+  ['', 'All'],
+  ['JP', 'Manga'],
+  ['KR', 'Manhwa'],
+  ['CN', 'Manhua'],
 ];
 
 export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?: string; initialGenre?: string }) {
@@ -30,6 +37,8 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const [season, setSeason] = useState('');
   const [year, setYear] = useState('');
   const [status, setStatus] = useState('');
+  const [country, setCountry] = usePersisted<string>('discover.country', '');
+  const more = useRef<HTMLDivElement>(null);
   const [sort, setSort] = usePersisted<string>('discover.sort', 'POPULARITY_DESC');
   const [showFilters, setShowFilters] = useState(false);
   const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
@@ -58,6 +67,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       season,
       seasonYear: year ? Number(year) : undefined,
       status,
+      country: kind === 'manga' ? country : '',
       sort: q.trim() ? 'SEARCH_MATCH' : sort,
       adult,
       page: p,
@@ -81,11 +91,33 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     const t = setTimeout(() => run(1), q ? 450 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, genre, format, season, year, status, sort, adult, showAdult, kind]);
+  }, [q, genre, format, season, year, status, sort, adult, showAdult, kind, country]);
+
+  // Endless results: the next page loads as you near the bottom (no "Load more").
+  const next = useRef(() => {});
+  next.current = () => {
+    if (!loading && hasNext && !error) run(page + 1);
+  };
+  useEffect(() => {
+    const el = more.current;
+    if (!el) return;
+    const io = new IntersectionObserver((e) => e[0].isIntersecting && next.current(), { rootMargin: '900px 0px' });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  const reset = () => {
+    setGenre('');
+    setFormat('');
+    setSeason('');
+    setYear('');
+    setStatus('');
+    setCountry('');
+    setSort('POPULARITY_DESC');
+  };
 
   const years = Array.from({ length: 40 }, (_, i) => currentSeason().year + 1 - i);
   const genres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
-  const shown = results.filter(visible);
+  const shown = results.filter((m) => visible(m) && (kind !== 'manga' || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
 
   return (
     <div className="page">
@@ -100,12 +132,17 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       </div>
 
       {(() => {
-        const active = [genre, format, season, year, status].filter(Boolean).length + (sort !== 'POPULARITY_DESC' ? 1 : 0);
+        const active = [genre, format, season, year, status].filter(Boolean).length;
         return (
           <div className="discover-actions">
             <button className={cx('btn sm glass filters-toggle', showFilters && 'on')} onClick={() => setShowFilters((x) => !x)}>
               <ISliders size={14} /> Filters{active ? ` · ${active}` : ''}
             </button>
+            {active > 0 && (
+              <button className="btn sm glass" onClick={reset}>
+                Clear filters
+              </button>
+            )}
             {shown.length > 1 && (
               <button
                 className="btn sm glass"
@@ -118,24 +155,41 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
           </div>
         );
       })()}
+      <div className="quick-filters">
+        <Segmented<MediaKind>
+          size="sm"
+          value={kind}
+          onChange={(k) => {
+            setFormat('');
+            setSeason('');
+            setYear('');
+            updateSettings({ kind: k });
+          }}
+          options={[
+            { value: 'anime', label: 'Anime' },
+            { value: 'manga', label: 'Read' },
+          ]}
+        />
+        {kind === 'manga' && (
+          <div className="pill-group">
+            {ORIGINS.map(([k, v]) => (
+              <button key={k || 'all'} className={cx('pill', country === k && 'on')} onClick={() => setCountry(k)}>
+                {v}
+              </button>
+            ))}
+          </div>
+        )}
+        {!q.trim() && (
+          <div className="pill-group">
+            {SORTS.map(([k, v]) => (
+              <button key={k} className={cx('pill', sort === k && 'on')} onClick={() => setSort(k)}>
+                {v}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
       <div className={cx('filters glass', showFilters && 'open')}>
-        <label>
-          Type
-          <Segmented<MediaKind>
-            size="sm"
-            value={kind}
-            onChange={(k) => {
-              setFormat('');
-              setSeason('');
-              setYear('');
-              updateSettings({ kind: k });
-            }}
-            options={[
-              { value: 'anime', label: 'Anime' },
-              { value: 'manga', label: 'Manga' },
-            ]}
-          />
-        </label>
         <label>
           Genre
           <select value={genre} onChange={(e) => setGenre(e.target.value)}>
@@ -173,12 +227,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
             <option value="NOT_YET_RELEASED">Upcoming</option>
           </select>
         </label>
-        <label>
-          Sort
-          <select value={sort} onChange={(e) => setSort(e.target.value)} disabled={!!q.trim()}>
-            {SORTS.map(([k, v]) => <option key={k} value={k}>{v}</option>)}
-          </select>
-        </label>
+
         {showAdult && (
           <label>
             Content
@@ -200,15 +249,11 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       <div className="grid">
         {shown.map((m) => <AnimeCard key={m.id} media={m} />)}
       </div>
-      {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={18} />)}
+      {loading && !shown.length && <SkeletonCards count={18} />}
       {!loading && !shown.length && !error && <div className="center-pad muted">No results.</div>}
       {!loading && extras.length > 0 && <MoreTitles items={extras} />}
       {q.trim().length >= 2 && <SourceMatches query={q.trim()} kind={kind} />}
-      {!loading && hasNext && (
-        <div className="center-pad">
-          <button className="btn glass" onClick={() => run(page + 1)}>Load more</button>
-        </div>
-      )}
+      <div ref={more} className="load-sentinel">{loading && shown.length > 0 && <Spinner />}</div>
     </div>
   );
 }
@@ -268,11 +313,11 @@ function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
               More
             </button>
           </div>
-          <div className="row-scroll">
+          <RowScroller>
             {found[s.id]!.slice(0, 20).map((it) => (
               <SourceCard key={it.id} item={it} extId={s.id} />
             ))}
-          </div>
+          </RowScroller>
         </section>
       ))}
     </section>
@@ -288,7 +333,7 @@ function MoreTitles({ items }: { items: CatalogTitle[] }) {
           More titles <span className="muted small">from MyAnimeList and MangaDex</span>
         </h2>
       </div>
-      <div className="row-scroll">
+      <RowScroller>
         {items.map((t) => (
           <button key={t.key} className="card catalog-card" onClick={() => navigate({ name: 'source', extId: '*', q: t.title })} title={`Find “${t.title}” on your sources`}>
             <div className="card-img">
@@ -301,7 +346,7 @@ function MoreTitles({ items }: { items: CatalogTitle[] }) {
             </div>
           </button>
         ))}
-      </div>
+      </RowScroller>
     </section>
   );
 }

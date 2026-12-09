@@ -1,4 +1,5 @@
 import { aniClientId, getState, setState, type AniUser, type MediaKind, type PendingMutation, type TitleLang } from '../state';
+import { idbClear, idbGet, idbPrune, idbSet } from './idb';
 import { toast } from './toast';
 
 const API = 'https://graphql.anilist.co';
@@ -86,58 +87,136 @@ export class NetworkError extends Error {}
 /** Private, hidden list entries Lumina uses to sync repositories and extensions (see cloudSync.ts). Never shown. */
 export const SYNC_MEDIA_IDS = [207744, 207741, 208905];
 
+// ── Request pacing ──
+// AniList allows a burst of requests per minute and answers 429 after that. Requests go through one queue:
+// at most 3 at a time, paced by the limit AniList reports, so the app never hits the wall in the first place.
+// Answers are also kept on disk, so pages open instantly from the last answer and refresh quietly behind it.
+let remaining = 30;
+let resetAt = 0;
+let pausedUntil = 0;
+let active = 0;
+const waiting: (() => void)[] = [];
+const inflight = new Map<string, Promise<unknown>>();
+async function slot() {
+  if (active >= 3) await new Promise<void>((r) => waiting.push(r));
+  active++;
+  for (;;) {
+    const now = Date.now();
+    if (pausedUntil > now) {
+      await new Promise((r) => setTimeout(r, pausedUntil - now));
+      continue;
+    }
+    // Few requests left this minute: spread them out until the window resets.
+    if (remaining <= 4 && resetAt > now) {
+      await new Promise((r) => setTimeout(r, Math.min(2500, (resetAt - now) / Math.max(1, remaining))));
+      remaining = Math.max(remaining, 1);
+    }
+    return;
+  }
+}
+function release() {
+  active--;
+  waiting.shift()?.();
+}
+const FRESH_MS = 5 * 60_000;
+const KEEP_MS = 3 * 24 * 3600_000;
+let pruned = false;
+
 export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true } = {}): Promise<T> {
   const token = getState().auth?.token;
+  const isMutation = /^s*mutation/.test(query);
   const key = JSON.stringify([query, variables, !!token]);
-  const hit = cache.get(key);
-  if (useCache && hit && Date.now() - hit.at < 5 * 60_000) return hit.data as T;
+  let hit = cache.get(key);
+  // Viewer-specific answers (list entries) aren't kept on disk; public catalogue answers are.
+  const persist = !isMutation && !token;
+  if (!hit && useCache && persist) {
+    const d = await idbGet<{ at: number; data: unknown }>(key);
+    if (d && Date.now() - d.at < KEEP_MS) cache.set(key, (hit = d));
+    if (!pruned) {
+      pruned = true;
+      void idbPrune(KEEP_MS);
+    }
+  }
+  if (useCache && hit) {
+    if (Date.now() - hit.at < FRESH_MS) return hit.data as T;
+    // Stale: answer now, refresh in the background.
+    if (persist) {
+      void fetchGql<T>(query, variables, token, key, persist).catch(() => {});
+      return hit.data as T;
+    }
+  }
+  try {
+    return await fetchGql<T>(query, variables, token, key, persist);
+  } catch (e) {
+    if (hit && !(e instanceof AuthError)) return hit.data as T;
+    throw e;
+  }
+}
+class AuthError extends Error {}
 
-  // Unset filters are left out, not sent as null: AniList treats an explicit null for some arguments
-  // (format, season, status…) as "match nothing". Mutations keep nulls, which clear a field.
-  const sendable = /^\s*mutation\b/.test(query)
-    ? variables
-    : Object.fromEntries(Object.entries(variables).filter(([, v]) => v !== null && v !== undefined));
-  let res: Response;
-  for (let attempt = 0; ; attempt++) {
-    try {
-      res = await fetch(API, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ query, variables: sendable }),
-      });
-    } catch {
-      // Offline: serve stale data if we have it.
-      if (hit) return hit.data as T;
-      throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+function fetchGql<T>(query: string, variables: Record<string, unknown>, token: string | undefined, key: string, persist: boolean): Promise<T> {
+  const isMutation = /^s*mutation/.test(query);
+  if (!isMutation && inflight.has(key)) return inflight.get(key) as Promise<T>;
+  const p = (async () => {
+    // Unset filters are left out, not sent as null: AniList treats an explicit null for some arguments
+    // (format, season, status…) as "match nothing". Mutations keep nulls, which clear a field.
+    const sendable = isMutation ? variables : Object.fromEntries(Object.entries(variables).filter(([, v]) => v !== null && v !== undefined));
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      await slot();
+      try {
+        res = await fetch(API, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ query, variables: sendable }),
+        });
+      } catch {
+        throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+      } finally {
+        release();
+      }
+      const rem = Number(res.headers.get('x-ratelimit-remaining'));
+      if (Number.isFinite(rem) && res.headers.get('x-ratelimit-remaining') !== null) {
+        remaining = rem;
+        if (resetAt < Date.now()) resetAt = Date.now() + 60_000;
+      }
+      if (res.status !== 429) break;
+      // Rate limited anyway: hold the whole queue as long as AniList asks, then try again (up to 3 times).
+      const wait = Math.min(60, Number(res.headers.get('retry-after')) || 5);
+      pausedUntil = Date.now() + wait * 1000;
+      remaining = 30;
+      resetAt = pausedUntil + 60_000;
+      if (attempt >= 2) throw new Error('AniList is busy right now. Try again in a minute.');
     }
-    if (res.status !== 429) break;
-    // Rate limited: wait as long as AniList asks (up to 8 s) and try once more; else serve stale data.
-    const wait = Math.min(8, Number(res.headers.get('retry-after')) || 3);
-    if (attempt >= 1) {
-      if (hit) return hit.data as T;
-      throw new Error('AniList rate limit reached. Wait a minute and try again.');
+    const json = await res.json();
+    if (json.errors?.length) {
+      const msg = String(json.errors[0].message ?? 'AniList error');
+      if (res.status === 401 || /invalid token/i.test(msg)) {
+        setState('auth', null);
+        throw new AuthError('Your AniList session expired. Log in again from Settings.');
+      }
+      throw new Error(msg);
     }
-    await new Promise((r) => setTimeout(r, wait * 1000));
+    const entry = { at: Date.now(), data: json.data };
+    if (!isMutation) cache.set(key, entry);
+    if (persist) void idbSet(key, entry);
+    if (cache.size > 400) cache.delete(cache.keys().next().value!);
+    return json.data as T;
+  })();
+  if (!isMutation) {
+    inflight.set(key, p);
+    p.finally(() => inflight.delete(key)).catch(() => {});
   }
-  const json = await res.json();
-  if (json.errors?.length) {
-    const msg = String(json.errors[0].message ?? 'AniList error');
-    if (res.status === 401 || /invalid token/i.test(msg)) {
-      setState('auth', null);
-      throw new Error('Your AniList session expired. Log in again from Settings.');
-    }
-    throw new Error(msg);
-  }
-  cache.set(key, { at: Date.now(), data: json.data });
-  return json.data as T;
+  return p;
 }
 
 export function clearAniCache() {
   cache.clear();
+  void idbClear();
 }
 
 export function titleOf(m: Pick<Media, 'title'>, lang: TitleLang = getState().settings.titleLang): string {
@@ -260,14 +339,16 @@ export interface BrowseOptions {
   sort?: string;
   adult?: 'safe' | 'all' | 'only';
   page?: number;
+  /** Country of origin: JP (manga), KR (manhwa), CN (manhua), TW. */
+  country?: string;
 }
 
 export async function browse(o: BrowseOptions) {
   const type = kindToType(o.kind ?? 'anime');
-  const q = `query ($page: Int, $search: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $sort: [MediaSort], $isAdult: Boolean) {
-    Page(page: $page, perPage: 30) {
+  const q = `query ($page: Int, $search: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $sort: [MediaSort], $isAdult: Boolean, $country: CountryCode) {
+    Page(page: $page, perPage: ${o.search ? 30 : 42}) {
       pageInfo { hasNextPage }
-      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult) { ${MEDIA_FIELDS} }
+      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult, countryOfOrigin: $country) { ${MEDIA_FIELDS} }
     }
   }`;
   const data = await gql<{ Page: { pageInfo: { hasNextPage: boolean }; media: Media[] } }>(q, {
@@ -280,6 +361,7 @@ export async function browse(o: BrowseOptions) {
     status: o.status || null,
     sort: [o.sort || (o.search ? 'SEARCH_MATCH' : 'POPULARITY_DESC')],
     isAdult: adultFilter(o.adult),
+    country: o.country || null,
   });
   return data.Page;
 }
@@ -287,14 +369,15 @@ export async function browse(o: BrowseOptions) {
 /** browse() for the query as typed plus a second spelling of it, in one request (AniList limits requests per minute). */
 export async function browseWithAlt(o: BrowseOptions, alt: string) {
   const type = kindToType(o.kind ?? 'anime');
-  const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult`;
-  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean) {
+  const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult, countryOfOrigin: $country`;
+  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode) {
     main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${MEDIA_FIELDS} } }
     alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }
   }`;
   const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt: { media: Media[] } }>(q, {
     search: o.search || null,
     alt,
+    country: o.country || null,
     genre: o.genre || null,
     format: o.format || null,
     season: o.season || null,

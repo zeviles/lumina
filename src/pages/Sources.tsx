@@ -1,5 +1,6 @@
 // Mihon-style source browsing: pick a source, browse its Popular / Latest / Search, open a title.
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { RowScroller } from '../components/Row';
 import {
   cacheKeys,
   clearSourceDown,
@@ -386,11 +387,11 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
                 </button>
               </div>
             ) : items.length ? (
-              <div className="row-scroll">
+              <RowScroller>
                 {items.map((it) => (
                   <SourceCard key={it.id} item={it} extId={s.id} />
                 ))}
-              </div>
+              </RowScroller>
             ) : (
               <div className="muted small pad">No results.</div>
             )}

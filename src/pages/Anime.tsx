@@ -27,7 +27,8 @@ import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, type MediaKind } from '../state';
 import type { ExtSearchItem } from '../types';
-import { AnimeCard, TrailerFrame } from '../components/AnimeCard';
+import { AnimeCard } from '../components/AnimeCard';
+import { TrailerPlayer } from '../components/TrailerPlayer';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Spinner, usePageKind } from '../components/ui';
@@ -185,7 +186,7 @@ export function AnimePage({ id }: { id: number }) {
       {showTrailer && yt && (
         <Modal title="Trailer" onClose={() => setShowTrailer(false)} wide>
           <div className="trailer-frame">
-            <TrailerFrame id={yt} cover={media.bannerImage ?? media.coverImage.extraLarge ?? undefined} />
+            <TrailerPlayer id={yt} cover={media.bannerImage ?? media.coverImage.extraLarge ?? undefined} />
           </div>
         </Modal>
       )}

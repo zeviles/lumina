@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
+import { cx } from '../lib/util';
+import { BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
+import { UI_FONTS } from '../lib/uiFonts';
 import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
@@ -541,6 +544,7 @@ function Appearance() {
   return (
     <section className="glass card-section">
       <h2>Appearance</h2>
+      <ThemePicker />
       <SettingRow title="Pure black (OLED) mode" desc="Turns off transparency and blur for true black backgrounds and longer battery life.">
         <Toggle checked={s.oled} onChange={(v) => updateSettings({ oled: v })} />
       </SettingRow>
@@ -850,5 +854,78 @@ function SubtitleSettings() {
         </button>
       </SettingRow>
     </section>
+  );
+}
+
+function ThemePicker() {
+  const s = useAppState((st) => st.settings);
+  const cur = s.theme ?? 'lumina';
+  const custom = { ...DEFAULT_CUSTOM, ...s.customTheme };
+  const pick = (id: string) => {
+    if (id === 'custom') return updateSettings({ theme: 'custom', accentHue: hueOf(custom.c[0]) });
+    const t = themeById(id);
+    updateSettings({ theme: id, accentHue: t.hue, accentSat: t.sat });
+  };
+  const setColor = (i: number, v: string) => {
+    const c = [...custom.c] as typeof custom.c;
+    if (i < 4) c[i] = v;
+    const next = { c, base: i === 4 ? v : custom.base };
+    updateSettings({ theme: 'custom', customTheme: next, ...(i === 0 ? { accentHue: hueOf(v) } : {}) });
+  };
+  return (
+    <>
+      <div className="setting-row col">
+        <div className="setting-title">Theme</div>
+        <div className="muted small">Sets the accent colour and the background gradient together. Fine-tune the accent below.</div>
+        <div className="theme-grid">
+          {THEMES.map((t) => (
+            <button key={t.id} className={cx('theme-swatch', cur === t.id && 'on')} style={{ background: themePreview(t.c, t.base) }} onClick={() => pick(t.id)}>
+              <span className="dot" style={{ background: `hsl(${t.hue} ${t.sat}% 60%)` }} />
+              {t.name}
+            </button>
+          ))}
+          <button className={cx('theme-swatch', cur === 'custom' && 'on')} style={{ background: themePreview(custom.c, custom.base) }} onClick={() => pick('custom')}>
+            Custom
+          </button>
+        </div>
+        {cur === 'custom' && (
+          <div className="custom-colors">
+            {custom.c.map((c, i) => (
+              <label key={i}>
+                <input type="color" value={c} onChange={(e) => setColor(i, e.target.value)} />
+                {['Glow 1', 'Glow 2', 'Glow 3', 'Glow 4'][i]}
+              </label>
+            ))}
+            <label>
+              <input type="color" value={custom.base} onChange={(e) => setColor(4, e.target.value)} />
+              Base
+            </label>
+          </div>
+        )}
+      </div>
+      <SettingRow title="Background style">
+        <Segmented size="sm" value={s.bgStyle ?? 'mesh'} options={BG_STYLES.map((b) => ({ value: b.id, label: b.name }))} onChange={(v) => updateSettings({ bgStyle: v })} />
+      </SettingRow>
+      {(s.bgStyle ?? 'mesh') !== 'plain' && (s.bgStyle ?? 'mesh') !== 'still' && (
+        <SettingRow title="Animate the background" desc="Turn off to save battery.">
+          <Toggle checked={s.bgMotion !== false} onChange={(v) => updateSettings({ bgMotion: v })} />
+        </SettingRow>
+      )}
+      <SettingRow title="Interface size" desc="Makes all text and controls larger or smaller.">
+        <div className="range-wrap">
+          <input type="range" min={0.85} max={1.2} step={0.05} value={s.uiScale ?? 1} onChange={(e) => updateSettings({ uiScale: Number(e.target.value) })} />
+          <span>{Math.round((s.uiScale ?? 1) * 100)}%</span>
+        </div>
+      </SettingRow>
+      <SettingRow title="Interface font">
+        <div className="chip-row">
+          {UI_FONTS.map((f) => (
+            <button key={f.id} className={cx('btn sm glass', (s.uiFont ?? 'system') === f.id && 'on')} style={{ fontFamily: f.css }} onClick={() => updateSettings({ uiFont: f.id })}>
+              {f.name}
+            </button>
+          ))}
+        </div>
+      </SettingRow>
+    </>
   );
 }

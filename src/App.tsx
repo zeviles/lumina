@@ -1,4 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
+import { UI_FONTS } from './lib/uiFonts';
 import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
@@ -81,7 +83,19 @@ function useAppearance() {
     r.setProperty('--blur-px', `${s.blurRadius}px`);
     document.documentElement.classList.toggle('oled', s.oled);
     document.documentElement.classList.toggle('window-effect', !s.oled && (window.lumina.windowEffect ?? 'none') !== 'none');
-  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled]);
+    // Theme backdrop colours and style.
+    const t = s.theme === 'custom' ? { ...DEFAULT_CUSTOM, ...s.customTheme } : themeById(s.theme);
+    t.c.forEach((c, i) => r.setProperty(`--t${i + 1}`, c));
+    r.setProperty('--bg', s.oled ? '#000' : t.base);
+    r.setProperty('--bg-2', s.oled ? '#000' : t.base);
+    const html = document.documentElement;
+    for (const b of BG_STYLES) html.classList.toggle(`bg-${b.id}`, (s.bgStyle ?? 'mesh') === b.id);
+    html.classList.toggle('bg-still-motion', s.bgMotion === false);
+    // Interface text size and font.
+    r.setProperty('--ui-scale', String(s.uiScale ?? 1));
+    const font = UI_FONTS.find((x) => x.id === s.uiFont) ?? UI_FONTS[0];
+    r.setProperty('--ui-font', font.css);
+  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, s.uiFont]);
 }
 
 /** Background jobs: send queued AniList changes, check repos and library for updates. */
@@ -403,6 +417,8 @@ function Backdrop() {
       <span className="blob b1" />
       <span className="blob b2" />
       <span className="blob b3" />
+      <span className="blob b4" />
+      <span className="waves" />
       <span className="grain" />
     </div>
   );

@@ -223,7 +223,7 @@ export function Extensions() {
           onChange={setTab}
           options={[
             { value: 'installed', label: `Installed · ${Object.keys(installed).length}` },
-            { value: 'available', label: 'Get more' },
+            { value: 'available', label: 'Extensions' },
             { value: 'repos', label: `Repos · ${repos.length}` },
           ]}
         />

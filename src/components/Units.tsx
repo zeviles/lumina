@@ -291,7 +291,7 @@ export function ChapterList({ t }: { t: UnitTarget }) {
   const dlTasks = useDownloadTasks();
   const [desc, setDesc] = useState(true);
   const [find, setFind] = useState('');
-  const [showAll, setShowAll] = useState(false);
+  const [chPage, setChPage] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -358,8 +358,17 @@ export function ChapterList({ t }: { t: UnitTarget }) {
         .filter((c) => String(c.number).startsWith(qNum) || (named(c) && c.title!.toLowerCase().includes(q)))
         .sort((a, b) => Number(String(b.number) === qNum) - Number(String(a.number) === qNum))
     : ordered;
-  const LIMIT = 100;
-  const shown = showAll || q ? matching : matching.slice(0, LIMIT);
+  // Crunchyroll-style pages of 50, picked with arrows or the range menu. Opens on the page with the next chapter.
+  const PER = 50;
+  const pages = Math.max(1, Math.ceil(matching.length / PER));
+  const nextPos = nextIdx >= 0 ? matching.indexOf(chapters[nextIdx]) : -1;
+  const curPage = q ? 0 : Math.min(pages - 1, chPage ?? (nextPos >= 0 ? Math.floor(nextPos / PER) : 0));
+  const shown = q ? matching : matching.slice(curPage * PER, curPage * PER + PER);
+  const rangeLabel = (p: number) => {
+    const a = matching[p * PER];
+    const b = matching[Math.min(matching.length, p * PER + PER) - 1];
+    return a && b ? `Ch. ${a.number} – ${b.number}` : '';
+  };
   const realGroup = (g?: string) => (g && !/^(unknown|none|n\/a)$/i.test(g.trim()) ? g : '');
   return (
     <>
@@ -386,7 +395,27 @@ export function ChapterList({ t }: { t: UnitTarget }) {
           <IDownload size={14} /> All
         </button>
       </div>
-      <div className="ch-list">
+      {!q && pages > 1 && (
+        <div className="ch-pager">
+          <button className="ch-page-arrow" disabled={curPage === 0} onClick={() => setChPage(curPage - 1)} aria-label="Previous chapters">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          </button>
+          <select value={curPage} onChange={(e) => setChPage(Number(e.target.value))} aria-label="Chapter range">
+            {Array.from({ length: pages }, (_, p) => (
+              <option key={p} value={p}>
+                {rangeLabel(p)}
+              </option>
+            ))}
+          </select>
+          <span className="muted small">
+            {curPage + 1} / {pages}
+          </span>
+          <button className="ch-page-arrow" disabled={curPage >= pages - 1} onClick={() => setChPage(curPage + 1)} aria-label="Next chapters">
+            <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden><path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" /></svg>
+          </button>
+        </div>
+      )}
+      <div className="ch-list ch-grid">
         {shown.map((ch) => {
           const i = chapters.indexOf(ch);
           const isRead = ch.number <= t.progress;
@@ -420,11 +449,7 @@ export function ChapterList({ t }: { t: UnitTarget }) {
           );
         })}
         {!shown.length && <div className="center-pad muted">No chapter matches “{find}”.</div>}
-        {!q && !showAll && matching.length > LIMIT && (
-          <button className="btn sm glass ch-more" onClick={() => setShowAll(true)}>
-            Show all {matching.length} chapters
-          </button>
-        )}
+
       </div>
     </>
   );

@@ -78,6 +78,14 @@ export interface Settings {
   subLook?: import('./lib/subStyle').SubLook;
   /** Background box opacity (0 – 0.9) for the Box look. */
   subBg?: number;
+  /** Theme id from lib/themes, or 'custom'. */
+  theme?: string;
+  bgStyle?: 'mesh' | 'aurora' | 'waves' | 'still' | 'plain';
+  bgMotion?: boolean;
+  customTheme?: { c: [string, string, string, string]; base: string };
+  /** Interface text size, 0.85 – 1.2. */
+  uiScale?: number;
+  uiFont?: string;
   autoSkipIntro: boolean;
   scrubPreview: boolean;
 

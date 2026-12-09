@@ -16,7 +16,38 @@ import {
 import { toast } from '../lib/toast';
 import { Spinner, Toggle } from './ui';
 
-const LABELS = ['PC', 'Laptop', 'Tablet', 'Phone', 'iPad', 'TV'];
+const LABELS = ['PC', 'Laptop', 'Tablet', 'Phone', 'iPad', 'TV', 'Work PC', 'Steam Deck'];
+
+/** A small picture for a device, guessed from its name. */
+function deviceIcon(name: string) {
+  const n = name.toLowerCase();
+  if (/phone|pixel|galaxy|android|mobile/.test(n)) return '📱';
+  if (/ipad|tablet|tab\b|kindle/.test(n)) return '📲';
+  if (/laptop|macbook|notebook/.test(n)) return '💻';
+  if (/tv|shield|fire ?stick|chromecast/.test(n)) return '📺';
+  if (/deck|switch|console|xbox|ps\d/.test(n)) return '🎮';
+  return '🖥️';
+}
+
+/** Your own nicknames for linked devices (kept on this device only). */
+const NICK_KEY = 'lumina.deviceNicks.v1';
+function useNicknames() {
+  const [nicks, setNicks] = useState<Record<string, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(NICK_KEY) || '{}');
+    } catch {
+      return {};
+    }
+  });
+  const set = (id: string, v: string) => {
+    const next = { ...nicks };
+    if (v.trim()) next[id] = v.trim().slice(0, 30);
+    else delete next[id];
+    localStorage.setItem(NICK_KEY, JSON.stringify(next));
+    setNicks(next);
+  };
+  return [nicks, set] as const;
+}
 
 const ago = (t?: number) => {
   if (!t) return 'not yet';
@@ -32,6 +63,14 @@ export function DeviceSync() {
   const [code, setCode] = useState('');
   const [name, setName] = useState(d.name);
   useEffect(() => setName(d.name), [d.name]);
+  const [nicks, setNick] = useNicknames();
+  const [editing, setEditing] = useState('');
+  const saveName = (v = name) => {
+    const n = v.trim();
+    if (!n || n === d.name) return;
+    renameThisDevice(n);
+    toast(`This device is now called “${n.slice(0, 30)}”`, 'success');
+  };
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(formatCode(d.code));
@@ -59,22 +98,42 @@ export function DeviceSync() {
         <>
           <div className="device-me">
             <div className="device-me-col">
-              <b>This device</b>
+              <b>This device's name</b>
+              <span className="muted small">Type any name you like, e.g. “Bedroom TV” or “Sam's phone”. Other devices see it.</span>
               <form
-                className="inline-form"
+                className="inline-form device-name"
                 onSubmit={(e) => {
                   e.preventDefault();
-                  renameThisDevice(name);
-                  toast(`This device is now called ${name.trim()}`, 'success');
+                  saveName();
+                  (document.activeElement as HTMLElement | null)?.blur();
                 }}
               >
-                <input className="input glass" value={name} maxLength={30} onChange={(e) => setName(e.target.value)} aria-label="This device's name" />
-                {name.trim() !== d.name && name.trim() && <button className="btn sm glass">Save</button>}
+                <span className="device-icon" aria-hidden>{deviceIcon(name || d.name)}</span>
+                <input
+                  className="input glass"
+                  value={name}
+                  maxLength={30}
+                  placeholder="Name this device"
+                  onChange={(e) => setName(e.target.value)}
+                  onBlur={() => saveName()}
+                  aria-label="This device's name"
+                  enterKeyHint="done"
+                />
+                {name.trim() !== d.name && name.trim() && <button className="btn sm primary">Save</button>}
               </form>
               <div className="chip-row">
+                <span className="muted small">Quick picks:</span>
                 {LABELS.map((l) => (
-                  <button key={l} className={d.name === l ? 'label-chip on' : 'label-chip'} onClick={() => renameThisDevice(l)}>
-                    {l}
+                  <button
+                    key={l}
+                    type="button"
+                    className={d.name === l ? 'label-chip on' : 'label-chip'}
+                    onClick={() => {
+                      setName(l);
+                      saveName(l);
+                    }}
+                  >
+                    {deviceIcon(l)} {l}
                   </button>
                 ))}
               </div>
@@ -138,13 +197,32 @@ export function DeviceSync() {
             {!d.peers.length && <p className="muted small">None yet.</p>}
             {d.peers.map((p) => (
               <div key={p.id} className="device-row">
-                <span className={p.online ? 'live-dot on' : 'live-dot'} />
+                <span className="device-icon" aria-hidden>{deviceIcon(nicks[p.id] || p.name)}</span>
                 <div className="device-row-body">
-                  <b>{p.name}</b>
+                  {editing === p.id ? (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const v = (new FormData(e.currentTarget).get('nick') as string) ?? '';
+                        setNick(p.id, v === p.name ? '' : v);
+                        setEditing('');
+                      }}
+                    >
+                      <input name="nick" className="input glass sm" defaultValue={nicks[p.id] || p.name} autoFocus maxLength={30} onBlur={(e) => e.currentTarget.form?.requestSubmit()} />
+                    </form>
+                  ) : (
+                    <b className="device-name-text" onClick={() => setEditing(p.id)} title="Rename">
+                      {nicks[p.id] || p.name}
+                      {nicks[p.id] && nicks[p.id] !== p.name && <span className="muted small"> ({p.name})</span>}
+                    </b>
+                  )}
                   <span className="muted small">
-                    {p.online ? 'Online' : `Last seen ${ago(p.seen)}`} · synced {ago(p.synced)}
+                    <span className={p.online ? 'live-dot on' : 'live-dot'} /> {p.online ? 'Online' : `Last seen ${ago(p.seen)}`} · synced {ago(p.synced)}
                   </span>
                 </div>
+                <button className="btn sm ghost" onClick={() => setEditing(editing === p.id ? '' : p.id)} title="Give this device your own name">
+                  Rename
+                </button>
                 <button className="btn sm ghost" onClick={() => removeDevice(p.id)} title="Stop syncing with this device">
                   Remove
                 </button>
