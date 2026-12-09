@@ -120,11 +120,17 @@ function release() {
 }
 const FRESH_MS = 5 * 60_000;
 const KEEP_MS = 3 * 24 * 3600_000;
+/** A saved answer this old is still shown at once (and refreshed behind it); older ones wait for AniList. */
+const STALE_OK_MS = 30 * 60_000;
 let pruned = false;
 
 export async function gql<T>(query: string, variables: Record<string, unknown> = {}, { useCache = true } = {}): Promise<T> {
-  const token = getState().auth?.token;
-  const isMutation = /^s*mutation/.test(query);
+  const isMutation = /^\s*mutation\b/.test(query);
+  // Logged in, AniList applies the account's own "18+ content" setting and silently drops every adult title,
+  // whatever the query asks for. Searches that ask for 18+ (isAdult true, or null for "All") go out anonymously,
+  // so they find everything; safe searches keep the login (for the list badges).
+  const wantsAdult = !isMutation && 'isAdult' in variables && variables.isAdult !== false && !/\bViewer\b/.test(query);
+  const token = wantsAdult ? undefined : getState().auth?.token;
   const key = JSON.stringify([query, variables, !!token]);
   let hit = cache.get(key);
   // Viewer-specific answers (list entries) aren't kept on disk; public catalogue answers are.
@@ -140,7 +146,8 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
   if (useCache && hit) {
     if (Date.now() - hit.at < FRESH_MS) return hit.data as T;
     // Stale: answer now, refresh in the background.
-    if (persist) {
+    // Up to 30 minutes old, so new titles reach Discover quickly; older answers are fetched again first.
+    if (persist && Date.now() - hit.at < STALE_OK_MS) {
       void fetchGql<T>(query, variables, token, key, persist).catch(() => {});
       return hit.data as T;
     }
@@ -155,7 +162,7 @@ export async function gql<T>(query: string, variables: Record<string, unknown> =
 class AuthError extends Error {}
 
 function fetchGql<T>(query: string, variables: Record<string, unknown>, token: string | undefined, key: string, persist: boolean): Promise<T> {
-  const isMutation = /^s*mutation/.test(query);
+  const isMutation = /^\s*mutation\b/.test(query);
   if (!isMutation && inflight.has(key)) return inflight.get(key) as Promise<T>;
   const p = (async () => {
     // Unset filters are left out, not sent as null: AniList treats an explicit null for some arguments

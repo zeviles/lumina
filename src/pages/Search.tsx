@@ -18,6 +18,7 @@ const SORTS: [string, string][] = [
   ['TRENDING_DESC', 'Trending'],
   ['SCORE_DESC', 'Top rated'],
   ['START_DATE_DESC', 'Newest'],
+  ['ID_DESC', 'Just added'],
   ['FAVOURITES_DESC', 'Most loved'],
 ];
 const ORIGINS: [string, string][] = [
@@ -105,6 +106,18 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     io.observe(el);
     return () => io.disconnect();
   }, []);
+  // The observer only fires when the marker moves into view. If a page added nothing visible (all hidden by
+  // your blocked tags or the 18+ setting), the marker never moves: keep loading until the screen is filled or
+  // AniList has no more, so every title in the catalogue can be reached.
+  useEffect(() => {
+    if (loading || !hasNext || error) return;
+    const el = more.current;
+    if (!el) return;
+    const t = setTimeout(() => {
+      if (el.getBoundingClientRect().top < window.innerHeight + 900) next.current();
+    }, 150);
+    return () => clearTimeout(t);
+  }, [loading, hasNext, error, results]);
   const reset = () => {
     setGenre('');
     setFormat('');
@@ -251,7 +264,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         {shown.map((m) => <AnimeCard key={m.id} media={m} />)}
       </div>
       {loading && !shown.length && <SkeletonCards count={18} />}
-      {!loading && !shown.length && !error && <div className="center-pad muted">No results.</div>}
+      {!loading && !hasNext && !shown.length && !error && <div className="center-pad muted">No results.</div>}
       {!loading && extras.length > 0 && <MoreTitles items={extras} />}
       {q.trim().length >= 2 &&
         (filtersOn ? (
