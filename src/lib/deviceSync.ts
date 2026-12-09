@@ -10,6 +10,7 @@ import { useSyncExternalStore } from 'react';
 import { getState, setState, type AppState, type Settings } from '../state';
 import type { ExtMeta } from '../types';
 import { RTC_CONFIG } from './party';
+import { addPeer, deviceName, ensureLink, joinGroup, myDeviceId } from './liveSync';
 
 const ROOM_PREFIX = 'lumina-ds-';
 const TIMEOUT_MS = 5 * 60_000;
@@ -212,7 +213,12 @@ export async function hostDeviceSync(withSettings: boolean) {
       try {
         const mine = payload(withSettings);
         const merged = merge(mine, msg.p);
-        await conn.send(await seal({ t: 'merged', m: merged, settings: mine.settings, device: mine.device }));
+        // Stay linked: from now on the two keep progress in step by themselves whenever both are open.
+        const link = ensureLink();
+        const peers = { ...link.peers };
+        if (typeof msg.me === 'string') addPeer(msg.me, String(msg.name || 'Device').slice(0, 30));
+        const live = { g: link.g, k: link.k, me: link.me, name: deviceName(), peers };
+        await conn.send(await seal({ t: 'merged', m: merged, settings: mine.settings, device: mine.device, live }));
         const added = await apply(merged);
         set({ phase: 'done', code: '', message: summary(added, msg.p.device) });
         setTimeout(close, 1500);
@@ -240,13 +246,16 @@ export async function joinDeviceSync(code: string) {
       set({ phase: 'syncing', message: 'Connected. Syncing…' });
       clearTimeout(timer);
       timer = window.setTimeout(() => fail('The sync took too long. Try again.'), TIMEOUT_MS);
-      await conn.send(await seal({ t: 'hello', p: payload(false) }));
+      await conn.send(await seal({ t: 'hello', p: payload(false), me: myDeviceId(), name: deviceName() }));
     });
     conn.on('data', async (raw) => {
       const msg = await unseal(raw);
       if (!msg || msg.t !== 'merged') return fail("The other device's data couldn't be read (wrong code?).");
       try {
         const added = await apply(msg.m, msg.settings);
+        const lv = msg.live;
+        if (lv && typeof lv.g === 'string' && typeof lv.k === 'string' && typeof lv.me === 'string')
+          joinGroup(lv.g, lv.k, lv.me, String(lv.name || 'Device').slice(0, 30), lv.peers ?? {}, myDeviceId());
         set({ phase: 'done', code: '', message: summary(added, msg.device) });
         setTimeout(close, 1500);
       } catch (e: any) {

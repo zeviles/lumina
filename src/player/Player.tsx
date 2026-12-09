@@ -6,6 +6,7 @@ import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searc
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx, formatTime } from '../lib/util';
+import { SubLines } from './SubLines';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
@@ -732,6 +733,16 @@ export function Player(props: PlayerProps) {
         if (swapRef.current) return { pos: swapTarget(el.playbackRate), paused: swapRef.current.paused, rate: el.playbackRate };
         return { pos: el.currentTime, paused: el.paused, rate: el.playbackRate };
       },
+      ready: () => {
+        const el = videoRef.current;
+        if (!el || swapRef.current || !(el.duration > 0)) return false;
+        // HAVE_FUTURE_DATA, plus a few seconds buffered ahead of the playhead.
+        if (el.readyState < 3) return false;
+        for (let i = 0; i < el.buffered.length; i++) {
+          if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= Math.min(el.duration, el.currentTime + 4)) return true;
+        }
+        return el.readyState >= 4;
+      },
       apply: ({ pos, paused, rate }) => {
         const el = videoRef.current;
         if (!el) return;
@@ -1155,7 +1166,7 @@ export function Player(props: PlayerProps) {
         </div>
       )}
 
-      {cueText && activeSub >= 0 && <div className={cx('subs-overlay', (showControls || !playing) && 'lift')}>{cueText}</div>}
+      {activeSub >= 0 && <SubLines text={cueText} lift={showControls || !playing} />}
       {gesture && (
         <div className="gesture-hud glass strong">
           {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}

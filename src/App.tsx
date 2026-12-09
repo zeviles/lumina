@@ -37,6 +37,7 @@ import { KindToggle } from './components/ui';
 import { warmExtensions } from './lib/extensions';
 import { retryFailed } from './lib/downloads';
 import { startCloudSync } from './lib/cloudSync';
+import { startLiveSync } from './lib/liveSync';
 import {
   IBack,
   IBell,
@@ -94,6 +95,7 @@ function useBackgroundJobs() {
       void retryFailed(undefined, true).then((r) => r.ok && toast(`Back online: resuming ${r.ok} download${r.ok > 1 ? 's' : ''}`, 'success'));
     window.addEventListener('online', resumeDownloads);
     const stopCloud = startCloudSync();
+    const stopLive = startLiveSync();
     const syncTimer = setInterval(flush, 5 * 60_000);
     // Keep extensions current: now, then every 6 hours while the app is open.
     const updateExts = () =>
@@ -118,6 +120,7 @@ function useBackgroundJobs() {
     return () => {
       stopAppUpdates();
       stopCloud();
+      stopLive();
       window.removeEventListener('online', resumeDownloads);
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);

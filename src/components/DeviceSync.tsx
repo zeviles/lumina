@@ -2,10 +2,12 @@
 import { useState } from 'react';
 import { cancelDeviceSync, hostDeviceSync, joinDeviceSync, useDeviceSync } from '../lib/deviceSync';
 import { toast } from '../lib/toast';
+import { unlinkDevices, useLiveSync } from '../lib/liveSync';
 import { Spinner, Toggle } from './ui';
 
 export function DeviceSync() {
   const st = useDeviceSync();
+  const live = useLiveSync();
   const [code, setCode] = useState('');
   const [withSettings, setWithSettings] = useState(true);
   const busy = st.phase === 'waiting' || st.phase === 'connecting' || st.phase === 'syncing';
@@ -26,6 +28,29 @@ export function DeviceSync() {
         to set up: the devices connect directly, end-to-end encrypted with a key that's only in the code. Downloaded files
         stay on each device. Keep Lumina open on both until it finishes.
       </p>
+      <p className="muted small">
+        Paired devices stay linked: whenever two of them are open, they keep your progress in episodes and chapters in
+        step by themselves, every 30 seconds, still straight from one to the other.
+      </p>
+      {live.linked > 0 && (
+        <div className="live-sync row-center small">
+          <span className={live.online.length ? 'live-dot on' : 'live-dot'} />
+          <span>
+            Live sync with {live.linked} device{live.linked > 1 ? 's' : ''}
+            {live.online.length ? `: ${live.online.join(', ')} connected now` : ': none open right now'}
+            {live.last ? ` · last update ${new Date(live.last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+          </span>
+          <button
+            className="btn sm ghost"
+            onClick={() => {
+              unlinkDevices();
+              toast('This device is no longer linked', 'success');
+            }}
+          >
+            Unlink
+          </button>
+        </div>
+      )}
       {st.phase === 'waiting' ? (
         <div className="device-code">
           <code className="pair-code">{st.code}</code>

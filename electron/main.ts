@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -12,6 +12,7 @@ import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, R
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { isPbUrl } from '../src/lib/pbRepo';
 import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
+import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
 protocol.registerSchemesAsPrivileged([
@@ -1070,6 +1071,13 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     const root = path.resolve(dlDir());
     const p = path.resolve(root, decodeURIComponent(u.pathname).replace(/^\/+/, ''));
     if (!p.startsWith(root + path.sep)) return new Response('Forbidden', { status: 403 });
+    // A page inside a chapter book: <id>/chapter.cbz/p0001.jpg
+    const inBook = /^(.*\.cbz)[\\/](.+)$/i.exec(p);
+    if (inBook) {
+      const body = await readZipEntry(inBook[1], inBook[2].replace(/\\/g, '/'));
+      if (!body) return new Response('Not found', { status: 404 });
+      return new Response(new Uint8Array(body), { status: 200, headers: imageHeaders(pageType(inBook[2]), body.length) });
+    }
     const r = await net.fetch(pathToFileURL(p).href, { headers: req.headers });
     return new Response(r.body, { status: r.status, headers: passHeaders(r.headers) });
   }
@@ -1247,6 +1255,49 @@ async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: str
   };
   await Promise.all(Array.from({ length: 4 }, worker));
   task.pages = files;
+  try {
+    await packChapter(task, dir, files);
+  } catch (e) {
+    console.warn('Could not pack chapter, keeping loose pages', e);
+  }
+}
+
+const pageType = (name: string) => {
+  const ext = (/\.(\w+)$/.exec(name)?.[1] ?? 'jpg').toLowerCase();
+  return ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+};
+
+/**
+ * Packs a downloaded chapter into one book file (chapter.cbz, readable by any comic reader too). Big PNG and
+ * WebP pages are re-encoded as good-quality JPEG when that's clearly smaller; the loose pages are then removed.
+ */
+async function packChapter(task: DownloadTask, dir: string, files: string[]) {
+  const out: { name: string; data: Buffer }[] = [];
+  for (const f of files) {
+    let data: Buffer = await fsp.readFile(path.join(dir, f));
+    let name = f;
+    if (/\.(png|webp|bmp)$/i.test(f) && data.length > 150_000) {
+      try {
+        const img = nativeImage.createFromBuffer(data);
+        if (!img.isEmpty()) {
+          const jpg = img.toJPEG(86);
+          if (jpg.length < data.length * 0.8) {
+            data = jpg;
+            name = f.replace(/\.\w+$/, '.jpg');
+          }
+        }
+      } catch {
+        /* keep the original */
+      }
+    }
+    out.push({ name, data });
+  }
+  const book = path.join(dir, 'chapter.cbz');
+  await writeZip(book + '.part', out);
+  await fsp.rename(book + '.part', book);
+  for (const f of files) await fsp.rm(path.join(dir, f), { force: true }).catch(() => {});
+  task.pages = out.map((o) => `chapter.cbz/${o.name}`);
+  task.bytes = (await fsp.stat(book)).size;
 }
 
 async function runDownload(task: DownloadTask, req: DownloadRequest) {
@@ -1649,6 +1700,29 @@ function registerIpc() {
     store.downloads = downloads().filter((t) => t.id !== id);
     saveStore();
     if (/^[\w-]+$/.test(id)) await fsp.rm(path.join(dlDir(), id), { recursive: true, force: true });
+  });
+  // Every downloaded chapter of one title as a single .cbz book, saved where the user picks.
+  ipcMain.handle('dl:exportBook', async (e, ids: string[], title: string) => {
+    if (!Array.isArray(ids) || !ids.length) return '';
+    const safe = String(title || 'Manga').replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 120) || 'Manga';
+    const win = BrowserWindow.fromWebContents(e.sender) ?? undefined;
+    const r = await dialog.showSaveDialog(win!, { defaultPath: path.join(app.getPath('downloads'), `${safe}.cbz`), filters: [{ name: 'Comic book', extensions: ['cbz'] }] });
+    if (r.canceled || !r.filePath) return '';
+    const tasks = downloads()
+      .filter((t) => ids.includes(t.id) && t.status === 'done' && t.pages?.length)
+      .sort((a, b) => a.episode - b.episode);
+    const out: { name: string; data: Buffer }[] = [];
+    for (const t of tasks) {
+      const folder = `Chapter ${String(t.episode).padStart(4, '0')}${t.episodeTitle ? ' - ' + t.episodeTitle.replace(/[\\/:*?"<>|]+/g, ' ').slice(0, 60) : ''}`;
+      for (const pg of t.pages!) {
+        const m = /^(.*\.cbz)\/(.+)$/.exec(pg);
+        const data = m ? await readZipEntry(path.join(dlDir(), t.id, m[1]), m[2]) : await fsp.readFile(path.join(dlDir(), t.id, pg)).catch(() => null);
+        if (data) out.push({ name: `${folder}/${(m ? m[2] : pg)}`, data });
+      }
+    }
+    if (!out.length) throw new Error('No finished chapters to save.');
+    await writeZip(r.filePath, out);
+    return r.filePath;
   });
   ipcMain.handle('dl:openFolder', async () => {
     await fsp.mkdir(dlDir(), { recursive: true });

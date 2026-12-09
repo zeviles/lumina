@@ -8,6 +8,8 @@ import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, t
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
+import { SubLines } from '../player/SubLines';
+import { SUB_ANIMS, SUB_COLORS, SUB_FONTS, SUB_LOOKS, type SubAnim, type SubFont, type SubLook } from '../lib/subStyle';
 import { IExternal, ISearch, IX } from '../components/icons';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
@@ -102,13 +104,9 @@ export function Settings() {
         <SettingRow title="Thumbnail preview on the seek bar">
           <Toggle checked={s.scrubPreview} onChange={(v) => updateSettings({ scrubPreview: v })} />
         </SettingRow>
-        <SettingRow title="Subtitle size">
-          <div className="range-wrap">
-            <input type="range" min={0.6} max={2} step={0.1} value={s.subScale} onChange={(e) => updateSettings({ subScale: Number(e.target.value) })} />
-            <span>{Math.round(s.subScale * 100)}%</span>
-          </div>
-        </SettingRow>
       </section>
+
+      <SubtitleSettings />
 
       <section className="glass card-section">
         <h2>Reader</h2>
@@ -766,5 +764,91 @@ function SettingRow({ title, desc, children }: { title: string; desc?: string; c
       </div>
       <div>{children}</div>
     </div>
+  );
+}
+
+const SAMPLE_LINES = ['I told you, this is the last train out.', 'Then we run.', "Don't look back, no matter what you hear.", ''];
+
+/** Subtitle look and motion, with a preview that plays sample lines. */
+function SubtitleSettings() {
+  const s = useAppState((st) => st.settings);
+  const [i, setI] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setI((x) => (x + 1) % SAMPLE_LINES.length), 1700);
+    return () => clearInterval(t);
+  }, []);
+  return (
+    <section className="glass card-section">
+      <h2>Subtitles</h2>
+      <div className="sub-preview" aria-hidden>
+        <SubLines text={SAMPLE_LINES[i]} preview />
+      </div>
+      <SettingRow title="Size">
+        <div className="range-wrap">
+          <input type="range" min={0.6} max={2} step={0.1} value={s.subScale} onChange={(e) => updateSettings({ subScale: Number(e.target.value) })} />
+          <span>{Math.round(s.subScale * 100)}%</span>
+        </div>
+      </SettingRow>
+      <SettingRow title="Animation" desc="How each line comes in (eases out) and leaves (eases in).">
+        <select className="input glass" value={s.subAnim ?? 'fade'} onChange={(e) => updateSettings({ subAnim: e.target.value as SubAnim })}>
+          {SUB_ANIMS.map((a) => (
+            <option key={a.value} value={a.value}>{a.label}</option>
+          ))}
+        </select>
+      </SettingRow>
+      {(s.subAnim ?? 'fade') !== 'none' && (
+        <SettingRow title="Animation speed">
+          <div className="range-wrap">
+            <input type="range" min={80} max={600} step={20} value={s.subAnimMs ?? 220} onChange={(e) => updateSettings({ subAnimMs: Number(e.target.value) })} />
+            <span>{((s.subAnimMs ?? 220) / 1000).toFixed(2)}s</span>
+          </div>
+        </SettingRow>
+      )}
+      <SettingRow title="Font">
+        <select className="input glass" value={s.subFont ?? 'app'} onChange={(e) => updateSettings({ subFont: e.target.value as SubFont })}>
+          {SUB_FONTS.map((f) => (
+            <option key={f.value} value={f.value} style={{ fontFamily: f.family }}>{f.label}</option>
+          ))}
+        </select>
+      </SettingRow>
+      <SettingRow title="Weight">
+        <Segmented
+          size="sm"
+          value={String(s.subWeight ?? 600)}
+          options={[
+            { value: '400', label: 'Regular' },
+            { value: '600', label: 'Bold' },
+            { value: '800', label: 'Heavy' },
+          ]}
+          onChange={(v) => updateSettings({ subWeight: Number(v) })}
+        />
+      </SettingRow>
+      <SettingRow title="Style">
+        <Segmented size="sm" value={s.subLook ?? 'box'} options={SUB_LOOKS} onChange={(v) => updateSettings({ subLook: v as SubLook })} />
+      </SettingRow>
+      {(s.subLook ?? 'box') === 'box' && (
+        <SettingRow title="Box darkness">
+          <div className="range-wrap">
+            <input type="range" min={0} max={0.9} step={0.05} value={s.subBg ?? 0.42} onChange={(e) => updateSettings({ subBg: Number(e.target.value) })} />
+            <span>{Math.round((s.subBg ?? 0.42) * 100)}%</span>
+          </div>
+        </SettingRow>
+      )}
+      <SettingRow title="Colour">
+        <div className="sub-swatches">
+          {SUB_COLORS.map((c) => (
+            <button key={c} className={(s.subColor ?? '#ffffff') === c ? 'sub-swatch on' : 'sub-swatch'} style={{ background: c }} title={c} onClick={() => updateSettings({ subColor: c })} />
+          ))}
+        </div>
+      </SettingRow>
+      <SettingRow title="Reset subtitle style">
+        <button
+          className="btn sm glass"
+          onClick={() => updateSettings({ subScale: 1, subAnim: 'fade', subAnimMs: 220, subFont: 'app', subWeight: 600, subLook: 'box', subBg: 0.42, subColor: '#ffffff' })}
+        >
+          Reset
+        </button>
+      </SettingRow>
+    </section>
   );
 }

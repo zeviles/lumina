@@ -196,14 +196,43 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
   if (!episodes.length) return <div className="center-pad muted">This source has no episodes for this title.</div>;
 
   const nextIdx = episodes.findIndex((e) => e.number > t.progress);
+  // The episode you stopped part-way through most recently (same rule the player uses to resume).
+  let resumeIdx = -1;
+  let resumeAt = 0;
+  let newest = 0;
+  let finishedIdx = -1;
+  episodes.forEach((e, i) => {
+    const w = watch[`${t.mediaId}:${e.number}`];
+    if (!w || w.at <= newest) return;
+    newest = w.at;
+    // Only if the last thing you watched is unfinished; a finished one later means you moved on.
+    const partial = w.t > 5 && w.d > 0 && w.t < w.d - 60;
+    resumeIdx = partial ? i : -1;
+    resumeAt = partial ? w.t : 0;
+    finishedIdx = partial ? -1 : i;
+  });
+  // Last thing watched was finished: carry on with the episode after it (even if the count wasn't updated).
+  const afterFinished = finishedIdx >= 0 && finishedIdx + 1 < episodes.length ? finishedIdx + 1 : -1;
+  const nextUp = Math.max(nextIdx, afterFinished);
+  const watchedAny = t.progress > 0 || finishedIdx >= 0;
+  const clock = (sec: number) => {
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s2 = String(Math.floor(sec % 60)).padStart(2, '0');
+    return h ? `${h}:${String(m).padStart(2, '0')}:${s2}` : `${m}:${s2}`;
+  };
+  const main =
+    resumeIdx >= 0
+      ? { i: resumeIdx, label: `Resume Ep ${episodes[resumeIdx].number} · ${clock(resumeAt)}` }
+      : nextUp >= 0
+        ? { i: nextUp, label: watchedAny ? `Resume: Ep ${episodes[nextUp].number}` : 'Start watching' }
+        : { i: 0, label: 'Watch again' };
   return (
     <>
       <div className="unit-actions">
-        {nextIdx >= 0 && (
-          <button className="btn sm primary" onClick={() => play(nextIdx)}>
-            <IPlay size={14} /> {t.progress ? `Continue: Ep ${episodes[nextIdx].number}` : 'Start watching'}
-          </button>
-        )}
+        <button className="btn sm primary" onClick={() => play(main.i)}>
+          <IPlay size={14} /> {main.label}
+        </button>
         <button className="btn sm glass" onClick={() => downloadMany(true)} title="Download every episode for offline watching">
           <IDownload size={14} /> Download all ({episodes.length})
         </button>

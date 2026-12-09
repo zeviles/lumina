@@ -5,6 +5,7 @@ import { formatBytes, cx } from '../lib/util';
 import { forgetTask, isFailed, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
 import { toast } from '../lib/toast';
 import { Empty, Spinner } from '../components/ui';
+import { useAppState } from '../state';
 import { IBook, IDownload, IFolder, IPlay, IRefresh, ITrash, IX } from '../components/icons';
 
 export function useDownloads() {
@@ -26,7 +27,22 @@ const STATUS_TEXT: Record<DownloadTask['status'], string> = {
 
 export function Downloads() {
   const tasks = useDownloadTasks();
+  const history = useAppState((s) => s.history);
   const [busy, setBusy] = useState<string | null>(null);
+  /** Manga books whose chapter list is open. */
+  const [openBooks, setOpenBooks] = useState<Record<number, boolean>>({});
+  const saveBook = async (list: DownloadTask[]) => {
+    const done = list.filter((t) => t.status === 'done');
+    setBusy(`b${list[0].mediaId}`);
+    try {
+      const where = await window.lumina.dl.exportBook!(done.map((t) => t.id), list[0].title);
+      if (where) toast(`Saved ${done.length} chapter${done.length > 1 ? 's' : ''} as one book: ${where}`, 'success');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
   const failedCount = tasks.filter(isFailed).length;
   const retryAll = async (mediaId?: number) => {
     setBusy(mediaId == null ? 'all' : `m${mediaId}`);
@@ -85,6 +101,12 @@ export function Downloads() {
         const first = list[0];
         const ready = list.filter((t) => t.status === 'done');
         const failed = list.filter(isFailed);
+        const isBook = first.kind === 'images';
+        // A manga is one book: Continue opens the chapter you're on (or the next downloaded one).
+        const lastRead = isBook ? history.find((h) => h.mediaId === first.mediaId && h.kind === 'manga')?.number ?? 0 : 0;
+        const resume = ready.find((t) => t.episode === lastRead) ?? ready.find((t) => t.episode > lastRead) ?? ready[0];
+        const showList = !isBook || list.length <= 3 || !!openBooks[first.mediaId];
+        const visible = showList ? list : list.filter((t) => t.status !== 'done');
         return (
           <section key={first.mediaId} className="dl-group glass">
             <div className="dl-head">
@@ -96,13 +118,28 @@ export function Downloads() {
                 </div>
               </div>
               <div className="spacer" />
+              {isBook && resume && (
+                <button className="btn sm primary" onClick={() => openReader({ kind: 'offline', task: resume, queue: ready })}>
+                  <IBook size={14} /> {lastRead && resume.episode >= lastRead ? `Continue Ch ${resume.episode}` : 'Read'}
+                </button>
+              )}
+              {isBook && ready.length > 0 && window.lumina.dl.exportBook && (
+                <button className="btn sm glass" disabled={busy === `b${first.mediaId}`} onClick={() => saveBook(list)} title="Save every downloaded chapter as one .cbz book (opens in any comic reader)">
+                  {busy === `b${first.mediaId}` ? <Spinner size={14} /> : <IDownload size={14} />} Save as .cbz
+                </button>
+              )}
               {failed.length > 0 && (
                 <button className="btn sm glass" disabled={busy === `m${first.mediaId}`} onClick={() => retryAll(first.mediaId)}>
                   {busy === `m${first.mediaId}` ? <Spinner size={14} /> : <IRefresh size={14} />} Retry {failed.length}
                 </button>
               )}
             </div>
-            {list.map((t) => (
+            {isBook && list.length > 3 && (
+              <button className="btn sm ghost dl-toggle" onClick={() => setOpenBooks((o) => ({ ...o, [first.mediaId]: !o[first.mediaId] }))}>
+                {showList ? 'Hide chapters' : `Show all ${list.length} chapters`}
+              </button>
+            )}
+            {visible.map((t) => (
               <div key={t.id} className={cx('dl-item', t.status)}>
                 <button
                   className="icon-btn"

@@ -219,6 +219,36 @@ final class MediaServer {
     }
 
     private void serveFile(String rel, Map<String, String> req, OutputStream out, boolean head) throws IOException {
+        // A page inside a chapter book: ID/chapter.cbz/p0001.jpg
+        int cbz = rel.toLowerCase(Locale.ROOT).indexOf(".cbz/");
+        if (cbz > 0) {
+            File book = new File(dlRoot, rel.substring(0, cbz + 4)).getCanonicalFile();
+            String entry = rel.substring(cbz + 5);
+            if (!book.getPath().startsWith(dlRoot.getCanonicalPath() + File.separator) || !book.isFile()) {
+                writeText(out, 404, "Not found", "text/plain");
+                return;
+            }
+            try (java.util.zip.ZipFile zf = new java.util.zip.ZipFile(book)) {
+                java.util.zip.ZipEntry en = zf.getEntry(entry);
+                if (en == null) {
+                    writeText(out, 404, "Not found", "text/plain");
+                    return;
+                }
+                ByteArrayOutputStream bo = new ByteArrayOutputStream((int) Math.max(1024, en.getSize()));
+                try (InputStream in = zf.getInputStream(en)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bo.write(buf, 0, n);
+                }
+                Map<String, String> h = cors();
+                h.put("Content-Type", mime(entry));
+                h.put("Content-Length", String.valueOf(bo.size()));
+                h.put("Cache-Control", "max-age=86400");
+                writeHead(out, 200, h);
+                if (!head) bo.writeTo(out);
+            }
+            return;
+        }
         File f = new File(dlRoot, rel).getCanonicalFile();
         if (!f.getPath().startsWith(dlRoot.getCanonicalPath() + File.separator) || !f.isFile()) {
             writeText(out, 404, "Not found", "text/plain");

@@ -69,6 +69,15 @@ export interface Settings {
 
   // Player
   subScale: number;
+  /** How subtitle lines come in (ease-out) and leave (ease-in). */
+  subAnim?: import('./lib/subStyle').SubAnim;
+  subAnimMs?: number;
+  subFont?: import('./lib/subStyle').SubFont;
+  subWeight?: number;
+  subColor?: string;
+  subLook?: import('./lib/subStyle').SubLook;
+  /** Background box opacity (0 – 0.9) for the Box look. */
+  subBg?: number;
   autoSkipIntro: boolean;
   scrubPreview: boolean;
 

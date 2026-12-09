@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('lumina', {
     remove: (id: string) => invoke('dl:remove', id),
     list: () => invoke('dl:list'),
     openFolder: () => invoke('dl:openFolder'),
+    exportBook: (ids: string[], title: string) => invoke('dl:exportBook', ids, title),
     onUpdate: (cb: (task: unknown) => void) => {
       const listener = (_e: unknown, task: unknown) => cb(task);
       ipcRenderer.on('dl:update', listener);

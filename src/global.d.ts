@@ -49,6 +49,8 @@ declare global {
         remove(id: string): Promise<void>;
         list(): Promise<DownloadTask[]>;
         openFolder(): Promise<void>;
+        /** Desktop: saves every finished chapter of a title as one .cbz book. Returns where, or '' if canceled. */
+        exportBook?(ids: string[], title: string): Promise<string>;
         onUpdate(cb: (task: DownloadTask) => void): () => void;
       };
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */

@@ -191,13 +191,152 @@ export interface PartyPlayerHandle {
   info(): Omit<PartyPlayback, 'pos' | 'paused' | 'rate'> | null;
   read(): { pos: number; paused: boolean; rate: number } | null;
   apply(p: { pos: number; paused: boolean; rate: number }): void;
+  /** Enough of the video is loaded to start playing smoothly. */
+  ready?(): boolean;
 }
 let player: PartyPlayerHandle | null = null;
+let hostEpKey = '';
 export function attachPartyPlayer(h: PartyPlayerHandle | null) {
   player = h;
   if (!h) return;
-  if (snap.role === 'host') void hostBroadcastNow();
-  else if (snap.role === 'guest' && snap.playing) applyToPlayer(snap.playing);
+  const info = h.info();
+  const key = info ? `${info.mediaId}:${info.ep}` : '';
+  if (snap.role === 'host') {
+    // A new episode: hold everyone at the start until they have it loaded, then start together.
+    if (key && key !== hostEpKey) {
+      hostEpKey = key;
+      openGate(key);
+    }
+    void hostBroadcastNow();
+  } else if (snap.role === 'guest') {
+    if (snap.playing) applyToPlayer(snap.playing);
+    watchReady();
+  }
+}
+
+// ───────────── Reliable delivery and a shared clock ─────────────
+// Playback messages are numbered. The other side confirms each one (ack); one that isn't confirmed is sent
+// again, a copy that arrives twice is ignored, and an older state that arrives after a newer one is dropped.
+// Every message is also sealed with AES-GCM, so one that was changed on the way fails to open at all.
+let seqN = 0;
+const pendingAcks = new Map<string, number>();
+function sendReliable(conn: Link, o: Record<string, unknown>) {
+  const seq = ++seqN;
+  const msg = { ...o, seq };
+  const k = `${conn.peer}:${seq}`;
+  const attempt = (tries: number) => {
+    void sendTo(conn, msg);
+    pendingAcks.set(
+      k,
+      window.setTimeout(() => {
+        if (!pendingAcks.has(k)) return;
+        if (tries >= 4 || !conn.open) return void pendingAcks.delete(k);
+        attempt(tries + 1);
+      }, 1200),
+    );
+  };
+  attempt(1);
+}
+function gotAck(conn: Link, seq: number) {
+  const k = `${conn.peer}:${seq}`;
+  clearTimeout(pendingAcks.get(k));
+  pendingAcks.delete(k);
+}
+const seenSeq = new Map<string, Set<number>>();
+/** Confirms a numbered message and says whether it is new. */
+function firstTime(conn: Link, m: any): boolean {
+  if (typeof m?.seq !== 'number') return true;
+  void sendTo(conn, { t: 'ack', seq: m.seq });
+  let s = seenSeq.get(conn.peer);
+  if (!s) seenSeq.set(conn.peer, (s = new Set()));
+  if (s.has(m.seq)) return false;
+  s.add(m.seq);
+  if (s.size > 300) s.delete(s.values().next().value!);
+  return true;
+}
+async function broadcastReliable(o: Record<string, unknown>, except?: string) {
+  for (const [id, g] of guests) if (g.member && id !== except && g.conn.open) sendReliable(g.conn, o);
+}
+
+/** Guests: the host's clock minus ours, measured with pings (the fastest round trips are trusted most). */
+let clockOffset = 0;
+let bestRtt = Infinity;
+const hostNow = () => Date.now() + (snap.role === 'guest' ? clockOffset : 0);
+function clockSample(sentAt: number, hostAt: number) {
+  const now = Date.now();
+  const rtt = now - sentAt;
+  if (!(rtt >= 0) || !(hostAt > 0)) return;
+  const sample = hostAt + rtt / 2 - now;
+  bestRtt *= 1.05; // let the best round trip age, so a network change is picked up
+  if (rtt <= bestRtt) {
+    bestRtt = rtt;
+    clockOffset = sample;
+  } else if (rtt < bestRtt * 2) clockOffset = clockOffset * 0.8 + sample * 0.2;
+}
+
+// ───────────── Starting together ─────────────
+let gate: { key: string; ready: Set<string>; until: number; timer: number; openedAt: number } | null = null;
+function closeGate() {
+  if (gate) clearInterval(gate.timer);
+  gate = null;
+}
+function openGate(key: string) {
+  closeGate();
+  if (snap.status !== 'live' || ![...guests.values()].some((g) => g.member)) return;
+  gate = { key, ready: new Set(), until: Date.now() + 15_000, timer: window.setInterval(gateTick, 300), openedAt: Date.now() };
+  system('Waiting for everyone to load the episode so you all start together…');
+}
+function gateTick() {
+  if (!gate) return;
+  const info = player?.info();
+  const r = player?.read();
+  if (!player || !info || !r || `${info.mediaId}:${info.ep}` !== gate.key) return closeGate();
+  if (!r.paused) player.apply({ pos: r.pos, paused: true, rate: r.rate }); // hold at the start meanwhile
+  const members = [...guests.entries()].filter(([, g]) => g.member).map(([id]) => id);
+  const everyone = members.every((id) => gate!.ready.has(id)) && (player.ready?.() ?? true);
+  if (everyone || Date.now() > gate.until) startTogether(!everyone);
+}
+const LEAD_MS = 1200;
+function startTogether(someoneLate: boolean) {
+  const g = gate;
+  closeGate();
+  const r = player?.read();
+  if (!g || !r || !player) return;
+  const startAt = Date.now() + LEAD_MS;
+  void broadcastReliable({ t: 'go', key: g.key, pos: r.pos, rate: r.rate, startAt });
+  window.setTimeout(() => {
+    player?.apply({ pos: r.pos, paused: false, rate: r.rate });
+    window.setTimeout(() => void hostBroadcastNow(), 400);
+  }, LEAD_MS);
+  system(someoneLate ? 'Starting now. Anyone still loading catches up in a moment.' : "Everyone's loaded. Starting together.");
+}
+
+/** Guests: tell the host once this episode can play smoothly. */
+let readyPoll: number | undefined;
+let readySent = '';
+function watchReady() {
+  clearInterval(readyPoll);
+  readyPoll = window.setInterval(() => {
+    const info = player?.info();
+    if (!player || !info || snap.role !== 'guest') return clearInterval(readyPoll);
+    const key = `${info.mediaId}:${info.ep}`;
+    if (readySent === key || !(player.ready?.() ?? true)) return;
+    readySent = key;
+    if (hostConn) sendReliable(hostConn, { t: 'ready', key });
+    clearInterval(readyPoll);
+  }, 300);
+}
+/** Guests: the host said when to press play (on the host's clock). */
+function onGo(m: any) {
+  const info = player?.info();
+  if (!player || !info || `${info.mediaId}:${info.ep}` !== str(m.key, 200)) return;
+  const rate = Math.min(4, Math.max(0.25, num(m.rate, 1)));
+  const wait = num(m.startAt) - hostNow();
+  const pos = Math.max(0, num(m.pos));
+  if (wait > 0) {
+    player.apply({ pos, paused: true, rate });
+    window.setTimeout(() => player?.apply({ pos, paused: false, rate }), Math.min(wait, 5000));
+  } else player.apply({ pos: pos + (-wait / 1000) * rate, paused: false, rate });
 }
 
 /**
@@ -215,16 +354,38 @@ export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
   if (snap.status !== 'live' || !player) return;
   const r = player.read();
   if (!r) return;
-  if (snap.role === 'host') void hostBroadcastNow();
-  else void sendToHost({ t: 'cmd', action, pos: r.pos, paused: r.paused, rate: r.rate });
+  if (snap.role === 'host') {
+    // Pressing play while everyone is loading: start now.
+    // (The first seconds are the player starting by itself: that is held, not a press.)
+    if (gate && action === 'play') {
+      if (Date.now() - gate.openedAt > 4000) return startTogether(true);
+      return;
+    }
+    void hostBroadcastNow();
+  } else if (hostConn) sendReliable(hostConn, { t: 'cmd', action, pos: r.pos, paused: r.paused, rate: r.rate });
 }
 
 let rttMs = 120;
-function applyToPlayer(p: PartyPlayback) {
+let nudgeTimer: number | undefined;
+function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
   const info = player?.info();
   if (!player || !info || info.mediaId !== p.mediaId || info.ep !== p.ep) return;
   // Account for the time the message spent travelling.
-  const pos = p.paused ? p.pos : p.pos + (rttMs / 2000) * p.rate;
+  const pos = p.paused ? p.pos : p.pos + (travelMs / 1000) * p.rate;
+  const r = player.read();
+  clearTimeout(nudgeTimer);
+  if (r && !p.paused && !r.paused) {
+    const drift = pos - r.pos;
+    if (Math.abs(drift) > 0.3 && Math.abs(drift) <= 1.5) {
+      // A little off: play 6% faster or slower for a few seconds instead of jumping.
+      player.apply({ pos: r.pos, paused: false, rate: p.rate * (drift > 0 ? 1.06 : 0.94) });
+      nudgeTimer = window.setTimeout(() => {
+        const now = player?.read();
+        if (now) player!.apply({ pos: now.pos, paused: now.paused, rate: p.rate });
+      }, Math.min(25_000, (Math.abs(drift) / 0.06) * 1000));
+      return;
+    }
+  }
   player.apply({ pos, paused: p.paused, rate: p.rate });
 }
 
@@ -264,6 +425,17 @@ export function leaveParty(reason = '') {
   peer = null;
   key = null;
   pendingJump = null;
+  closeGate();
+  clearInterval(readyPoll);
+  clearTimeout(nudgeTimer);
+  for (const t of pendingAcks.values()) clearTimeout(t);
+  pendingAcks.clear();
+  seenSeq.clear();
+  hostEpKey = '';
+  readySent = '';
+  lastStateSent = 0;
+  clockOffset = 0;
+  bestRtt = Infinity;
   set({ ...OFF, ...(reason ? { status: 'error', error: reason } : {}) });
 }
 
@@ -338,7 +510,7 @@ function acceptGuest(conn: Link) {
       // Flood guard: more than 40 messages in 5 s gets you dropped.
       const now = Date.now();
       g.times = [...g.times.filter((t) => now - t < 5000), now];
-      if (g.times.length > 40) return conn.close();
+      if (g.times.length > 80) return conn.close();
       const m = await open(raw);
       if (!m) return conn.close(); // not invited (wrong key) or tampered
       if (!g.member) {
@@ -356,9 +528,16 @@ function acceptGuest(conn: Link) {
         await hostBroadcastNow();
         return broadcast({ t: 'members', members: snap.members }, conn.peer);
       }
+      if (m.t === 'ack') return gotAck(conn, num(m.seq));
+      if (!firstTime(conn, m)) return;
       switch (m.t) {
+        case 'ready':
+          if (gate && str(m.key, 200) === gate.key) gate.ready.add(conn.peer);
+          return;
         case 'cmd': {
           if (!player) return;
+          // While everyone loads, a guest's player starting by itself is put back on hold.
+          if (gate) return void hostBroadcastNow();
           const pos = Math.max(0, num(m.pos));
           const paused = !!m.paused;
           const rate = Math.min(4, Math.max(0.25, num(m.rate, 1)));
@@ -376,7 +555,7 @@ function acceptGuest(conn: Link) {
           return broadcast({ t: 'chat', msg });
         }
         case 'ping':
-          return sendTo(conn, { t: 'pong', n: num(m.n) });
+          return sendTo(conn, { t: 'pong', n: num(m.n), h: Date.now() });
       }
     });
     conn.on('close', () => {
@@ -412,7 +591,8 @@ async function hostBroadcastNow() {
   const r = player?.read();
   const playing = info && r ? { ...info, ...r } : null;
   set({ playing });
-  await broadcast({ t: 'state', playing });
+  // `sent` is on the host's clock: guests work out exactly how long it was on the way.
+  await broadcastReliable({ t: 'state', playing, sent: Date.now(), gate: !!gate });
 }
 
 export function kickMember(id: string) {
@@ -490,7 +670,11 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
     conn.on('data', async (raw) => {
       const m = await open(raw);
       if (!m) return;
+      if (m.t === 'ack') return gotAck(conn, num(m.seq));
+      if (!firstTime(conn, m)) return;
       switch (m.t) {
+        case 'go':
+          return onGo(m);
         case 'welcome':
           clearTimeout(giveUp);
           set({
@@ -504,8 +688,14 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
           return;
         case 'members':
           return set({ members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: str(x.avatar, 500) || undefined, host: !!x.host })) : [] });
-        case 'state':
-          return onRemotePlayback(cleanPlayback(m.playing));
+        case 'state': {
+          // A state older than one already applied (resent, or overtaken on the way) is out of date.
+          const sent = num(m.sent);
+          if (sent && sent < lastStateSent) return;
+          if (sent) lastStateSent = sent;
+          const travel = sent ? Math.min(3000, Math.max(0, hostNow() - sent)) : undefined;
+          return onRemotePlayback(cleanPlayback(m.playing), travel);
+        }
         case 'chat':
           return addChat(cleanChat(m.msg));
         case 'note':
@@ -514,6 +704,7 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
           return set({ locked: !!m.locked });
         case 'pong':
           rttMs = Math.min(3000, Math.max(10, Date.now() - num(m.n)));
+          clockSample(num(m.n), num(m.h));
           return;
         case 'bye':
           return leaveParty(str(m.reason, 200) || 'You left the party.');
@@ -545,11 +736,12 @@ export function sendChat(text: string) {
 
 // Guests follow the host to whatever episode is playing.
 let opening = '';
-async function onRemotePlayback(p: PartyPlayback | null) {
+let lastStateSent = 0;
+async function onRemotePlayback(p: PartyPlayback | null, travelMs?: number) {
   set({ playing: p });
   if (!p) return;
   const info = player?.info();
-  if (info && info.mediaId === p.mediaId && info.ep === p.ep) return applyToPlayer(p);
+  if (info && info.mediaId === p.mediaId && info.ep === p.ep) return applyToPlayer(p, travelMs);
   const k = `${p.mediaId}:${p.ep}`;
   if (opening === k) return;
   opening = k;

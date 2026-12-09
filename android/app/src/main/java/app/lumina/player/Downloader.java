@@ -349,6 +349,66 @@ final class Downloader {
         JSONArray list = new JSONArray();
         for (String f : files) list.put(f);
         synchronized (task) { task.put("pages", list); }
+        try {
+            packChapter(task, dir, files);
+        } catch (Exception e) {
+            android.util.Log.w("Lumina", "Could not pack chapter, keeping loose pages", e);
+        }
+    }
+
+    /**
+     * Packs a downloaded chapter into one book file (chapter.cbz). Big PNG / WebP pages are re-encoded as JPEG
+     * when that is clearly smaller; the loose pages are removed afterwards. MediaServer reads pages from it.
+     */
+    private void packChapter(JSONObject task, File dir, String[] files) throws Exception {
+        File book = new File(dir, "chapter.cbz");
+        File part = new File(dir, "chapter.cbz.part");
+        JSONArray names = new JSONArray();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(new BufferedOutputStream(new FileOutputStream(part)))) {
+            zip.setMethod(java.util.zip.ZipOutputStream.STORED);
+            for (String f : files) {
+                byte[] data = readAll(new File(dir, f));
+                String name = f;
+                if (data.length > 150_000 && f.matches("(?i).*\\.(png|webp|bmp)$")) {
+                    try {
+                        android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
+                        if (bmp != null) {
+                            ByteArrayOutputStream jo = new ByteArrayOutputStream();
+                            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 86, jo);
+                            bmp.recycle();
+                            if (jo.size() < data.length * 0.8) {
+                                data = jo.toByteArray();
+                                name = f.replaceAll("\\.\\w+$", ".jpg");
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                }
+                java.util.zip.CRC32 crc = new java.util.zip.CRC32();
+                crc.update(data);
+                java.util.zip.ZipEntry en = new java.util.zip.ZipEntry(name);
+                en.setMethod(java.util.zip.ZipEntry.STORED);
+                en.setSize(data.length);
+                en.setCompressedSize(data.length);
+                en.setCrc(crc.getValue());
+                zip.putNextEntry(en);
+                zip.write(data);
+                zip.closeEntry();
+                names.put("chapter.cbz/" + name);
+            }
+        }
+        if (book.exists() && !book.delete()) throw new IOException("Could not replace chapter.cbz");
+        if (!part.renameTo(book)) throw new IOException("Could not save chapter.cbz");
+        for (String f : files) new File(dir, f).delete();
+        synchronized (task) {
+            task.put("pages", names);
+            task.put("bytes", book.length());
+        }
+    }
+
+    private static byte[] readAll(File f) throws IOException {
+        byte[] b = new byte[(int) f.length()];
+        try (DataInputStream in = new DataInputStream(new FileInputStream(f))) { in.readFully(b); }
+        return b;
     }
 
     private void downloadHls(JSONObject task, String url, Map<String, String> headers, File dir, AtomicBoolean cancel) throws Exception {
