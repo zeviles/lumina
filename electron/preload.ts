@@ -46,7 +46,7 @@ contextBridge.exposeInMainWorld('lumina', {
   /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */
   coverApi: (url: string) => invoke('covers:get', url),
   update: {
-    ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean }),
+    ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean; lastLog?: string }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),
     download: (url: string, sha256?: string) => invoke('update:download', url, sha256),
     install: (file: string) => invoke('update:install', file),

@@ -60,12 +60,26 @@ Var IsUpdate
 
 FileErrorText "Lumina couldn't replace a file that is still in use:$\r$\n$0$\r$\n$\r$\nClose Lumina if it is open, then click Retry."
 
-; Closes a running copy so its files can be replaced, and the Aniyomi bridge's Java runtime, which runs from
-; Lumina's own folder and keeps those files locked. Waits (up to ~20 s) until they are really gone.
+; Every step goes to install.log next to the downloaded update; Lumina shows the reason if an update fails.
+!macro Log TEXT
+  FileOpen $9 "${LOCKDIR}\install.log" a
+  FileSeek $9 0 END
+  FileWrite $9 "${TEXT}$\r$\n"
+  FileClose $9
+!macroend
+
+; Closes everything that runs from Lumina's folder so its files can be replaced: Lumina itself, the Aniyomi
+; bridge's Java runtime, and any other program started from there. Waits (up to ~30 s) until they are gone.
+; The installer is 32-bit, and a 32-bit Get-Process can't see where 64-bit programs (like the bridge's Java)
+; run from, so they were never closed and kept the files locked: that was why updates failed. Win32_Process
+; reports every program's path, and the 64-bit PowerShell (Sysnative) is used where there is one.
 !macro CloseLumina
-  nsExec::Exec 'taskkill /F /IM Lumina.exe'
-  nsExec::Exec `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($$i = 0; $$i -lt 40; $$i++) { $$left = @(Get-Process Lumina -ErrorAction SilentlyContinue) + @(Get-Process java,javaw -ErrorAction SilentlyContinue | Where-Object { $$_.Path -like '$INSTDIR\*' }); if ($$left.Count -eq 0) { break }; $$left | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }"`
-  Sleep 500
+  nsExec::Exec 'taskkill /F /T /IM Lumina.exe'
+  StrCpy $8 "powershell"
+  IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
+    StrCpy $8 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  nsExec::Exec `"$8" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($$i = 0; $$i -lt 60; $$i++) { $$left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.Name -eq 'Lumina.exe' -or ($$_.ExecutablePath -and $$_.ExecutablePath -like '$INSTDIR\*') }); if ($$left.Count -eq 0) { break }; $$left | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }"`
+  Sleep 800
 !macroend
 
 Function .onInit
@@ -77,6 +91,13 @@ Function .onInit
     StrCpy $IsUpdate 1
     SetSilent normal
   not_update:
+  ; Tell Lumina straight away that the installer is running (it waits for this before it closes).
+  CreateDirectory "${LOCKDIR}"
+  FileOpen $1 "${LOCKDIR}\installing.lock" w
+  FileWrite $1 "${VERSION}"
+  FileClose $1
+  Delete "${LOCKDIR}\install.log"
+  !insertmacro Log "Lumina ${VERSION} installer started ($R0)"
 FunctionEnd
 
 Function SkipIfUpdate
@@ -93,32 +114,40 @@ FunctionEnd
 Section "Install"
   StrCmp $IsUpdate 1 0 +2
     SetAutoClose true
-  CreateDirectory "${LOCKDIR}"
-  FileOpen $1 "${LOCKDIR}\installing.lock" w
-  FileWrite $1 "${VERSION}"
-  FileClose $1
-
+  !insertmacro Log "Closing Lumina"
   !insertmacro CloseLumina
   SetOutPath "$INSTDIR"
-  ; A file that is still being let go of: close everything again, wait, and retry a few times.
+  ; A file that is still being let go of: close everything again, wait, and retry (about a minute in all).
+  ; If it's still stuck, say so and let you retry, instead of quietly giving up.
   StrCpy $0 0
   retry_rm:
     RMDir /r "$INSTDIR\resources"
     IfFileExists "$INSTDIR\resources\*.*" 0 rm_done
     IntOp $0 $0 + 1
-    IntCmp $0 5 rm_done
+    !insertmacro Log "Old files still in use (try $0), closing programs again"
+    IntCmp $0 12 rm_stuck rm_wait rm_stuck
+    rm_stuck:
+      !insertmacro Log "Files in $INSTDIR\resources are locked by another program"
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lumina's old files are still in use by another program, so the update can't replace them.$\r$\n$\r$\nClose any program that might be using them (or restart your PC), then click Retry." IDRETRY rm_retry
+      Abort "Lumina's old files were in use."
+    rm_retry:
+      StrCpy $0 0
+    rm_wait:
     !insertmacro CloseLumina
-    Sleep 1500
+    Sleep 3000
     Goto retry_rm
   rm_done:
+  !insertmacro Log "Old files removed, copying the new version"
   SetOverwrite on
   ClearErrors
   File /r "${SRC}${SEP}*"
   File "/oname=icon.ico" "build${SEP}icon.ico"
   ; A file that couldn't be replaced (Ignore) leaves a half-updated copy: count the install as failed.
   IfErrors 0 files_ok
+    !insertmacro Log "Copy failed: some files couldn't be written"
     Abort "Some of Lumina's files couldn't be replaced."
   files_ok:
+  !insertmacro Log "Files copied"
   WriteUninstaller "$INSTDIR\Uninstall Lumina.exe"
 
   CreateShortCut "$SMPROGRAMS\${APPNAME}.lnk" "$INSTDIR\Lumina.exe" "" "$INSTDIR\icon.ico"
@@ -138,6 +167,7 @@ SectionEnd
 
 ; After an update started from inside Lumina, open Lumina again.
 Function .onInstSuccess
+  !insertmacro Log "Installed ${VERSION}"
   Delete "${LOCKDIR}\installing.lock"
   StrCmp $IsUpdate 1 run
   IfSilent run done
@@ -148,6 +178,7 @@ FunctionEnd
 
 ; If it failed anyway, still open the copy that is there (it says the update didn't finish) instead of leaving you with nothing.
 Function .onInstFailed
+  !insertmacro Log "FAILED"
   Delete "${LOCKDIR}\installing.lock"
   StrCmp $IsUpdate 1 run
   IfSilent run done
@@ -158,6 +189,7 @@ Function .onInstFailed
 FunctionEnd
 
 Function OnCancel
+  !insertmacro Log "Cancelled"
   Delete "${LOCKDIR}\installing.lock"
 FunctionEnd
 

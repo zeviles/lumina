@@ -234,12 +234,39 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   // Kitsu understands "season 4" itself, so it gets the query with nicknames expanded but seasons kept.
   const kq = season ? norm(q).split(' ').map((w) => NICKNAMES[w] ?? w).join(' ') : cleaned || q;
   const allowAdult = adultFilter(o.adult);
-  const [first, kitsu, mal, mdx] = await Promise.all([
+  // Every title shown must match every filter, wherever it came from (titles added by id from the other
+  // catalogues or the local index are checked here too).
+  const passes = (m: Media) =>
+    (!o.genre || m.genres?.includes(o.genre)) &&
+    (!o.format || m.format === o.format) &&
+    (!o.status || m.status === o.status) &&
+    (!o.season || m.season === o.season) &&
+    (!o.seasonYear || m.seasonYear === o.seasonYear) &&
+    (!o.country || m.countryOfOrigin === o.country) &&
+    (allowAdult === null || !!m.isAdult === allowAdult);
+  const lc = (x: string) => x.toLowerCase();
+  const extraPasses = (t: CatalogTitle) =>
+    (!o.genre || (t.genres ?? []).map(lc).includes(lc(o.genre))) &&
+    (!o.format || t.format === o.format) &&
+    (!o.status || t.status === o.status) &&
+    (!o.season || t.season === o.season) &&
+    (!o.seasonYear || t.year === o.seasonYear) &&
+    (!o.country || t.country === o.country) &&
+    (allowAdult === null || !!t.adult === allowAdult);
+  // AniList's search drops some matches when filters are added (e.g. "hunter" + Manhwa + Action + Releasing
+  // misses Metro Hunter), so with filters on, the plain search is fetched too and filtered here.
+  const filtered = !!(o.genre || o.format || o.status || o.season || o.seasonYear || o.country);
+  const plain: BrowseOptions = { kind, search: o.search, adult: o.adult, sort: 'SEARCH_MATCH' };
+  const broad: Promise<Media[]> = filtered
+    ? Promise.all([1, 2].map((page) => withTimeout(browse({ ...plain, page }).then((r) => r.media), 6000, [] as Media[]))).then((p) => p.flat())
+    : Promise.resolve([]);
+  const [first, kitsu, mal, mdx, wide] = await Promise.all([
     (cleaned ? browseWithAlt(o, cleaned) : browse(o).then((main) => ({ main, alt: [] as Media[] }))).catch((e) => e as Error),
     withTimeout(kitsuIds(kq, kind), 4000, { al: [] as number[], mal: [] as number[] }),
     // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read).
     withTimeout(jikanSearch(kq, kind, allowAdult), 3200, NO_HITS),
     kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 3200, NO_HITS) : Promise.resolve(NO_HITS),
+    broad,
   ]);
   const rawList = first instanceof Error ? [] : first.main.media;
   const clean = first instanceof Error ? [] : first.alt;
@@ -271,6 +298,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   };
   rawList.forEach((m, i) => add(m, 0.6 * (1 - i / 30), i < 8));
   clean.forEach((m, i) => add(m, 0.4 * (1 - i / 20), i < 3));
+  wide.filter(passes).forEach((m, i) => !media.has(m.id) && add(m, 0.5 * Math.max(0, 1 - i / 30), false));
   fromKitsu.forEach((m) => add(m, 0.6 * Math.max(0, 1 - kRank(m) / 10), (localScore.get(m.id) ?? 0) >= 0.6));
   // New and upcoming titles have little popularity to rank by: a local-index hit makes up for it.
   for (const m of media.values()) {
@@ -305,6 +333,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
       return { m, match, s: 3 * match + 0.25 * pop + (bonus.get(m.id) ?? 0) };
     })
     .filter((x) => x.match >= 0.5 || trusted.has(x.m.id))
+    .filter((x) => passes(x.m))
     .sort((a, b) => b.s - a.s)
     .map((x) => x.m);
 
@@ -317,7 +346,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const extras: CatalogTitle[] = [];
   for (const t of [...mal.titles, ...mdx.titles]) {
     if ((t.mal && knownMal.has(t.mal)) || (t.al && knownAl.has(t.al))) continue;
-    if (allowAdult === false && t.adult) continue;
+    if (!extraPasses(t)) continue;
     const n = norm(t.title);
     if (seenTitle.has(n)) continue;
     const score = Math.max(...[t.title, ...t.alt].map((x) => titleScore(qWords, x)));

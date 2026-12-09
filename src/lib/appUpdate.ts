@@ -143,7 +143,7 @@ export async function checkForAppUpdate(manual = false): Promise<AppUpdate | nul
   // An update to this version was started last time and didn't install: say so, instead of offering it as new.
   if (failedUpdate && failedUpdate === latest.version) {
     failedUpdate = '';
-    set({ phase: 'error', update: latest, open: true, error: FAILED_MSG });
+    set({ phase: 'error', update: latest, open: true, error: FAILED_MSG + failReason() });
     return latest;
   }
   set({ phase: 'available', update: latest, open: true, error: undefined });
@@ -192,6 +192,13 @@ export async function installUpdate() {
 
 const FAILED_MSG =
   "The last update didn't finish installing, so you're still on the old version. Try again, or download the installer from the release page and run it yourself.";
+/** What the installer's log says went wrong last time, if it ran. */
+function failReason(): string {
+  const log = (window.lumina.update?.lastLog ?? '').trim().split(/\r?\n/).filter(Boolean);
+  if (!log.length) return ' (The installer never started.)';
+  const bad = [...log].reverse().find((l) => /locked|failed|in use|cancel/i.test(l));
+  return ` (Installer: ${bad ?? log[log.length - 1]}.)`;
+}
 /** The version an update was started for, when that version is not the one running now. */
 let failedUpdate = '';
 

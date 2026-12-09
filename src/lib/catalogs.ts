@@ -14,6 +14,12 @@ export interface CatalogTitle {
   mal?: number;
   al?: number;
   adult?: boolean;
+  /** For the Discover filters (AniList names where they match). */
+  genres?: string[];
+  status?: string;
+  format?: string;
+  season?: string;
+  country?: string;
 }
 export interface CatalogHits {
   al: number[];
@@ -65,6 +71,11 @@ export function jikanSearch(q: string, kind: 'anime' | 'manga', adult: boolean |
         from: 'MyAnimeList',
         mal: d.mal_id,
         adult: isAdult,
+        genres: [...(d.genres ?? []), ...(d.themes ?? []), ...(d.explicit_genres ?? [])].map((g: any) => String(g?.name ?? '')).filter(Boolean),
+        status: JIKAN_STATUS[d.status] ?? 'OTHER',
+        format: JIKAN_FORMAT[d.type] ?? String(d.type ?? '').toUpperCase(),
+        season: d.season ? String(d.season).toUpperCase() : undefined,
+        country: d.type === 'Manhwa' ? 'KR' : d.type === 'Manhua' ? 'CN' : 'JP',
       });
     }
     return { al: [], mal: titles.map((t) => t.mal!), titles };
@@ -78,6 +89,32 @@ async function getJson(url: string) {
   return r.json();
 }
 
+const JIKAN_STATUS: Record<string, string> = {
+  'Finished Airing': 'FINISHED',
+  Finished: 'FINISHED',
+  'Currently Airing': 'RELEASING',
+  Publishing: 'RELEASING',
+  'Not yet aired': 'NOT_YET_RELEASED',
+  'Not yet published': 'NOT_YET_RELEASED',
+  'On Hiatus': 'HIATUS',
+  Discontinued: 'CANCELLED',
+};
+const JIKAN_FORMAT: Record<string, string> = {
+  TV: 'TV',
+  Movie: 'MOVIE',
+  OVA: 'OVA',
+  ONA: 'ONA',
+  Special: 'SPECIAL',
+  'TV Special': 'TV_SHORT',
+  Music: 'MUSIC',
+  Manga: 'MANGA',
+  Manhwa: 'MANGA',
+  Manhua: 'MANGA',
+  'Light Novel': 'NOVEL',
+  Novel: 'NOVEL',
+  'One-shot': 'ONE_SHOT',
+  Doujinshi: 'MANGA',
+};
 const MDX_TYPE: Record<string, string> = { ja: 'Manga', ko: 'Manhwa', zh: 'Manhua', 'zh-hk': 'Manhua' };
 /** MangaDex search: manga, manhwa, manhua, webtoons. */
 export function mangadexSearch(q: string, adult: boolean | null): Promise<CatalogHits> {
@@ -107,6 +144,10 @@ export function mangadexSearch(q: string, adult: boolean | null): Promise<Catalo
         from: 'MangaDex',
         al,
         mal,
+        genres: (d.attributes?.tags ?? []).map((t: any) => String(t?.attributes?.name?.en ?? '')).filter(Boolean),
+        status: a.status === 'completed' ? 'FINISHED' : a.status === 'ongoing' ? 'RELEASING' : a.status === 'hiatus' ? 'HIATUS' : a.status === 'cancelled' ? 'CANCELLED' : 'OTHER',
+        format: 'MANGA',
+        country: a.originalLanguage === 'ko' ? 'KR' : a.originalLanguage?.startsWith('zh') ? 'CN' : a.originalLanguage === 'ja' ? 'JP' : String(a.originalLanguage ?? '').toUpperCase(),
         adult: a.contentRating === 'erotica' || a.contentRating === 'pornographic',
       });
     }

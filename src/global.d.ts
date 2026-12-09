@@ -63,6 +63,8 @@ declare global {
         target: string;
         /** False where Lumina can't replace itself (macOS, Linux): the release page opens instead. */
         canInstall: boolean;
+        /** The last update installer's log (Windows). */
+        lastLog?: string;
         fetchJson(url: string): Promise<any>;
         /** Downloads the update and checks its sha256. Resolves to the local file. */
         download(url: string, sha256?: string): Promise<string>;

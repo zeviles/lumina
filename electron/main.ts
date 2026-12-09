@@ -1743,7 +1743,13 @@ function registerIpc() {
         ? 'mac'
         : 'linux';
   ipcMain.on('update:info', (e) => {
-    e.returnValue = { target: updateTarget, canInstall: updateTest || (process.platform === 'win32' && app.isPackaged) };
+    let lastLog = '';
+    try {
+      lastLog = fs.readFileSync(path.join(app.getPath('temp'), 'lumina-update', 'install.log'), 'utf8').slice(-2000);
+    } catch {
+      /* no update has run */
+    }
+    e.returnValue = { target: updateTarget, canInstall: updateTest || (process.platform === 'win32' && app.isPackaged), lastLog };
   });
   // English manga covers: MangaDex refuses the renderer's file:// origin, so the main process asks for it.
   ipcMain.handle('covers:get', async (_e, url: string) => {
@@ -1825,8 +1831,46 @@ function registerIpc() {
       await fsp.copyFile(file, dest);
       spawn(dest, [], { detached: true, stdio: 'ignore', cwd: portableDir }).unref();
     } else if (updateTarget === 'windows') {
-      // Silent install over the current copy; the installer starts Lumina again when it's done (or the old copy, if it fails).
-      spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore', cwd: path.dirname(file), windowsHide: true }).unref();
+      // Install over the current copy; the installer shows its progress, starts Lumina again when it's done (or
+      // the old copy, if it fails). Lumina only closes once the installer has said it's running (it writes
+      // installing.lock first thing): before, a launch that failed closed Lumina and left nothing behind.
+      const lock = path.join(dir, 'installing.lock');
+      await fsp.rm(lock, { force: true }).catch(() => {});
+      const started = async (ms: number) => {
+        for (const end = Date.now() + ms; Date.now() < end; ) {
+          if (fs.existsSync(lock)) return true;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        return false;
+      };
+      const launch = (how: () => void) => {
+        try {
+          how();
+        } catch {
+          /* try the next way */
+        }
+      };
+      launch(() => {
+        const c = spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore', cwd: dir });
+        c.on('error', () => {});
+        c.unref();
+      });
+      let ok = await started(12_000);
+      if (!ok) {
+        // Through Windows' own "start", which runs it apart from Lumina.
+        launch(() => {
+          const c = spawn('cmd.exe', ['/d', '/c', 'start', '""', file, '/UPDATE'], { detached: true, stdio: 'ignore', cwd: dir, windowsHide: true });
+          c.on('error', () => {});
+          c.unref();
+        });
+        ok = await started(12_000);
+      }
+      if (!ok) {
+        // Last resort: open the installer as if double-clicked; you finish it yourself.
+        const err = await shell.openPath(file);
+        ok = !err && (await started(15_000));
+      }
+      if (!ok) throw new Error(`The installer didn't start, so Lumina stayed open. You can run it yourself: ${file}`);
     } else {
       throw new Error('Automatic install is not supported on this system.');
     }

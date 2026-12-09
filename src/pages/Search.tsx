@@ -117,6 +117,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
 
   const years = Array.from({ length: 40 }, (_, i) => currentSeason().year + 1 - i);
   const genres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
+  const filtersOn = !!(genre || format || season || year || status || (kind === 'manga' && country) || adult === 'only');
   const shown = results.filter((m) => visible(m) && (kind !== 'manga' || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
 
   return (
@@ -252,7 +253,12 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       {loading && !shown.length && <SkeletonCards count={18} />}
       {!loading && !shown.length && !error && <div className="center-pad muted">No results.</div>}
       {!loading && extras.length > 0 && <MoreTitles items={extras} />}
-      {q.trim().length >= 2 && <SourceMatches query={q.trim()} kind={kind} />}
+      {q.trim().length >= 2 &&
+        (filtersOn ? (
+          <div className="muted small pad">Results from your sources are hidden while filters are on (sources don't say a title's genre, format or year).</div>
+        ) : (
+          <SourceMatches query={q.trim()} kind={kind} />
+        ))}
       <div ref={more} className="load-sentinel">{loading && shown.length > 0 && <Spinner />}</div>
     </div>
   );
