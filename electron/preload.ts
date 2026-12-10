@@ -43,6 +43,29 @@ contextBridge.exposeInMainWorld('lumina', {
       return () => ipcRenderer.removeListener('dl:update', listener);
     },
   },
+  /** A site's Cloudflare check shown inside Lumina (desktop). */
+  cf: {
+    on: (cb: (ev: { type: 'show' | 'frame' | 'close'; host?: string; jpeg?: string; width?: number; height?: number }) => void) => {
+      const show = (_e: unknown, d: { host: string }) => cb({ type: 'show', ...d });
+      const frame = (_e: unknown, d: { jpeg: string; width: number; height: number }) => cb({ type: 'frame', ...d });
+      const close = () => cb({ type: 'close' });
+      ipcRenderer.on('cf:show', show);
+      ipcRenderer.on('cf:frame', frame);
+      ipcRenderer.on('cf:close', close);
+      return () => {
+        ipcRenderer.removeListener('cf:show', show);
+        ipcRenderer.removeListener('cf:frame', frame);
+        ipcRenderer.removeListener('cf:close', close);
+      };
+    },
+    area: (r: { x: number; y: number; width: number; height: number } | null) => ipcRenderer.send('cf:area', r),
+    onPlace: (cb: () => void) => {
+      const l = () => cb();
+      ipcRenderer.on('cf:place', l);
+      return () => ipcRenderer.removeListener('cf:place', l);
+    },
+    cancel: () => ipcRenderer.send('cf:cancel'),
+  },
   openExternal: (url: string) => invoke('shell:open', url),
   /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */
   coverApi: (url: string) => invoke('covers:get', url),

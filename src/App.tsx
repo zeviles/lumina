@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
+import { CloudflareCheck } from './components/CloudflareCheck';
 import { BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { UI_FONTS } from './lib/uiFonts';
 import { createPortal } from 'react-dom';
@@ -410,6 +411,7 @@ export function App() {
       <PinPromptHost />
       <UpdatePrompt />
       <Toasts />
+      <CloudflareCheck />
     </div>
   );
 }

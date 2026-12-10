@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
 import { downloadUpdate } from './updateDownload';
+import { closeRealBrowserChecks, findRealBrowser, passInRealBrowser, type InAppControl, type RealPass } from './realBrowserCheck';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -361,7 +362,11 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
       // A pass you already earned is reused: if Lumina's browser still gets through with it, hand it back
       // instead of throwing it away and asking you to tick the box again. (The bridge then makes the
       // requests through this browser engine if Java alone is still turned away.)
-      cookies = (await stillPasses(String(args.url), String(args.userAgent || '') || BROWSER_UA)) ?? (await solveCloudflare(String(args.url), String(args.userAgent || '')));
+      // One browser identity for every check and every request after it: a pass only works with the identity it
+      // was earned with, and an extension's own (a phone's, say) would make the requests Lumina's browser makes for
+      // it (when Java is turned away) ask for a second tick.
+      cookies = (await stillPasses(String(args.url), uaFor(String(args.url)))) ?? (await solveCloudflare(String(args.url), BROWSER_UA));
+      cfOrigins.add(cfUrl.origin);
       cfFailedAt.delete(cfUrl.origin);
     } catch (e) {
       if ((e as Error).message === CF_BLOCKED) {
@@ -393,7 +398,7 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
 /** The saved Cloudflare pass for this URL, if Lumina's browser engine still gets through with it; else null. */
 async function stillPasses(url: string, userAgent: string): Promise<Electron.Cookie[] | null> {
   const ses = cfSession();
-  if (!(await ses.cookies.get({ url, name: 'cf_clearance' }).catch(() => [])).length) return null;
+  if (!(await shareClearance(url))) return null;
   try {
     const r = await ses.fetch(url, { headers: { 'User-Agent': userAgent }, signal: AbortSignal.timeout(15_000) });
     void r.body?.cancel().catch(() => {});
@@ -402,6 +407,60 @@ async function stillPasses(url: string, userAgent: string): Promise<Electron.Coo
   } catch {
     return null;
   }
+}
+
+/**
+ * Cloudflare sets its pass (cf_clearance) as a partitioned cookie: Chromium only sends it while the site itself is
+ * open as a page. Lumina's own requests (search, chapter lists, images, video, the APK bridge) are never "on" the
+ * site, so the pass was never sent and every request was challenged again. This copies the pass into an ordinary
+ * cookie for the same site, which every request carries. Returns true if this URL now has a pass.
+ */
+async function shareClearance(url: string): Promise<boolean> {
+  const ses = cfSession();
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  const covers = (d?: string) => !!d && (host === d.replace(/^./, '') || host.endsWith(d.startsWith('.') ? d : '.' + d));
+  const all = (await ses.cookies.get({ name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[])).filter((c) => covers(c.domain));
+  if (!all.length) return false;
+  const usable = await ses.cookies.get({ url, name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[]);
+  // The newest pass (a fresh check replaces an older one).
+  const newest = all.sort((a, b) => (b.expirationDate ?? 0) - (a.expirationDate ?? 0))[0];
+  if (usable.some((c) => c.value === newest.value)) return true;
+  await ses.cookies
+    .set({
+      url: `https://${host}/`,
+      name: 'cf_clearance',
+      value: newest.value,
+      domain: newest.domain,
+      path: newest.path || '/',
+      secure: true,
+      httpOnly: newest.httpOnly,
+      expirationDate: newest.expirationDate,
+      sameSite: 'no_restriction',
+    })
+    .catch(() => {});
+  return true;
+}
+
+/** Does this site have a Cloudflare pass (in any form)? */
+async function hasClearance(url: string): Promise<boolean> {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  const all = await cfSession().cookies.get({ name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[]);
+  return all.some((c) => !!c.domain && (host === c.domain.replace(/^./, '') || host.endsWith(c.domain.startsWith('.') ? c.domain : '.' + c.domain)));
+}
+/** The site's cookies once a check is done, with the pass made usable for every request. */
+async function sharedCookies(url: string): Promise<Electron.Cookie[]> {
+  await shareClearance(url);
+  return cfSession().cookies.get({ url }).catch(() => [] as Electron.Cookie[]);
 }
 
 /** The session that passes Cloudflare checks and makes the requests that need them (shared cookies). */
@@ -440,7 +499,11 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
   } catch {
     /* not a URL: mediaFetch reports it */
   }
-  const withUa = () => (cfOrigins.has(origin) ? { ...dropHeader(headers, 'user-agent'), 'User-Agent': BROWSER_UA } : headers);
+  // A Cloudflare pass only works with the browser identity it was earned with. A site with a saved pass (from
+  // this run or an earlier one: the cookies are kept on disk) always gets that identity, so a pass ticked once keeps
+  // working after Lumina restarts instead of asking again.
+  if (origin && ((await shareClearance(url)) || uaFor(url) !== BROWSER_UA)) cfOrigins.add(origin);
+  const withUa = () => (cfOrigins.has(origin) ? { ...dropHeader(headers, 'user-agent'), 'User-Agent': uaFor(url) } : headers);
   const r = await mediaFetch(url, withUa(), init);
   if (!isCfChallenge(r) || !origin || init.signal?.aborted) return r;
   const host = new URL(url).hostname;
@@ -495,11 +558,13 @@ async function browserFetchForExtension(args: any) {
       // A Cookie header the extension set itself: put it in the session's jar.
       for (const part of String(v).split(';')) {
         const i = part.indexOf('=');
-        if (i > 0) await ses.cookies.set({ url, name: part.slice(0, i).trim(), value: part.slice(i + 1).trim() }).catch(() => {});
+        // Never the Cloudflare pass: Lumina's own (from the check) is the one that works; an extension's copy may be stale.
+        if (i > 0 && part.slice(0, i).trim() !== 'cf_clearance') await ses.cookies.set({ url, name: part.slice(0, i).trim(), value: part.slice(i + 1).trim() }).catch(() => {});
       }
     } else if (!BROWSER_OWNED.has(k.toLowerCase())) headers[k] = String(v);
   }
   for (const c of (args.cookies ?? []) as { name: string; value: string; domain?: string; path?: string }[]) {
+    if (c.name === 'cf_clearance') continue;
     await ses.cookies.set({ url, name: c.name, value: c.value, path: c.path || '/', domain: c.domain || undefined }).catch(() => {});
   }
   const method = String(args.method || 'GET').toUpperCase();
@@ -524,7 +589,98 @@ async function browserFetchForExtension(args: any) {
  * with the extension's User-Agent and wait for the clearance cookie. The window stays hidden while the
  * check runs by itself, and shows when the site wants the user to tick the box.
  */
+// ───── Passes earned in a real browser ─────
+/** Site (cookie domain, e.g. "nhentai.com") → the User-Agent its pass was earned with (kept across restarts). */
+const passUa = (): Record<string, string> => (store.cfUa && typeof store.cfUa === 'object' ? store.cfUa : (store.cfUa = {}));
+/** The User-Agent requests to this URL must use: the one its Cloudflare pass belongs to, else Lumina's. */
+function uaFor(url: string): string {
+  let host = '';
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return BROWSER_UA;
+  }
+  for (const [d, ua] of Object.entries(passUa())) if (host === d || host.endsWith('.' + d)) return ua;
+  return BROWSER_UA;
+}
+async function importPass(url: string, pass: RealPass) {
+  const ses = cfSession();
+  for (const c of pass.cookies) {
+    const d = String(c.domain).replace(/^\./, '');
+    await ses.cookies
+      .set({
+        url: `https://${d}/`,
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || '/',
+        secure: true,
+        httpOnly: c.httpOnly,
+        expirationDate: c.expires > 0 ? c.expires : undefined,
+        sameSite: 'no_restriction',
+      })
+      .catch(() => {});
+    if (c.name === 'cf_clearance') passUa()[d] = pass.userAgent;
+  }
+  cfOrigins.add(new URL(url).origin);
+  saveStore();
+}
+
+/** The check shown inside Lumina (when a site wants a click). */
+let inApp: { host: string; control: InAppControl } | null = null;
+function showInApp(host: string, control: InAppControl) {
+  if (!win || win.isDestroyed()) return null;
+  inApp = { host, control };
+  win.webContents.send('cf:show', { host });
+  const w = win;
+  const again = () => !w.isDestroyed() && w.webContents.send('cf:place');
+  const away = () => control.place(null);
+  w.on('move', again);
+  w.on('resize', again);
+  w.on('restore', again);
+  w.on('focus', again);
+  w.on('minimize', away);
+  const stop = () => {
+    w.off('move', again);
+    w.off('resize', again);
+    w.off('restore', again);
+    w.off('focus', again);
+    w.off('minimize', away);
+  };
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  return {
+    close: () => {
+      if (inApp?.control !== control) return;
+      inApp = null;
+      stop();
+      if (win && !win.isDestroyed()) win.webContents.send('cf:close');
+    },
+  };
+}
+
+/**
+ * Passes a site's Cloudflare check. In a real browser (Edge, else Chrome) laid inside Lumina's check panel:
+ * Cloudflare trusts it, and if it wants a click the check shows inside Lumina. Otherwise Lumina's own window.
+ */
 function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+  // (The check page is moved and watched with a Windows helper: elsewhere, Lumina's own window.)
+  if (process.platform !== 'win32' || !findRealBrowser() || (!app.isPackaged && process.env.LUMINA_CF_BUILTIN)) return solveInWindow(url, userAgent);
+  return passInRealBrowser(url, path.join(userDir(), 'cf-browser'), { show: showInApp }).then(
+    async (pass) => {
+      await importPass(url, pass);
+      return sharedCookies(url);
+    },
+    (e: Error) => {
+      // The browser wouldn't start: Lumina's own window. (Canceled or timed out: that's the answer.)
+      if (/couldn't open/.test(e.message)) return solveInWindow(url, userAgent);
+      throw e;
+    },
+  );
+}
+
+function solveInWindow(url: string, userAgent: string): Promise<Electron.Cookie[]> {
   const origin = new URL(url).origin;
   const running = cfSolving.get(origin);
   if (running) return running;
@@ -537,7 +693,8 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
       width: 520,
       height: 680,
       show: false,
-      parent: win ?? undefined,
+      // A hidden or minimised main window would hide its child too: the check window stands on its own then.
+      parent: win && win.isVisible() && !win.isMinimized() ? win : undefined,
       autoHideMenuBar: true,
       title: `Checking ${host}…`,
       backgroundColor: '#09080f',
@@ -572,6 +729,7 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
       cf.setSkipTaskbar(false);
       cf.setOpacity(1);
       cf.show();
+      cf.moveTop();
       cf.focus();
     }, 8000);
     const giveUp = setTimeout(() => finish(new Error('the check took too long')), 4 * 60_000);
@@ -581,8 +739,8 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
       polling = true;
       try {
         const title = cf.webContents.getTitle();
-        const cookies = await ses.cookies.get({ url });
-        const cleared = cookies.some((c) => c.name === 'cf_clearance');
+        // Don't copy the pass while Cloudflare's page is still working: two passes at once can send it round again.
+        const cleared = await hasClearance(url);
         const titleSaysChallenge = /just a moment|attention required|un instant|einen moment|un momento|checking your browser|security verification/i.test(title);
         // Cloudflare's own challenge page and widget. (Not the plain /cdn-cgi/challenge-platform/ script: Cloudflare
         // adds that to ordinary pages too.) executeJavaScript waits for the page to stop loading, which some sites
@@ -610,12 +768,12 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
         const loading = cf.webContents.isLoading();
         if (process.env.LUMINA_CF_DEBUG) console.log(`[cf] ${host} title="${title}" cleared=${cleared} loading=${loading} dom=${challengeDom}`);
         // Cleared and off Cloudflare's page: done, even if the site itself is still loading ads.
-        if (cleared && !titleSaysChallenge && challengeDom !== true) return finish(null, cookies);
+        if (cleared && !titleSaysChallenge && challengeDom !== true) return finish(null, await sharedCookies(url));
         // The browser was let through without a challenge (Cloudflare only stopped the extension's client):
         // nothing to wait for. Requests then go through this browser engine.
         const onChallenge = titleSaysChallenge || challengeDom === true || (loading && challengeDom === null);
         calm = onChallenge ? 0 : calm + 1;
-        if (calm >= 2 && Date.now() - started > 2500) finish(null, cookies);
+        if (calm >= 2 && Date.now() - started > 2500) finish(null, await sharedCookies(url));
       } catch {
         /* window going away */
       } finally {
@@ -644,6 +802,26 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
 async function runCfSelfTest(urls: string[]) {
   // Stands in for the main window: without one, closing a check window would quit the app (window-all-closed).
   win = new BrowserWindow({ show: false });
+  if (process.env.LUMINA_CF_PROBE) {
+    if (process.env.LUMINA_CF_IMPORT) {
+      const imp = JSON.parse(await fsp.readFile(process.env.LUMINA_CF_IMPORT, 'utf8'));
+      for (const c of imp.cookies) await cfSession().cookies.set({ url: `https://${String(c.domain).replace(/^./, '')}/`, name: c.name, value: c.value, domain: c.domain, path: c.path, secure: true, httpOnly: c.httpOnly, expirationDate: c.expires, sameSite: 'no_restriction' });
+      process.env.LUMINA_CF_PROBE = imp.ua;
+      console.log('[cf-probe] imported pass from Edge');
+    }
+    for (const url of urls) {
+      await shareClearance(url);
+      const have = await cfSession().cookies.get({ url, name: 'cf_clearance' });
+      const all = await cfSession().cookies.get({});
+      console.log(`[cf-probe] ${url} saved pass: ${have.length ? 'yes' : 'no'} (cookies in store: ${all.length}, cf_clearance hosts: ${all.filter((c) => c.name === 'cf_clearance').map((c) => c.domain).join(' ')})`);
+      for (const c of all.filter((c) => c.name === 'cf_clearance' && /nhentai/.test(c.domain ?? ''))) console.log('[cf-probe] cookie', JSON.stringify({ ...c, value: c.value.length + ' chars' }));
+      for (const ua of [BROWSER_UA, ...String(process.env.LUMINA_CF_PROBE).split('|').filter((x) => x.length > 5)]) {
+        const r = await cfSession().fetch(url, { headers: { 'User-Agent': ua }, signal: AbortSignal.timeout(15000) }).catch((e) => e as Error);
+        console.log(`[cf-probe]   ${r instanceof Error ? r.message : r.status + (isCfChallenge(r) ? ' CHALLENGE' : ' ok')}  ua=${ua.slice(0, 110)}`);
+      }
+    }
+    return void app.quit();
+  }
   for (const url of urls.map((u) => u.trim()).filter(Boolean)) {
     const t0 = Date.now();
     try {
@@ -832,6 +1010,15 @@ function mediaFetch(url: string, headers: Record<string, string> = {}, init: Req
   const h: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) h[k.toLowerCase() === 'origin' ? ORIGIN_HEADER : k] = v;
   if (!Object.keys(h).some((k) => k.toLowerCase() === 'user-agent')) h['User-Agent'] = BROWSER_UA;
+  // A site with a Cloudflare pass gets the browser identity the pass was earned with (downloads too).
+  try {
+    if (cfOrigins.has(new URL(url).origin)) {
+      for (const k of Object.keys(h)) if (k.toLowerCase() === 'user-agent') delete h[k];
+      h['User-Agent'] = uaFor(url);
+    }
+  } catch {
+    /* not a URL: fetch reports it */
+  }
   // The Cloudflare session holds the clearance cookies from passed checks (and the sites' own cookies).
   return cfSession().fetch(url, { credentials: 'include', ...init, headers: h, referrerPolicy: 'unsafe-url' });
 }
@@ -1687,6 +1874,15 @@ function registerIpc() {
     saveStore();
     return store.installed;
   });
+  // Where Lumina's check panel is (window coordinates): the check page goes right over it.
+  ipcMain.on('cf:area', (_e, r: { x: number; y: number; width: number; height: number } | null) => {
+    if (!inApp || !win || win.isDestroyed()) return;
+    if (!r || win.isMinimized() || !win.isVisible()) return inApp.control.place(null);
+    const c = win.getContentBounds();
+    const z = win.webContents.getZoomFactor() || 1; // Lumina's UI scale
+    inApp.control.place({ x: c.x + r.x * z, y: c.y + r.y * z, width: r.width * z, height: r.height * z });
+  });
+  ipcMain.on('cf:cancel', () => inApp?.control.cancel());
   ipcMain.handle('ext:call', (_e, id: string, method: string, args: unknown[], ctx: Record<string, unknown>) =>
     callExtension(id, method, args, ctx),
   );
@@ -2032,6 +2228,43 @@ app.whenReady().then(() => {
   // Dev only: LUMINA_CF_TEST=url1,url2 fetches each URL through the Cloudflare path, prints the outcome, quits.
   if (!app.isPackaged && process.env.LUMINA_CF_TEST) return void runCfSelfTest(process.env.LUMINA_CF_TEST.split(','));
   createWindow();
+  // Dev only: LUMINA_CF_EXT=url1,url2 makes the requests an extension would (through the bridge's fetch), then quits.
+  if (!app.isPackaged && process.env.LUMINA_CF_EXT) {
+    win?.webContents.once('did-finish-load', () =>
+      setTimeout(async () => {
+        for (const u of process.env.LUMINA_CF_EXT!.split(',')) {
+          const t0 = Date.now();
+          try {
+            const r = (await browserFetchForExtension({ url: u, method: 'GET', headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36', Referer: 'https://nhentai.com/' }, cookies: [{ name: 'cf_clearance', value: 'stale-from-java', domain: '.nhentai.com', path: '/' }] })) as any;
+            const body = Buffer.from(String(r.body ?? ''), 'base64');
+            const text = body.toString('utf8');
+            const imgs = [...text.matchAll(/https?:\/\/[a-z0-9.-]*nhentai[^"' ]+\.(?:jpg|jpeg|png|webp)/gi)].map((m) => m[0]);
+            if (process.env.LUMINA_CF_EXT_DUMP) fs.writeFileSync(process.env.LUMINA_CF_EXT_DUMP, text);
+            console.log('[cf-ext]', u, '->', r.status, body.length + ' bytes', 'title=' + JSON.stringify((text.match(/<title>([^<]*)/) || [])[1] || ''), imgs.length ? 'img=' + imgs[0] : '', Date.now() - t0 + 'ms');
+          } catch (e) {
+            console.log('[cf-ext]', u, 'FAILED', (e as Error).message);
+          }
+        }
+        app.quit();
+      }, 3000),
+    );
+  }
+  // Dev only: LUMINA_CF_TRY=url opens Lumina, runs that site's check (in-app if it wants a click), then reports.
+  if (!app.isPackaged && process.env.LUMINA_CF_TRY) {
+    const u = process.env.LUMINA_CF_TRY;
+    win?.webContents.once('did-finish-load', () =>
+      setTimeout(async () => {
+        const t0 = Date.now();
+        try {
+          await solveCloudflare(u, BROWSER_UA);
+          const r = await cfFetch(u, {});
+          console.log(`[cf-try] passed in ${Math.round((Date.now() - t0) / 1000)}s; then Lumina's own request: ${r.status} ua=${uaFor(u).slice(-40)}`);
+        } catch (e) {
+          console.log('[cf-try] failed:', (e as Error).message);
+        }
+      }, 3000),
+    );
+  }
   // Warm up the extension bridge (Java start-up takes a few seconds) once the window is up, so the
   // first search or episode from an APK extension doesn't wait for it.
   if (Object.values((store.installed ?? {}) as Record<string, ExtMeta>).some((m) => m.apk)) {
@@ -2042,7 +2275,10 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', flushStore);
+app.on('before-quit', () => {
+  flushStore();
+  closeRealBrowserChecks();
+});
 // Closing the window, or Windows shutting down / logging off, saves right away (not 300 ms later).
 app.on('browser-window-created', (_e, w) => w.on('close', flushStore));
 void app.whenReady().then(() => powerMonitor.on('shutdown', flushStore));

@@ -57,6 +57,14 @@ declare global {
       };
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */
       saveFile(name: string, text: string): Promise<string>;
+      /** Desktop: a site's Cloudflare check, shown inside Lumina when it wants a click. */
+      cf?: {
+        on(cb: (ev: { type: 'show' | 'frame' | 'close'; host?: string; jpeg?: string; width?: number; height?: number }) => void): () => void;
+        /** Where the check panel is (window CSS pixels); null to take the check away. */
+        area(r: { x: number; y: number; width: number; height: number } | null): void;
+        onPlace(cb: () => void): () => void;
+        cancel(): void;
+      };
       openExternal(url: string): Promise<void>;
       /** GET JSON from MangaDex or Open Library through the main process (for English manga covers). */
       coverApi?(url: string): Promise<any>;

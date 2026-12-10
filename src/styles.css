@@ -1637,3 +1637,12 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
 }
 .source-offer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 14px; margin: 6px 0 10px; border-radius: 16px; border: 1px solid hsl(var(--hue) 70% 68% / 0.4); }
 .source-offer > div { flex: 1; min-width: 200px; }
+
+/* A site's Cloudflare check, shown inside Lumina */
+.cf-check { position: fixed; inset: 0; z-index: 9000; display: grid; place-items: center; background: rgba(0, 0, 0, 0.55); backdrop-filter: blur(4px); }
+.cf-check-card { background: var(--panel, #16161c); border: 1px solid var(--line, rgba(255, 255, 255, 0.08)); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 12px; max-height: 92vh; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5); }
+.cf-check-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.cf-check-head small { display: block; opacity: 0.7; margin-top: 2px; }
+.cf-check-slot { width: min(500px, 88vw); height: min(620px, calc(92vh - 90px)); border-radius: 8px; overflow: hidden; background: #111; cursor: pointer; }
+.cf-check-page { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top left; }
+.cf-check-wait { width: 100%; height: 100%; display: grid; place-items: center; opacity: 0.7; }
