@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, openPlayer, type PlayerProps } from '../nav';
-import { addHistory, getState, isIncognito, setState, updateSettings, useAppState, type WatchPos } from '../state';
+import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
 import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
-import { toast } from '../lib/toast';
+import { dismissToast, toast } from '../lib/toast';
+import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
 import type { ExtStream } from '../types';
@@ -21,7 +22,7 @@ interface SubTrack {
 }
 
 interface SkipRange {
-  type: 'op' | 'ed';
+  type: 'op' | 'ed' | 'recap';
   start: number;
   end: number;
 }
@@ -71,7 +72,9 @@ export function pickSkips(results: any[], length: number): SkipRange[] {
       .filter((r) => {
         if (!(r.end > r.start) || r.start < 0 || r.end - r.start < 10 || r.end - r.start > 200) return false;
         if (!(length > 0)) return true;
-        if (r.d > 40 || r.start >= length - 5) return false; // another version of the episode altogether
+        // Another version of the episode altogether. An opening sits near the start, so extra minutes at the
+        // end of a longer cut don't move it: it is allowed a wider gap than an ending.
+        if (r.d > (type === 'op' ? 120 : 40) || r.start >= length - 5) return false;
         return type === 'op' ? r.start < length * 0.5 : r.start > length * 0.5 && r.end >= length - 240;
       });
     if (!fits.length) continue;
@@ -191,15 +194,93 @@ export function Player(props: PlayerProps) {
 
   const watchKey = `${mediaId}:${epNumber}`;
 
-  const savePosition = useCallback(() => {
-    const v = videoRef.current;
-    if (!v || !v.duration || v.currentTime < 5 || isIncognito()) return;
-    const here: WatchPos = { t: v.currentTime, d: v.duration, at: Date.now() };
-    // In a watch party the host decides where everyone is: watching an episode again with friends mustn't
-    // move your own saved spot backwards. (On your own, the spot is simply where you stopped.)
-    const prev = getState().watch[watchKey];
-    const spot = getParty().status === 'live' ? pickWatch(prev, here)! : here;
-    setState('watch', { ...getState().watch, [watchKey]: spot });
+  /** The saved copy this viewing started from, and this player's own last save (see progressMerge). */
+  const sessionBase = useRef(0);
+  const myLast = useRef<{ at: number; t: number } | null>(null);
+  const sessionKey = useRef('');
+  if (sessionKey.current !== watchKey) {
+    sessionKey.current = watchKey;
+    sessionBase.current = getState().watch[watchKey]?.at ?? 0;
+    myLast.current = null;
+  }
+
+  /**
+   * Saves where you are (every few seconds while playing, and on pause, seek, leaving, hiding or closing the app).
+   * `final`: also write it to disk right away.
+   */
+  const savePosition = useCallback(
+    (final = false) => {
+      const v = videoRef.current;
+      if (!v || !(v.duration > 0) || !Number.isFinite(v.duration) || isIncognito()) return;
+      // A swapped stream is still loading at 0:00: its real spot is the one being carried over.
+      const t = swapRef.current ? swapRef.current.pos : v.currentTime;
+      if (t < 5 && !syncedRef.current) return;
+      const prev = getState().watch[watchKey];
+      // This save follows on from what this device knew: its own last save, or the copy it started from.
+      // A newer spot that arrived from another device meanwhile is not overruled (see progressMerge).
+      const mine = !!prev && !!myLast.current && prev.at === myLast.current.at;
+      const base = prev ? (mine || prev.at <= sessionBase.current ? prev.at : sessionBase.current) : 0;
+      const done = prev?.c || syncedRef.current;
+      if (mine && Math.abs(prev!.t - t) < 0.5 && !!prev!.c === !!done && !final) return; // paused: nothing new
+      const here: WatchPos = { t, d: v.duration, at: Date.now(), ...(base ? { b: base } : {}), ...(done ? { c: 1 as const } : {}) };
+      // In a watch party the host decides where everyone is: watching an episode again with friends mustn't
+      // move your own saved spot backwards. (On your own, the spot is simply where you stopped.)
+      const spot = getParty().status === 'live' ? pickWatch(prev, { ...here, b: undefined })! : here;
+      myLast.current = { at: spot.at, t: spot.t };
+      setState('watch', { ...getState().watch, [watchKey]: spot });
+      if (final) persistNow('watch', 'watchLocal', 'history');
+    },
+    [watchKey],
+  );
+  const saveRef = useRef(savePosition);
+  saveRef.current = savePosition;
+
+  // Leaving the app, hiding it (phones) or closing the window: save the exact spot now, to disk.
+  useEffect(() => {
+    const now = () => saveRef.current(true);
+    const onVis = () => document.visibilityState === 'hidden' && now();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', now);
+    window.addEventListener('beforeunload', now);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', now);
+      window.removeEventListener('beforeunload', now);
+      now();
+    };
+  }, []);
+
+  // Ask your other devices for their latest spot in this show, and offer to carry on from a newer one that
+  // arrives while you're near the start of this viewing (e.g. you just switched from your PC to your phone).
+  useEffect(() => {
+    if (mediaId) askDevices(mediaId);
+    const opened = Date.now();
+    let offered = 0;
+    let toastId = 0;
+    const unsub = subscribeState(() => {
+      const w = getState().watch[watchKey];
+      const v = videoRef.current;
+      if (!w || !v || !(v.duration > 0) || w.at <= sessionBase.current) return;
+      if (myLast.current && w.at === myLast.current.at) return;
+      if (w.at === offered || Math.abs(w.t - v.currentTime) < 20 || w.t >= v.duration - 30) return;
+      const pt = getParty();
+      if (pt.status === 'live') return;
+      if (Date.now() - opened > 10 * 60_000) return;
+      offered = w.at;
+      const jump = () => {
+        const el = videoRef.current;
+        if (!el) return;
+        sessionBase.current = w.at;
+        el.currentTime = w.t;
+        toast(`Carrying on at ${formatTime(w.t)}`);
+      };
+      if (toastId) dismissToast(toastId);
+      // Nothing watched here yet: just go there.
+      if (v.currentTime < 8 || (!myLast.current && v.currentTime < w.t)) jump();
+      else toastId = toast(`Watched up to ${formatTime(w.t)} on another device`, 'info', { label: `Jump to ${formatTime(w.t)}`, run: jump }, 12_000);
+    });
+    return () => void unsub();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchKey]);
 
   const goTo = useCallback(
@@ -351,11 +432,29 @@ export function Player(props: PlayerProps) {
 
   // 2) Attach the source to the <video>.
   const stream = streams?.[streamIdx];
+  // Times the source gives for this very video line up exactly: they replace AniSkip's crowd-sourced ones.
+  const sourceSkips = useRef(false);
+  useEffect(() => {
+    const list = (stream?.skips ?? [])
+      .map((r) => ({ type: r.type, start: Number(r.start), end: Number(r.end) }))
+      .filter((r) => (r.type === 'op' || r.type === 'ed' || r.type === 'recap') && r.end - r.start >= 5 && r.start >= 0);
+    if (list.length) {
+      sourceSkips.current = true;
+      skippedRef.current = new Set();
+      setSkips(list.sort((a, b) => a.start - b.start));
+    } else if (sourceSkips.current) {
+      // Swapped to a stream without its own times: ask AniSkip for this one.
+      sourceSkips.current = false;
+      skipLen.current = 0;
+      setSkips([]);
+    }
+  }, [stream]);
   const sourceKey = online ? (stream ? stream.url : '') : task!.id;
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !sourceKey) return;
     let hls: Hls | null = null;
+    let stopStallWatch = () => {};
     let alive = true;
     const blobUrls: string[] = [];
     setLoading(true);
@@ -414,9 +513,17 @@ export function Player(props: PlayerProps) {
             errorRetry: { maxNumRetry, retryDelayMs: 600, maxRetryDelayMs: 6_000, backoff: 'exponential' as const },
           },
         });
+        // Start at a quality this connection can carry: the speed measured last time (or what the system
+        // reports), so a slow connection doesn't open on 1080p and stall straight away.
+        const conn = (navigator as any).connection;
+        const remembered = Number(localStorage.getItem('lumina.bw')) || 0;
+        const reported = conn?.downlink > 0 ? conn.downlink * 1_000_000 * 0.8 : 0;
+        const estimate = Math.max(300_000, Math.min(remembered || reported || 1_500_000, 50_000_000));
+        const slowNet = estimate < 2_500_000 || conn?.saveData || /(^|-)2g|3g/.test(conn?.effectiveType ?? '');
         hls = new Hls({
           loader: FetchLoader as any,
           enableWorker: true,
+          startLevel: -1,
           // Buffer well ahead so slow hosts don't stall mid-episode; drop what's far behind.
           maxBufferLength: 90,
           maxMaxBufferLength: 300,
@@ -428,8 +535,13 @@ export function Player(props: PlayerProps) {
           highBufferWatchdogPeriod: 2,
           // Start on a quick first fragment, then let ABR climb; fetch the next fragment during parse.
           startFragPrefetch: true,
-          abrEwmaDefaultEstimate: 1_500_000,
-          abrBandWidthUpFactor: 0.8,
+          abrEwmaDefaultEstimate: estimate,
+          // Leave headroom on slow links: a quality that only just fits stalls at the first dip.
+          abrBandWidthFactor: slowNet ? 0.8 : 0.92,
+          abrBandWidthUpFactor: slowNet ? 0.6 : 0.75,
+          // On a slow link, give a stalled fragment less time before switching down a quality.
+          maxStarvationDelay: slowNet ? 2 : 4,
+          maxLoadingDelay: slowNet ? 2 : 4,
           testBandwidth: true,
           capLevelToPlayerSize: false,
           // Retry flaky segment hosts instead of failing the episode.
@@ -440,9 +552,29 @@ export function Player(props: PlayerProps) {
         });
         let netRetries = 0;
         let mediaRetries = 0;
+        let frags = 0;
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           netRetries = 0;
+          // Remember this connection's speed for the next episode's starting quality.
+          if (++frags % 4 === 0 && hls && hls.bandwidthEstimate > 0) localStorage.setItem('lumina.bw', String(Math.round(hls.bandwidthEstimate)));
         });
+        // Stalls that keep coming back: cap the automatic quality one step lower for this episode, so playback
+        // stays smooth instead of switching up again and stalling again.
+        const stalls: number[] = [];
+        const onStall = () => {
+          if (!hls || !alive || v.seeking || swapRef.current) return;
+          const now = Date.now();
+          stalls.push(now);
+          while (stalls.length && now - stalls[0] > 90_000) stalls.shift();
+          const cur = hls.currentLevel;
+          if (stalls.length >= 2 && hls.autoLevelEnabled && cur > 0 && (hls.autoLevelCapping === -1 || hls.autoLevelCapping >= cur)) {
+            hls.autoLevelCapping = cur - 1;
+            hls.nextLoadLevel = cur - 1;
+            stalls.length = 0;
+          }
+        };
+        v.addEventListener('waiting', onStall);
+        stopStallWatch = () => v.removeEventListener('waiting', onStall);
         hls.on(Hls.Events.ERROR, (_e, data) => {
           if (!data.fatal || !alive) return;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
@@ -470,6 +602,7 @@ export function Player(props: PlayerProps) {
     return () => {
       alive = false;
       savePosition();
+      stopStallWatch();
       hls?.destroy();
       v.removeAttribute('src');
       v.load();
@@ -615,10 +748,10 @@ export function Player(props: PlayerProps) {
     const v = videoRef.current!;
     setDuration(v.duration);
     // Skip times belong to one cut of the episode: fetch again when a new stream (sub/dub, server) is another length.
-    if (malId && Number.isFinite(v.duration) && Math.abs(skipLen.current - v.duration) > 2) {
+    if (malId && !sourceSkips.current && Number.isFinite(v.duration) && Math.abs(skipLen.current - v.duration) > 2) {
       const len = (skipLen.current = v.duration);
       fetchSkipTimes(malId, Math.floor(epNumber), len).then(
-        (s) => skipLen.current === len && setSkips(s),
+        (s) => skipLen.current === len && !sourceSkips.current && setSkips(s),
         () => skipLen.current === len && setSkips([]),
       );
     }
@@ -687,25 +820,34 @@ export function Player(props: PlayerProps) {
     if (sk >= 0 && s.settings.autoSkipIntro && !guest && !skippedRef.current.has(sk)) {
       skippedRef.current.add(sk);
       v.currentTime = skips[sk].end;
-      toast(skips[sk].type === 'op' ? 'Skipped intro' : 'Skipped outro');
+      toast(skips[sk].type === 'op' ? 'Skipped intro' : skips[sk].type === 'recap' ? 'Skipped recap' : 'Skipped outro');
     }
     // Resolve the next episode's streams ahead of time.
     if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {
       prefetched.current = true;
       void sourceStreams(props.extId, props.episodes[props.index + 1].id, audio).catch(() => {});
     }
-    if (!syncedRef.current && v.duration > 0 && v.currentTime / v.duration >= s.settings.syncThreshold) {
-      syncedRef.current = true;
-      if (s.auth && s.settings.autoSync && mediaId > 0) {
-        syncProgress(mediaId, epNumber, totalEpisodes)
-          .then((r) => r && toast(`AniList updated: episode ${epNumber}${r.status === 'COMPLETED' ? ' (completed!)' : ''}${r.pending ? ' (will sync when online)' : ''}`, 'success'))
-          .catch((e) => toast(`AniList sync failed: ${e.message}`, 'error'));
-      }
+    if (!syncedRef.current && v.duration > 0 && v.currentTime / v.duration >= s.settings.syncThreshold) markWatched();
+  };
+
+  /** Past the "counts as watched" mark (or at the end): record it here, on your other devices and on AniList. */
+  const markWatched = () => {
+    if (syncedRef.current) return;
+    syncedRef.current = true;
+    const s = getState();
+    // Kept on this device (and your others) whether or not AniList is linked.
+    markWatchedLocal(mediaId, epNumber);
+    savePosition();
+    if (s.auth && s.settings.autoSync && mediaId > 0 && !isIncognito()) {
+      syncProgress(mediaId, epNumber, totalEpisodes)
+        .then((r) => r && toast(`AniList updated: episode ${epNumber}${r.status === 'COMPLETED' ? ' (completed!)' : ''}${r.pending ? ' (will sync when online)' : ''}`, 'success'))
+        .catch((e) => toast(`AniList sync failed: ${e.message}`, 'error'));
     }
   };
 
   const onEnded = () => {
-    savePosition();
+    markWatched();
+    savePosition(true);
     if (sleep === 'end') {
       setSleep(null);
       toast('Sleep timer: stopped after this episode');
@@ -935,16 +1077,28 @@ export function Player(props: PlayerProps) {
     return () => window.lumina.playerMode?.(false);
   }, []);
 
+  /**
+   * Shows the controls, and hides them again once the mouse rests: quickly over the picture, a little later over
+   * the controls themselves. They stay while a menu is open or you're dragging the seek bar.
+   */
+  const menuOpen = useRef(false);
+  menuOpen.current = menu !== 'none';
+  const lastMouse = useRef({ x: -1, y: -1 });
   const poke = () => {
     setShowControls(true);
     clearTimeout(hideTimer.current);
+    const idle = overControls.current ? 3000 : 1800;
     hideTimer.current = window.setTimeout(() => {
-      if (overControls.current || scrubbing.current) return poke();
-      if (videoRef.current && !videoRef.current.paused) {
-        setShowControls(false);
-        setMenu('none');
-      }
-    }, 2800);
+      if (menuOpen.current || scrubbing.current) return poke();
+      if (videoRef.current && !videoRef.current.paused) setShowControls(false);
+    }, idle);
+  };
+  /** Mouse moves: some mice and touchpads report "moves" while resting, which kept the controls up for good. */
+  const onMouseMove = (e: React.MouseEvent) => {
+    const l = lastMouse.current;
+    if (Math.abs(e.clientX - l.x) + Math.abs(e.clientY - l.y) < 3) return;
+    lastMouse.current = { x: e.clientX, y: e.clientY };
+    poke();
   };
 
   // Touch: tap shows/hides controls, double-tap left/right seeks 10s,
@@ -1018,7 +1172,12 @@ export function Player(props: PlayerProps) {
     const t = setTimeout(() => setGesture(null), 700);
     return () => clearTimeout(t);
   }, [gesture]);
-  const activeSkip = skips.find((r) => time >= r.start && time < r.end - 1);
+  // The button shows for the whole intro / outro. With auto-skip on it still shows where auto-skip won't act:
+  // for a party guest (only the host skips), and when you went back into one that was already skipped.
+  const activeIdx = skips.findIndex((r) => time >= r.start && time < r.end - 1);
+  const activeSkip = activeIdx >= 0 ? skips[activeIdx] : undefined;
+  const partyNow = getParty();
+  const showSkip = !!activeSkip && (!autoSkip || (partyNow.status === 'live' && partyNow.role === 'guest') || skippedRef.current.has(activeIdx));
   useEffect(() => {
     if (!flash) return;
     const t = setTimeout(() => setFlash(null), 650);
@@ -1042,7 +1201,7 @@ export function Player(props: PlayerProps) {
     <div
       ref={wrapRef}
       className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading', partyOpen && party.status === 'live' && 'party-open')}
-      onMouseMove={poke}
+      onMouseMove={onMouseMove}
       onMouseLeave={() => playing && setShowControls(false)}
       onWheel={onWheel}
       onPointerDown={(e) => {
@@ -1061,8 +1220,8 @@ export function Player(props: PlayerProps) {
         onClick={() => pointerType.current === 'mouse' && togglePlay()}
         onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
-        onPause={() => (setPlaying(false), setShowControls(true), settleLoading())}
-        onSeeked={() => (settleLoading(), updateBuffered())}
+        onPause={() => (setPlaying(false), setShowControls(true), settleLoading(), !swapRef.current && savePosition())}
+        onSeeked={() => (settleLoading(), updateBuffered(), !swapRef.current && savePosition())}
         onLoadedData={settleLoading}
         onProgress={updateBuffered}
         onWaiting={() => setLoading(true)}
@@ -1195,9 +1354,9 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
-      {activeSkip && !autoSkip && (
-        <button className="skip-chip btn primary" onClick={() => seek(activeSkip.end)}>
-          <ISkip size={16} /> {activeSkip.type === 'op' ? 'Skip intro' : 'Skip outro'}
+      {showSkip && activeSkip && (
+        <button key={`${activeSkip.type}${activeSkip.start}`} className="skip-chip btn primary" onClick={() => seek(activeSkip.end)}>
+          <ISkip size={16} /> {activeSkip.type === 'op' ? 'Skip intro' : activeSkip.type === 'recap' ? 'Skip recap' : 'Skip outro'}
         </button>
       )}
       {seekFlash && <div className={cx('seek-flash', seekFlash.dir < 0 ? 'left' : 'right')}>{seekFlash.dir < 0 ? '« 10s' : '10s »'}</div>}

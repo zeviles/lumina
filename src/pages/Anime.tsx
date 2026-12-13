@@ -24,10 +24,10 @@ import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
-import { dropTrial, findInRepos, findOnInstalled, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
-import { getState, setState, useAppState, type MediaKind } from '../state';
+import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '../state';
 import type { ExtSearchItem } from '../types';
 import { AnimeCard } from '../components/AnimeCard';
 import { TrailerPlayer } from '../components/TrailerPlayer';
@@ -35,6 +35,7 @@ import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Spinner, usePageKind } from '../components/ui';
 import { Cover } from '../components/Cover';
+import { askDevices } from '../lib/devices';
 import { ICheck, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
 
 const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
@@ -48,9 +49,14 @@ export function AnimePage({ id }: { id: number }) {
   const [catOpen, setCatOpen] = useState(false);
   const [libOpen, setLibOpen] = useState(false);
   const auth = useAppState((s) => s.auth);
+  // Your other devices send their latest progress for this title right away.
+  useEffect(() => askDevices(id), [id]);
   const lib = useAppState((s) => s.localLibrary);
   const cats = useAppState((s) => s.entryCategories[alKey(id)]);
   const readLocal = useAppState((s) => s.readLocal[id]);
+  // Re-reads when resume spots or the local watched marks change (cheap: one show's keys).
+  useAppState((s) => s.watch);
+  const watchedHere = useAppState((s) => s.watchLocal[id]);
   useAppState((s) => s.settings.titleLang);
   useAppState((s) => s.settings.showAdult);
   useAppState((s) => s.settings.blockedTags);
@@ -107,7 +113,8 @@ export function AnimePage({ id }: { id: number }) {
   const key = alKey(media.id);
   const inLib = !!lib[key];
   const authors = (media.staff?.edges ?? []).filter((e) => /story|art|original/i.test(e.role)).map((e) => e.node.name.full);
-  const progress = Math.max(entry?.progress ?? 0, manga ? readLocal ?? 0 : 0);
+  // Episodes / chapters done: AniList's count, or what this device (and your others) recorded, whichever is further.
+  const progress = Math.max(entry?.progress ?? 0, manga ? readLocal ?? 0 : Math.max(watchedHere ?? 0, watchedUpTo(getState(), id)));
 
   return (
     <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? undefined }}>
@@ -753,7 +760,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       let lastError = '';
       const pool = new Map<string, ExtSearchItem>();
       const searches = searchQueries(media)
-        .slice(0, 4)
+        .slice(0, 5)
         .map((q) => searchSource(extId, q).then((r) => ({ r }), (e) => ({ r: [] as ExtSearchItem[], e: String(e?.message ?? e) })));
       for (const s of searches) {
         const { r, e } = (await s) as { r: ExtSearchItem[]; e?: string };
@@ -788,6 +795,19 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           setAutoState('idle');
           setExtId(first.ext.id);
           return;
+        }
+        // A later season that your sources list under the first season's title, numbered on.
+        if (kindKey === 'anime') {
+          const slice = await findSeasonSlice(media, sources);
+          if (!alive) return;
+          if (slice) {
+            const st3 = getState();
+            setState('mappings', { ...st3.mappings, [mappingKey(media.id, slice.ext.id, st3.settings.audio, kindKey)]: { extId: slice.ext.id, itemId: slice.itemId, title: slice.hit.title } });
+            setState('preferredSource', { ...st3.preferredSource, [media.id]: slice.ext.id });
+            setAutoState('idle');
+            setExtId(slice.ext.id);
+            return;
+          }
         }
         // None of your sources has it: try the extensions in your repositories you haven't installed.
         setAutoState('repos');

@@ -6,7 +6,8 @@ import { playableUrl, sourcePages } from '../lib/extensions';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { addHistory, getState, isIncognito, READER_MODES, setState, updateSettings, useAppState, type ReaderFit, type ReaderMode } from '../state';
+import { addHistory, getState, isIncognito, persistNow, READER_MODES, setState, updateSettings, useAppState, type ReaderFit, type ReaderMode } from '../state';
+import { askDevices } from '../lib/devices';
 import { Segmented, Spinner, Toggle } from '../components/ui';
 import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
 
@@ -158,6 +159,28 @@ export function Reader(props: ReaderProps) {
   const hasPrev = online ? props.index > 0 : queueIdx > 0;
   const hasNext = online ? props.index < props.chapters.length - 1 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
   const posKey = `${mediaId}:c${number}`;
+  /** The saved copy this chapter opened with, and this reader's own last save time (see progressMerge). */
+  const readBase = useRef(0);
+  const readMine = useRef(0);
+  const readFor = useRef('');
+  if (readFor.current !== posKey) {
+    readFor.current = posKey;
+    readBase.current = getState().readPos[posKey]?.at ?? 0;
+    readMine.current = 0;
+  }
+  useEffect(() => askDevices(mediaId), [mediaId]);
+  // Leaving or hiding the app: what was read is written to disk at once.
+  useEffect(() => {
+    const now = () => persistNow('readPos', 'readLocal', 'history');
+    const onVis = () => document.visibilityState === 'hidden' && now();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', now);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', now);
+      now();
+    };
+  }, []);
 
   // The first time the reader opens (each launch), show where to tap.
   const [tapHint, setTapHint] = useState(() =>
@@ -212,6 +235,8 @@ export function Reader(props: ReaderProps) {
   const fit: ReaderFit = s.readerFit ?? 'screen';
   const markedRead = useRef(false);
   const restored = useRef(false);
+  /** Webtoon: the restored page while the layout settles (-1 when not restoring). */
+  const holding = useRef(-1);
   // Reading mode: the series' own choice, else what long-strip detection picked, else the default.
   const mode: ReaderMode = seriesMode ?? autoMode ?? s.readerMode;
   const paged = mode !== 'webtoon';
@@ -292,7 +317,17 @@ export function Reader(props: ReaderProps) {
   // Save position + mark read at the end
   useEffect(() => {
     if (!pages || isIncognito()) return;
-    setState('readPos', { ...getState().readPos, [posKey]: { page, total: pages.length, at: Date.now() } });
+    const prev = getState().readPos[posKey];
+    if (prev && prev.page === page && prev.total === pages.length && readMine.current === prev.at) {
+      // Same page as this reader's last save: nothing new.
+    } else {
+      // Follows on from this reader's own last save or the copy it opened with (see progressMerge).
+      const own = !!prev && (readMine.current === prev.at || prev.at <= readBase.current);
+      const base = prev ? (own ? prev.at : readBase.current) : 0;
+      const at = Date.now();
+      readMine.current = at;
+      setState('readPos', { ...getState().readPos, [posKey]: { page, total: pages.length, at, ...(base ? { b: base } : {}) } });
+    }
     if (readEnough && !markedRead.current) {
       markedRead.current = true;
       const st = getState();
@@ -447,6 +482,7 @@ export function Reader(props: ReaderProps) {
         if (el.getBoundingClientRect().top <= line) cur = Number(el.dataset.index) || 0;
       });
       if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) cur = pages.length - 1;
+      if (holding.current >= 0) return; // still settling on the restored page
       setPage(cur);
     };
     let raf = 0;
@@ -455,12 +491,35 @@ export function Reader(props: ReaderProps) {
       raf = requestAnimationFrame(update);
     };
     root.addEventListener('scroll', onScroll, { passive: true });
+    // Restoring the saved page: pages above it are still loading and change height, which used to push the
+    // reading line back and save an earlier page over the real one. Keep the saved page in view (and saved)
+    // until the layout settles or you scroll yourself.
+    let ro: ResizeObserver | null = null;
+    let hold: number | undefined;
+    const release = () => {
+      holding.current = -1;
+      ro?.disconnect();
+      ro = null;
+      clearTimeout(hold);
+      for (const ev of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) window.removeEventListener(ev, release, true);
+    };
     if (!restored.current) {
       restored.current = true;
       const target = page;
-      if (target > 0) setTimeout(() => root.querySelector(`[data-index="${target}"]`)?.scrollIntoView(), 60);
+      if (target > 0) {
+        holding.current = target;
+        const snap = () => root.querySelector(`[data-index="${target}"]`)?.scrollIntoView();
+        setTimeout(snap, 60);
+        if (typeof ResizeObserver !== 'undefined') {
+          ro = new ResizeObserver(() => holding.current === target && snap());
+          for (const el of Array.from(root.children)) ro.observe(el);
+        }
+        hold = window.setTimeout(release, 6000);
+        for (const ev of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) window.addEventListener(ev, release, { capture: true, passive: true });
+      }
     }
     return () => {
+      release();
       root.removeEventListener('scroll', onScroll);
       cancelAnimationFrame(raf);
     };

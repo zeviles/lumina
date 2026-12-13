@@ -19,13 +19,16 @@ import type { ExtMeta } from '../types';
 import { Relay } from './relay';
 import { availableMap, refreshRepos } from './repos';
 import { toast } from './toast';
-import { mergeBy, pickHistory, pickRead, pickWatch } from './progressMerge';
+import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressMerge';
 
 const STORE = 'lumina.devices.v1';
 /** Heartbeat: devices say they're here this often, even with nothing new. */
 const TICK_MS = 20_000;
-/** Seen within this long counts as online (three heartbeats, so one lost message doesn't matter). */
-const ONLINE_MS = 65_000;
+/**
+ * Seen within this long counts as online: four heartbeats, so a lost message or two (or a timer the system
+ * delayed while the app was in the background) doesn't show a device that is on as offline.
+ */
+const ONLINE_MS = 90_000;
 const CODE_ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32: no I, L, O, U
 
 export interface DevicePeer {
@@ -163,10 +166,16 @@ export interface DevicesView {
   pairing: '' | 'working' | 'done' | 'error';
   pairMsg: string;
   connected: boolean;
+  /** Relay brokers connected, of how many. */
+  links: number;
+  linksOf: number;
+  /** The last thing that went wrong while syncing, if anything. */
+  problem: string;
 }
 let pairing: DevicesView['pairing'] = '';
 let pairMsg = '';
 let connected = false;
+let problem = '';
 let view: DevicesView | null = null;
 const listeners = new Set<() => void>();
 function emit() {
@@ -188,6 +197,9 @@ function getView(): DevicesView {
     pairing,
     pairMsg,
     connected,
+    links: relay?.upCount() ?? 0,
+    linksOf: relay?.size() ?? 3,
+    problem,
   };
   return view;
 }
@@ -200,7 +212,7 @@ setInterval(() => {
 }, 10_000);
 
 // ───── what is synced ─────
-const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'mappings', 'preferredSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
+const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'watchLocal', 'mappings', 'preferredSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
 type Full = Partial<Pick<AppState, (typeof FULL_KEYS)[number]>> & { settings?: Partial<Settings>; stamps?: Record<string, number> };
 /** Settings shared with your other devices (Sub / Dub, player, reader, look…). Device-only ones stay. */
 function sharedSettings(): Partial<Settings> {
@@ -208,7 +220,7 @@ function sharedSettings(): Partial<Settings> {
   for (const k of DEVICE_SETTINGS) delete out[k];
   return out;
 }
-type Progress = Partial<Pick<AppState, 'watch' | 'readPos' | 'readLocal' | 'history'>>;
+type Progress = Partial<Pick<AppState, 'watch' | 'readPos' | 'readLocal' | 'watchLocal' | 'history'>>;
 
 /** Everything worth sharing. Extension code isn't sent: each device installs it from the repository. */
 function fullPayload(): Full {
@@ -237,18 +249,16 @@ function hashStr(s: string) {
 
 function absorbProgress(p: Progress) {
   const s = getState();
-  // Furthest point wins for the same episode / chapter (see progressMerge): a second device that opened it
-  // before your progress arrived no longer resets it.
+  // The newest save wins for the same episode / chapter, to the second; a save made without knowing about a
+  // further one (a second device opened it before your progress arrived) doesn't reset it (see progressMerge).
   const w = mergeBy(s.watch, p.watch, pickWatch);
   if (w) setState('watch', w);
   const r = mergeBy(s.readPos, p.readPos, pickRead);
   if (r) setState('readPos', r);
-  if (p.readLocal && typeof p.readLocal === 'object') {
-    const out = { ...s.readLocal };
-    let changed = false;
-    for (const [k, v] of Object.entries(p.readLocal)) if (typeof v === 'number' && v > (out[k] ?? 0)) ((out[k] = v), (changed = true));
-    if (changed) setState('readLocal', out);
-  }
+  const rl = mergeMax(s.readLocal, p.readLocal);
+  if (rl) setState('readLocal', rl);
+  const wl = mergeMax(s.watchLocal ?? {}, p.watchLocal);
+  if (wl) setState('watchLocal', wl);
   if (Array.isArray(p.history) && p.history.length) {
     const map = new Map(s.history.map((h) => [h.key, h]));
     let changed = false;
@@ -355,15 +365,18 @@ let running = false;
 const parts = new Map<string, { n: number; got: (string | undefined)[]; at: number }>();
 const CHUNK = 40_000;
 
-async function publish(topic: string, sealed: string) {
-  if (!relay) return;
-  if (sealed.length <= CHUNK) return void relay.send(topic, { f: st().me, x: sealed });
+/** Sends through the relay. False if no broker took it (all down): the caller tries again later. */
+async function publish(topic: string, sealed: string): Promise<boolean> {
+  if (!relay) return false;
+  if (sealed.length <= CHUNK) return relay.send(topic, { f: st().me, x: sealed });
   const id = randId(8);
   const n = Math.ceil(sealed.length / CHUNK);
+  let ok = true;
   for (let i = 0; i < n; i++) {
-    relay.send(topic, { f: st().me, c: { id, n, i, d: sealed.slice(i * CHUNK, (i + 1) * CHUNK) } });
+    ok = relay.send(topic, { f: st().me, c: { id, n, i, d: sealed.slice(i * CHUNK, (i + 1) * CHUNK) } }) && ok;
     await new Promise((r) => setTimeout(r, 40));
   }
+  return ok;
 }
 /** Reassembles chunked messages; returns the sealed string once complete. */
 function collect(m: any): string | null {
@@ -379,12 +392,19 @@ function collect(m: any): string | null {
   return p.got.join('');
 }
 
-async function sendGroup(o: Record<string, unknown>, to?: string) {
+async function sendGroup(o: Record<string, unknown>, to?: string): Promise<boolean> {
   // Incognito still sends (so this device shows as online and gets everything); only progress is held back (tickOnce).
-  if (!gKey || !topics || !st().on) return;
+  if (!gKey || !topics || !st().on) return false;
   const s = st();
   const msg = { ...o, from: s.me, name: s.name, peers: s.peers };
-  await publish(to ? topics.inbox(to) : topics.all, await seal(gKey, msg));
+  const ok = await publish(to ? topics.inbox(to) : topics.all, await seal(gKey, msg));
+  if (!ok) setProblem('The sync relay is unreachable right now: changes are kept and sent once it is back.');
+  return ok;
+}
+function setProblem(p: string) {
+  if (p === problem) return;
+  problem = p;
+  emit();
 }
 
 /** Learns names and members from any message. */
@@ -424,7 +444,29 @@ const answered = new Map<string, number>();
 let lastHi = 0;
 
 async function onGroup(raw: any) {
+  try {
+    await handleGroup(raw);
+  } catch (e: any) {
+    console.error('[devices] message failed', e);
+    setProblem(`A change from another device couldn’t be applied: ${e?.message ?? e}`);
+  }
+}
+/** What each device confirmed it received (ack-capable devices only, 0.8.8+). */
+const acks = new Map<string, { up: number; big: string; bigSentAt: number }>();
+const askedAt = new Map<string, number>();
+async function handleGroup(raw: any) {
   if (!gKey) return;
+  // Every piece of a long message shows its sender is there, even before the whole message is in (a big
+  // library arrives in pieces, and a lost piece used to leave that device looking offline for a minute).
+  const f = typeof raw?.f === 'string' ? raw.f : '';
+  if (f && f !== st().me && st().peers[f]) {
+    const p = st().peers[f];
+    if (Date.now() - p.seen > 5_000) {
+      const wasOff = Date.now() - p.seen >= ONLINE_MS;
+      store = { ...st(), peers: { ...st().peers, [f]: { ...p, seen: Date.now() } } };
+      if (wasOff) emit();
+    }
+  }
   const sealed = collect(raw);
   if (!sealed) return;
   const m = await unseal(gKey, sealed);
@@ -432,22 +474,47 @@ async function onGroup(raw: any) {
   if (removed.has(m.from)) return;
   learn(m);
   if (!st().on) return;
+  // Confirm what arrived, so the sender stops repeating it (or sends it again if this never comes).
+  const confirm = (extra: Record<string, unknown>) => void sendGroup({ t: 'got', ...extra }, m.from);
   switch (m.t) {
     case 'hi': {
-      // A device just started or joined: send it everything (and its own data comes with its 'full').
+      // A device just started, joined or reconnected: send it everything (its own data comes with its 'full').
       const last = answered.get(m.from) ?? 0;
-      if (Date.now() - last < 20_000) return;
+      if (Date.now() - last < 8_000) return;
       answered.set(m.from, Date.now());
-      return sendGroup({ t: 'full', data: fullPayload() }, m.from);
+      return void sendGroup({ t: 'full', data: fullPayload(), n: Date.now(), sig: bigSig() }, m.from);
     }
     case 'full':
       await absorbFull(m.data ?? {});
       markSynced(m.from);
+      if (typeof m.n === 'number') confirm({ n: m.n, sig: m.sig });
+      setProblem('');
       return;
     case 'up':
       absorbProgress(m.p ?? {});
       markSynced(m.from);
+      if (typeof m.n === 'number') confirm({ n: m.n });
+      setProblem('');
       return;
+    case 'got': {
+      const a = acks.get(m.from) ?? { up: 0, big: '', bigSentAt: 0 };
+      if (typeof m.n === 'number' && m.n > a.up) a.up = m.n;
+      if (typeof m.sig === 'string') a.big = m.sig;
+      acks.set(m.from, a);
+      return;
+    }
+    case 'ask': {
+      // Another device opened a show or chapter: send it our latest progress for it straight away.
+      const id = Number(m.m);
+      if (!Number.isFinite(id) || !id) return;
+      const k = `${m.from}:${id}`;
+      if (Date.now() - (askedAt.get(k) ?? 0) < 3000) return;
+      askedAt.set(k, Date.now());
+      if (getState().settings.incognito) return;
+      const p = progressFor(id);
+      if (Object.keys(p).length) void sendGroup({ t: 'up', p, n: Date.now() }, m.from);
+      return;
+    }
     case 'move': {
       // The group merged into another one: follow it.
       if (typeof m.g === 'string' && typeof m.k === 'string' && m.g !== st().g) {
@@ -494,10 +561,17 @@ function tickNow(): Promise<void> {
 async function tickOnce() {
   if (!st().on || !gKey) return;
   const s = getState();
-  // Changes from the last minute go out again with each send: relay messages can be lost on the way, and
-  // merging the same change twice is harmless (the newest one always wins).
-  const since = lastSent - 60_000;
   const now = Date.now();
+  // Changes since the last send go out, and the last minute's again (relay messages can be lost on the way;
+  // merging the same change twice is harmless). Devices that confirm what they got (0.8.8+) are also sent
+  // everything since their last confirmation, so a change is never dropped by a lost message.
+  let since = lastSent - 60_000;
+  const online = Object.entries(st().peers).filter(([, p]) => now - p.seen < ONLINE_MS);
+  for (const [id] of online) {
+    const a = acks.get(id);
+    if (a?.up) since = Math.min(since, a.up - 5_000);
+  }
+  since = Math.max(since, now - 7 * 24 * 3600_000);
   const pick = <T extends { at: number }>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v && v.at > since));
   const p: Progress = {};
   // Incognito: what you watch or read now isn't shared (it isn't saved either).
@@ -505,20 +579,61 @@ async function tickOnce() {
   const watch = pick(s.watch);
   const readPos = pick(s.readPos);
   const history = s.history.filter((h) => h.at > since);
-  const rl = JSON.stringify(s.readLocal);
+  const rl = JSON.stringify([s.readLocal, s.watchLocal]);
   if (!quiet) {
     if (Object.keys(watch).length) p.watch = watch;
     if (Object.keys(readPos).length) p.readPos = readPos;
     if (history.length) p.history = history;
-    if (rl !== lastReadLocal) p.readLocal = s.readLocal;
+    if (rl !== lastReadLocal || since < lastSent - 60_000) {
+      p.readLocal = s.readLocal;
+      p.watchLocal = s.watchLocal;
+    }
   }
   const big = bigSig();
-  if (big !== lastBig) await sendGroup({ t: 'full', data: fullPayload() });
-  else if (Object.keys(p).length) await sendGroup({ t: 'up', p });
-  else await sendGroup({ t: 'beat' });
+  let ok: boolean;
+  if (big !== lastBig) ok = await sendGroup({ t: 'full', data: fullPayload(), n: now, sig: big });
+  else if (Object.keys(p).length) ok = await sendGroup({ t: 'up', p, n: now });
+  else ok = await sendGroup({ t: 'beat' });
+  // Not sent (relay down): keep everything for the next try.
+  if (!ok) return;
+  if (big !== lastBig) for (const [id] of online) acks.set(id, { ...(acks.get(id) ?? { up: 0, big: '' }), bigSentAt: now });
   lastBig = big;
   lastReadLocal = rl;
   lastSent = now - 1000;
+  // A device that confirms messages but hasn't confirmed our current library / settings within a minute
+  // (the big message was lost, or arrived in pieces that didn't all make it): send it to that device again.
+  for (const [id] of online) {
+    const a = acks.get(id);
+    if (!a || !a.up || a.big === big || now - a.bigSentAt < 60_000) continue;
+    a.bigSentAt = now;
+    void sendGroup({ t: 'full', data: fullPayload(), n: now, sig: big }, id);
+  }
+}
+
+/** This device's progress for one show (resume spots, pages, watched / read marks, history). */
+function progressFor(mediaId: number): Progress {
+  const s = getState();
+  const prefix = `${mediaId}:`;
+  const only = <T,>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([k]) => k.startsWith(prefix)));
+  const p: Progress = {};
+  const w = only(s.watch);
+  const r = only(s.readPos);
+  if (Object.keys(w).length) p.watch = w;
+  if (Object.keys(r).length) p.readPos = r;
+  if (s.watchLocal?.[mediaId]) p.watchLocal = { [mediaId]: s.watchLocal[mediaId] };
+  if (s.readLocal[mediaId]) p.readLocal = { [mediaId]: s.readLocal[mediaId] };
+  const h = s.history.filter((x) => x.mediaId === mediaId);
+  if (h.length) p.history = h;
+  return p;
+}
+
+/**
+ * Asks your other devices for their latest progress in a show (opening it, or starting an episode / chapter):
+ * answers arrive within a second or two, instead of at their next heartbeat.
+ */
+export function askDevices(mediaId: number) {
+  if (!gKey || !st().on || !Object.keys(st().peers).length) return;
+  void sendGroup({ t: 'ask', m: mediaId });
 }
 
 // ───── pairing ─────
@@ -633,10 +748,14 @@ export const clearPairStatus = () => {
   emit();
 };
 /** Sends everything now (Settings "Sync now"). */
-export async function syncDevicesNow() {
+export async function syncDevicesNow(): Promise<boolean> {
+  relay?.check();
+  if (relay && !(await relay.whenReady(6000))) return false;
   lastBig = '';
-  await sendGroup({ t: 'hi' });
+  lastHi = Date.now();
+  const ok = await sendGroup({ t: 'hi' });
   await tickNow();
+  return ok;
 }
 
 // ───── lifecycle ─────
@@ -645,6 +764,19 @@ async function begin(announce: boolean) {
   if (!s.on) return;
   const r = new Relay();
   relay = r;
+  // A broker came back (or connected late): whatever was sent while none were up was lost, so ask the others
+  // for their data again and send ours.
+  r.onUp = () => {
+    if (relay !== r || !gKey) return;
+    connected = true;
+    setProblem('');
+    emit();
+    if (Date.now() - lastHi > 15_000 && Object.keys(st().peers).length) {
+      lastHi = Date.now();
+      void sendGroup({ t: 'hi' });
+    }
+    void tickNow();
+  };
   gKey = await aesKey(unb64u(s.k));
   pairKey = await codeKey(s.code);
   const base = await groupBase(s.g);
@@ -657,6 +789,7 @@ async function begin(announce: boolean) {
   if (relay !== r) return;
   if (Object.keys(st().peers).length || announce) {
     // Ask everyone for their data, and share ours.
+    lastHi = Date.now();
     await sendGroup({ t: 'hi' });
     lastBig = '';
     await tickNow();
@@ -668,7 +801,7 @@ async function begin(announce: boolean) {
 
 // ───── sync as you go ─────
 /** The parts of the app's state that other devices get. */
-const SYNCED = ['watch', 'readPos', 'readLocal', 'history', 'settings', ...FULL_KEYS] as const;
+const SYNCED = ['watch', 'readPos', 'readLocal', 'watchLocal', 'history', 'settings', ...FULL_KEYS] as const;
 let unwatch: (() => void) | null = null;
 let soon: number | undefined;
 let firstChange = 0;

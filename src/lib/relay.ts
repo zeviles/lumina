@@ -8,7 +8,17 @@
 //
 // The MQTT 3.1.1 subset used here (connect, subscribe, publish QoS 0, ping) is small enough to write out.
 
-const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+const PUBLIC_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+/** Tests only: localStorage "lumina.dev.brokers" = JSON list of broker URLs (e.g. a local test broker). */
+function brokers(): string[] {
+  try {
+    const dev = JSON.parse(localStorage.getItem('lumina.dev.brokers') || 'null');
+    if (Array.isArray(dev) && dev.length && dev.every((u) => typeof u === 'string' && /^wss?:\/\//.test(u))) return dev;
+  } catch {
+    /* not set */
+  }
+  return PUBLIC_BROKERS;
+}
 
 type Handler = (payload: any) => void;
 
@@ -45,6 +55,7 @@ class Broker {
     private url: string,
     private topics: () => string[],
     private onPublish: (topic: string, payload: Uint8Array) => void,
+    private onReady: () => void = () => {},
   ) {
     this.connect();
   }
@@ -113,6 +124,7 @@ class Broker {
       this.retry = 0;
       for (const t of this.topics()) this.subscribe(t);
       this.lastRx = Date.now();
+      this.onReady();
       // Ping every 20 s. The broker always answers, so a minute of silence means the connection died without
       // saying so (Wi-Fi change, sleep, a router dropping it): reconnect instead of sending into nothing.
       clearInterval(this.ping);
@@ -184,8 +196,26 @@ export class Relay {
   private brokers: Broker[];
   private handlers = new Map<string, Handler>();
   private seen = new Map<string, number>();
+  /** Called when a broker (re)connects and has subscribed: messages sent while all were down were lost. */
+  onUp: (() => void) | null = null;
   constructor() {
-    this.brokers = BROKERS.map((u) => new Broker(u, () => [...this.handlers.keys()], (t, p) => this.deliver(t, p)));
+    this.brokers = brokers().map(
+      (u) =>
+        new Broker(
+          u,
+          () => [...this.handlers.keys()],
+          (t, p) => this.deliver(t, p),
+          () => setTimeout(() => this.onUp?.(), 300),
+        ),
+    );
+  }
+  /** How many brokers there are. */
+  size() {
+    return this.brokers.length;
+  }
+  /** How many brokers are connected and answering. */
+  upCount() {
+    return this.brokers.filter((b) => b.ready && !b.stale()).length;
   }
   /** Resolves once at least one broker is connected (or after `ms`). */
   whenReady(ms = 8000) {

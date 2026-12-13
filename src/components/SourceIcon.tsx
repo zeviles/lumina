@@ -39,9 +39,26 @@ function siteOf(e: ExtMeta): string | undefined {
 /** Every image worth trying for an extension, best first. */
 export function extIconCandidates(e: ExtMeta, remote?: ExtMeta): string[] {
   const site = siteOf(e) ?? (remote && siteOf(remote));
-  return [e.icon, remote?.icon, repoFolderIcon(e), remote && repoFolderIcon(remote), site && `https://${site}/favicon.ico`].filter(
-    (u, i, a): u is string => !!u && a.indexOf(u) === i,
-  );
+  // Mihon / Aniyomi extensions keep the same package name in every repository, and the big community
+  // repositories publish an icon for each: a good guess for an extension whose own repository has none.
+  const pkg = /^eu\.kanade\.tachiyomi\.(anime)?extension\.[\w.]+$/i.test(e.id) ? e.id : undefined;
+  const community = pkg
+    ? /\.animeextension\./i.test(pkg)
+      ? [`https://raw.githubusercontent.com/yuzono/anime-repo/repo/icon/${pkg}.png`, `https://raw.githubusercontent.com/Kohi-den/extensions/main/icon/${pkg}.png`]
+      : [`https://raw.githubusercontent.com/keiyoushi/extensions/repo/icon/${pkg}.png`]
+    : [];
+  return [
+    e.icon,
+    remote?.icon,
+    repoFolderIcon(e),
+    remote && repoFolderIcon(remote),
+    ...community,
+    // The site's own icon: its favicon, then icon services that find one for any site (many sites have no
+    // /favicon.ico, or block requests to it).
+    site && `https://${site}/favicon.ico`,
+    site && `https://icons.duckduckgo.com/ip3/${site}.ico`,
+    site && `https://www.google.com/s2/favicons?domain=${encodeURIComponent(site)}&sz=64`,
+  ].filter((u, i, a): u is string => !!u && a.indexOf(u) === i);
 }
 
 /** The owner's avatar for repositories hosted on GitHub, Codeberg/Gitea/Forgejo or GitLab. */
@@ -79,14 +96,21 @@ export function repoIconCandidates(url: string, icon?: string): string[] {
  * An extension's or repository's own icon. It tries each candidate image in turn and ends on a
  * coloured monogram, so a missing or blocked icon never shows as a broken image.
  */
+/** Which candidate worked (or that none did) per icon, so lists don't try the broken ones again on every visit. */
+const found = new Map<string, number>();
+const ICON_SERVICE = /icons\.duckduckgo\.com|google\.com\/s2\/favicons/;
+
 export function SourceIcon({ name, candidates, size = 42, className }: { name: string; candidates: string[]; size?: number; className?: string }) {
   const key = candidates.join('|');
-  const [i, setI] = useState(0);
+  const [i, setI] = useState(() => found.get(key) ?? 0);
   const [loaded, setLoaded] = useState(false);
   useEffect(() => {
-    setI(0);
+    setI(found.get(key) ?? 0);
     setLoaded(false);
   }, [key]);
+  useEffect(() => {
+    if (i >= candidates.length) found.set(key, i);
+  }, [i, key, candidates.length]);
   const src = candidates[i];
   const hue = hueOf(name);
   return (
@@ -106,8 +130,13 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
           referrerPolicy="no-referrer"
           onLoad={(ev) => {
             // Tiny or blank favicons (1×1 trackers, empty placeholders) look worse than the monogram.
-            if ((ev.currentTarget.naturalWidth || 0) < 8) setI((x) => x + 1);
-            else setLoaded(true);
+            // Icon services answer unknown sites with a small generic globe.
+            const w = ev.currentTarget.naturalWidth || 0;
+            if (w < 8 || (ICON_SERVICE.test(src) && w < 24)) setI((x) => x + 1);
+            else {
+              found.set(key, i);
+              setLoaded(true);
+            }
           }}
           onError={() => setI((x) => x + 1)}
         />

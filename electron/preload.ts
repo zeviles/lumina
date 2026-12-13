@@ -12,6 +12,8 @@ contextBridge.exposeInMainWorld('lumina', {
   store: {
     getAll: () => invoke('store:getAll'),
     set: (key: string, value: unknown) => invoke('store:set', key, value),
+    // Written to disk before this returns: for the last save when the window closes or the app is hidden.
+    setNow: (key: string, value: unknown) => ipcRenderer.sendSync('store:setNow', key, value),
   },
   anilistLogin: (clientId: string, mode?: string) => invoke('anilist:login', clientId, mode),
   anilistRedirect: 'http://127.0.0.1:47561/callback',

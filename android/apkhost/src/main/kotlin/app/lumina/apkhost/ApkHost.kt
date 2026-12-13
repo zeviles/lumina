@@ -494,6 +494,38 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String): JsonArray
                         Regex("""\bsub""").containsMatchIn(q) -> put("audio", "sub")
                     }
                     put("headers", buildJsonObject { headers.forEach { (k, value) -> put(k, value) } })
+                    // Opening / ending times the source knows for this exact video (they line up with it,
+                    // unlike crowd-sourced times taken from another cut of the episode).
+                    val marks = runCatching { v.timestamps }.getOrNull().orEmpty()
+                        .filter { it.end > it.start && it.start >= 0 }
+                        .mapNotNull { t ->
+                            val kind = when (t.type) {
+                                eu.kanade.tachiyomi.animesource.model.ChapterType.Opening,
+                                eu.kanade.tachiyomi.animesource.model.ChapterType.MixedOp -> "op"
+                                eu.kanade.tachiyomi.animesource.model.ChapterType.Ending -> "ed"
+                                eu.kanade.tachiyomi.animesource.model.ChapterType.Recap -> "recap"
+                                else -> {
+                                    val n = t.name.lowercase()
+                                    when {
+                                        Regex("""\b(op|opening|intro)\b""").containsMatchIn(n) -> "op"
+                                        Regex("""\b(ed|ending|outro|credits)\b""").containsMatchIn(n) -> "ed"
+                                        Regex("""\brecap\b""").containsMatchIn(n) -> "recap"
+                                        else -> null
+                                    }
+                                }
+                            }
+                            kind?.let { t to it }
+                        }
+                    if (marks.isNotEmpty()) {
+                        put(
+                            "skips",
+                            buildJsonArray {
+                                marks.forEach { (t, kind) ->
+                                    add(buildJsonObject { put("type", kind); put("start", t.start); put("end", t.end) })
+                                }
+                            },
+                        )
+                    }
                     put(
                         "subtitles",
                         buildJsonArray {

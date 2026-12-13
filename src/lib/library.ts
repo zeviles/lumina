@@ -100,6 +100,21 @@ function trackedTitles(): Tracked[] {
       itemId: m.itemId,
     });
   }
+  // Titles you watched or read recently that a source was matched to (opened from search, a party, a link…)
+  // but never added to the library or given a preferred source: their new episodes / chapters count too.
+  const recent = Date.now() - 60 * 24 * 3600_000;
+  for (const h of s.history) {
+    if (h.at < recent || !(h.mediaId > 0)) continue;
+    const kind = h.kind === 'manga' ? 'manga' : 'anime';
+    if ([...out.values()].some((t) => t.mediaId === h.mediaId)) continue;
+    for (const extId of Object.keys(s.installed)) {
+      if (s.disabledExts.includes(extId)) continue;
+      const m = findMapping(s.mappings, h.mediaId, extId, s.settings.audio, kind);
+      if (!m) continue;
+      out.set(`${h.mediaId}:${extId}`, { key: alKey(h.mediaId), mediaId: h.mediaId, kind: h.kind, title: h.title ?? m.title, cover: h.cover, extId, itemId: m.itemId });
+      break;
+    }
+  }
   return [...out.values()];
 }
 
@@ -129,11 +144,17 @@ export async function checkLibraryUpdates(notify = true): Promise<number> {
           const count = items?.length ?? 0;
           const latest = Math.max(0, ...(items ?? []).map((x) => x.number));
           const ck = `${t.mediaId}:${t.extId}`;
-          const prev = getState().knownCounts[ck];
-          if (prev !== undefined && count > prev) {
-            found.push({ key: t.key, mediaId: t.mediaId, kind: t.kind, title: t.title, cover: t.cover, count: count - prev, latest, extId: t.extId, at: Date.now() });
+          const known = getState().knownCounts;
+          const prev = known[ck];
+          // The newest number too: a source that drops old episodes (or replaces a placeholder) can add one
+          // without the count going up.
+          const prevLatest = known[`${ck}#n`];
+          const more = prev !== undefined ? count - prev : 0;
+          const newer = prevLatest !== undefined ? Math.floor(latest) - Math.floor(prevLatest) : 0;
+          if (more > 0 || newer > 0) {
+            found.push({ key: t.key, mediaId: t.mediaId, kind: t.kind, title: t.title, cover: t.cover, count: Math.max(more, newer), latest, extId: t.extId, at: Date.now() });
           }
-          setState('knownCounts', { ...getState().knownCounts, [ck]: count });
+          if (count > 0) setState('knownCounts', { ...getState().knownCounts, [ck]: count, [`${ck}#n`]: latest });
         } catch {
           /* source failed: logged in the extension log */
         }

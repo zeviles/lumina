@@ -12,6 +12,7 @@
 //   - The host is in charge: max 10 people, can lock the room and remove people.
 //   - Each person's AniList is updated by their own Lumina (their own account), as with normal watching.
 import Peer, { type DataConnection } from 'peerjs';
+import { profilePic, safeAvatar } from './profile';
 import { useSyncExternalStore } from 'react';
 import { getState, subscribeState, updateSettings } from '../state';
 import { openPlayer, navigate } from '../nav';
@@ -570,14 +571,26 @@ function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
 // ───────────── Shared state ─────────────
 let peer: Peer | null = null;
 let hostConn: Link | null = null; // guest → host
-const guests = new Map<string, { conn: Link; member: PartyMember | null; times: number[] }>();
+const guests = new Map<string, { conn: Link; member: PartyMember | null; times: number[]; heard: number }>();
 let relay: Relay | null = null;
 let heartbeat: number | undefined;
 let pinger: number | undefined;
 
+/** This install of Lumina, the same every time (a second window or a reconnect is recognised as the same person). */
+function partyUid(): string {
+  let id = localStorage.getItem('lumina.partyUid');
+  if (!id) localStorage.setItem('lumina.partyUid', (id = 'u' + Math.random().toString(36).slice(2, 12) + Date.now().toString(36)));
+  return id;
+}
+/** Guests (host side): who each connection is, to keep one seat per person. */
+const guestIds = new Map<string, { uid: string; acct: number }>();
+/** Guest side: when the host was last heard from, and whether a reconnect is under way. */
+let lastHeard = 0;
+let rejoining = false;
+
 function me(): PartyMember {
   const u = getState().auth?.user;
-  return { id: peer?.id ?? '', name: cleanName(u?.name ?? getState().settings.partyName ?? 'Guest'), avatar: u?.avatar ?? undefined };
+  return { id: peer?.id ?? '', name: cleanName(u?.name ?? getState().settings.partyName ?? 'Guest'), avatar: safeAvatar(profilePic()) };
 }
 function addChat(m: ChatMsg) {
   set({ chat: [...snap.chat, m].slice(-80) });
@@ -613,6 +626,7 @@ export function leaveParty(reason = '') {
   pendingAcks.clear();
   seenSeq.clear();
   hostEpKey = '';
+  guestIds.clear();
   readySent = '';
   lastStateSent = 0;
   clockOffset = 0;
@@ -666,7 +680,12 @@ export async function startParty(): Promise<void> {
     watchStalls();
     watchAudio();
     system('Party started. Tell your friends the code: it works from phones, tablets and PCs, on any network.');
-    heartbeat = window.setInterval(() => void hostBroadcastNow(), HEARTBEAT_MS);
+    heartbeat = window.setInterval(() => {
+      // A guest pings every few seconds: one silent for this long has gone (closed the app, lost the network)
+      // without the connection saying so. Its seat is freed; it rejoins by itself if it is still there.
+      for (const g of guests.values()) if (g.member && Date.now() - g.heard > 35_000) g.conn.close();
+      void hostBroadcastNow();
+    }, HEARTBEAT_MS);
   };
   peer = new Peer(room, { debug: 0, config: RTC_CONFIG });
   peer.on('open', (id) => goLive(id));
@@ -686,7 +705,7 @@ export async function startParty(): Promise<void> {
 
 function acceptGuest(conn: Link) {
   {
-    const g = { conn, member: null as PartyMember | null, times: [] as number[] };
+    const g = { conn, member: null as PartyMember | null, times: [] as number[], heard: Date.now() };
     guests.set(conn.peer, g);
     const helloTimer = setTimeout(() => !g.member && conn.close(), HELLO_TIMEOUT);
     conn.on('data', async (raw) => {
@@ -696,6 +715,7 @@ function acceptGuest(conn: Link) {
       if (g.times.length > 80) return conn.close();
       const m = await open(raw);
       if (!m) return conn.close(); // not invited (wrong key) or tampered
+      g.heard = Date.now();
       if (!g.member) {
         if (m.t !== 'hello') return conn.close();
         clearTimeout(helloTimer);
@@ -704,9 +724,34 @@ function acceptGuest(conn: Link) {
           await sendTo(conn, { t: 'bye', reason: full ? 'The party is full (10 people).' : 'The host has locked the party.' });
           return setTimeout(() => conn.close(), 300);
         }
-        g.member = { id: conn.peer, name: cleanName(m.name), avatar: /^https:\/\//.test(str(m.avatar, 500)) ? str(m.avatar, 500) : undefined };
-        set({ members: [...snap.members, g.member] });
-        system(`${g.member.name} joined`);
+        const uid = str(m.uid, 64);
+        const acct = num(m.acct);
+        if (uid && uid === partyUid()) {
+          await sendTo(conn, { t: 'bye', reason: "You're already the host of this party on this device." });
+          return setTimeout(() => conn.close(), 300);
+        }
+        // The same person again (a second window, the same account on another device, or a reconnect whose old
+        // connection hasn't timed out yet): the new connection takes the seat, the old one is closed.
+        for (const [id, who] of guestIds) {
+          if (id === conn.peer) continue;
+          if ((uid && who.uid === uid) || (acct && who.acct === acct)) {
+            const old = guests.get(id);
+            guestIds.delete(id);
+            if (old) {
+              const sameDevice = uid && who.uid === uid;
+              if (!sameDevice) await sendTo(old.conn, { t: 'bye', reason: 'You joined this party from another device, so this one left.' });
+              old.member = null; // leaves quietly: the new connection is the same person
+              guests.delete(id);
+              set({ members: snap.members.filter((x) => x.id !== id) });
+              setTimeout(() => old.conn.close(), 300);
+            }
+          }
+        }
+        guestIds.set(conn.peer, { uid, acct });
+        g.member = { id: conn.peer, name: cleanName(m.name), avatar: safeAvatar(m.avatar) };
+        const back = !!m.again;
+        set({ members: [...snap.members.filter((x) => x.id !== conn.peer), g.member] });
+        system(back ? `${g.member.name} reconnected` : `${g.member.name} joined`);
         await sendTo(conn, { t: 'welcome', members: snap.members, chat: snap.chat.slice(-20), locked: snap.locked });
         await hostBroadcastNow();
         return broadcast({ t: 'members', members: snap.members }, conn.peer);
@@ -759,7 +804,9 @@ function acceptGuest(conn: Link) {
     });
     conn.on('close', () => {
       clearTimeout(helloTimer);
+      if (guests.get(conn.peer) !== g) return; // replaced by a newer connection of the same person
       guests.delete(conn.peer);
+      guestIds.delete(conn.peer);
       hostUnstall(conn.peer);
       if (g.member) {
         set({ members: snap.members.filter((x) => x.id !== conn.peer) });
@@ -809,25 +856,38 @@ export function setPartyLocked(locked: boolean) {
 }
 
 // ───────────── Guest ─────────────
-export async function joinParty(code: string): Promise<void> {
+export async function joinParty(code: string, again = false): Promise<void> {
   const parsed = normalizeCode(code);
   if (!parsed) throw new Error('Party codes are 6 letters and numbers, like K7M-4QP.');
+  const keepChat = again ? snap.chat : [];
+  // Reconnecting: the party's Sub / Dub stays (putting yours back and switching again would reload the video).
+  const keepAudio = again ? audioBefore : null;
+  if (again) audioBefore = null;
   leaveParty();
+  if (again) audioBefore = keepAudio;
+  lastHeard = Date.now();
+  if (keepChat.length) set({ chat: keepChat });
   let room: string;
   if (parsed.v === 1) {
     await importKey(parsed.k);
     room = ROOM_PREFIX + parsed.room;
   } else room = await fromShortCode(parsed.code);
   set({ status: 'connecting', role: 'guest', code: parsed.v === 2 ? parsed.code : code.trim(), error: '' });
-  const giveUp = setTimeout(() => snap.status === 'connecting' && leaveParty("Couldn't connect to the party. Check the code, and that the host still has the party open."), 45_000);
-  const hello = () => void sendToHost({ t: 'hello', name: me().name, avatar: me().avatar });
+  const failText = again
+    ? 'Lost the connection to the party, and the host is no longer answering. They may have ended it.'
+    : 'No party found with that code. Check it, and that the host still has the party open.';
+  const giveUp = setTimeout(() => snap.status === 'connecting' && snap.role === 'guest' && leaveParty(failText), again ? 30_000 : 25_000);
+  const hello = () => void sendToHost({ t: 'hello', name: me().name, avatar: me().avatar, uid: partyUid(), acct: getState().auth?.user?.id ?? 0, again });
+  /** The party service answered that no party has this code: if the relay doesn't find it either, say so soon. */
+  let noRoom = false;
   let viaRelay = false;
   let myId = 'g' + Math.random().toString(36).slice(2, 12);
 
   // 1) Direct connection (fastest), when both networks allow it.
   peer = new Peer({ debug: 0, config: RTC_CONFIG });
-  peer.on('error', () => {
-    /* the relay takes over */
+  peer.on('error', (e: any) => {
+    // The relay takes over. But "no such party" from the service means the code is most likely wrong.
+    if (String(e?.type ?? '') === 'peer-unavailable') noRoom = true;
   });
   peer.on('open', (id) => {
     if (viaRelay || snap.role !== 'guest') return;
@@ -857,8 +917,15 @@ export async function joinParty(code: string): Promise<void> {
     wireGuest(link, giveUp);
     link.on('open', hello);
     // Knock until the host answers (it may still be connecting to the brokers).
+    let knocks = 0;
     const knock = setInterval(() => {
       if (link.open || hostConn !== link || snap.status !== 'connecting') return clearInterval(knock);
+      // Nobody has answered on either path and the service said there's no such party: the code is wrong.
+      if (noRoom && ++knocks >= 4 && !again) {
+        clearInterval(knock);
+        clearTimeout(giveUp);
+        return leaveParty(failText);
+      }
       link.sendRaw('open');
     }, 2000);
     link.sendRaw('open');
@@ -870,6 +937,7 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
     conn.on('data', async (raw) => {
       const m = await open(raw);
       if (!m) return;
+      if (hostConn === conn) lastHeard = Date.now();
       if (m.t === 'ack') return gotAck(conn, num(m.seq));
       if (!firstTime(conn, m)) return;
       switch (m.t) {
@@ -879,17 +947,25 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
           clearTimeout(giveUp);
           set({
             status: 'live',
-            members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: str(x.avatar, 500) || undefined, host: !!x.host })) : [],
+            members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: safeAvatar(x.avatar), host: !!x.host })) : [],
             chat: Array.isArray(m.chat) ? m.chat.slice(-20).map(cleanChat) : [],
             locked: !!m.locked,
           });
-          system('You joined the party. The host controls what plays; anyone can pause or skip.');
-          pinger = window.setInterval(() => void sendToHost({ t: 'ping', n: Date.now() }), 5000);
+          if (!rejoining) system('You joined the party. The host controls what plays; anyone can pause or skip.');
+          else system('Reconnected to the party.');
+          rejoining = false;
+          lastHeard = Date.now();
+          pinger = window.setInterval(() => {
+            // The host sends something every few seconds. Silence means the connection died without saying so
+            // (a network change, a sleeping laptop): join again, which puts this device back in sync.
+            if (snap.status === 'live' && snap.role === 'guest' && Date.now() - lastHeard > 16_000) return void rejoinParty();
+            void sendToHost({ t: 'ping', n: Date.now() });
+          }, 4000);
           watchStalls();
           watchAudio();
           return;
         case 'members':
-          return set({ members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: str(x.avatar, 500) || undefined, host: !!x.host })) : [] });
+          return set({ members: Array.isArray(m.members) ? m.members.slice(0, PARTY_MAX).map((x: any) => ({ id: str(x.id, 80), name: cleanName(x.name), avatar: safeAvatar(x.avatar), host: !!x.host })) : [] });
         case 'state': {
           // A state older than one already applied (resent, or overtaken on the way) is out of date.
           const sent = num(m.sent);
@@ -909,14 +985,29 @@ function wireGuest(conn: Link, giveUp: ReturnType<typeof setTimeout>) {
           clockSample(num(m.n), num(m.h));
           return;
         case 'bye':
+          rejoining = false;
           return leaveParty(str(m.reason, 200) || 'You left the party.');
       }
     });
     conn.on('close', () => {
       // A retry replaced this connection: not the end of anything.
       if (hostConn !== conn || snap.role !== 'guest') return;
-      if (snap.status === 'live') leaveParty('The party ended (the host left).');
+      // A dropped connection isn't the end of the party: try to get back in (it says so if the host has gone).
+      if (snap.status === 'live') void rejoinParty();
     });
+  }
+}
+/** Guests: the connection to the host dropped. Join the same party again, keeping the chat. */
+async function rejoinParty() {
+  if (rejoining || snap.role !== 'guest' || !snap.code) return;
+  rejoining = true;
+  const code = snap.code;
+  system('Lost the connection to the host: reconnecting…');
+  try {
+    await joinParty(code, true);
+  } catch (e: any) {
+    rejoining = false;
+    leaveParty(String(e?.message ?? e));
   }
 }
 function cleanChat(c: any): ChatMsg {

@@ -189,7 +189,11 @@ export function DeviceSync() {
                 Linked devices{d.peers.length ? ` · ${onlineCount} of ${d.peers.length} online` : ''}
               </b>
               {d.peers.length > 0 && (
-                <button className="btn sm ghost" onClick={() => void syncDevicesNow().then(() => toast('Syncing with your devices…', 'success'))}>
+                <button className="btn sm ghost" onClick={() =>
+                    void syncDevicesNow().then((ok) =>
+                      ok ? toast('Syncing with your devices…', 'success') : toast('Couldn’t reach the sync relay. Check this device is online.', 'error'),
+                    )
+                  }>
                   Sync now
                 </button>
               )}
@@ -228,7 +232,12 @@ export function DeviceSync() {
                 </button>
               </div>
             ))}
-            {!d.connected && <p className="small muted">Connecting to the sync relay…</p>}
+            {!d.connected ? (
+              <p className="small muted">Connecting to the sync relay…</p>
+            ) : (
+              <p className="small muted">Sync relay: {d.links} of {d.linksOf} links up.</p>
+            )}
+            {d.problem && <p className="small" style={{ color: 'var(--warn, #ffcf7a)' }}>{d.problem}</p>}
             {d.peers.length > 0 && (
               <button className="btn sm ghost danger-text" onClick={() => leaveGroup()}>
                 Unlink this device from all of them

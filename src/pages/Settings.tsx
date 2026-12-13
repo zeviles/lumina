@@ -11,6 +11,7 @@ import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, t
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
+import { ProfileSection } from '../components/ProfilePicker';
 import { SubLines } from '../player/SubLines';
 import { SUB_ANIMS, SUB_COLORS, SUB_FONTS, SUB_LOOKS, type SubAnim, type SubFont, type SubLook } from '../lib/subStyle';
 import { IExternal, ISearch, IX } from '../components/icons';
@@ -29,7 +30,7 @@ export function Settings() {
   useEffect(() => {
     const root = pageRef.current;
     if (!root) return;
-    const words = find.toLowerCase().split(/s+/).filter(Boolean);
+    const words = find.toLowerCase().split(/\s+/).filter(Boolean);
     let count = 0;
     for (const sec of root.querySelectorAll<HTMLElement>(':scope > section')) {
       const head = (sec.querySelector('h2')?.textContent ?? '').toLowerCase();
@@ -60,6 +61,7 @@ export function Settings() {
       </div>
       {found === 0 && <div className="muted center-pad">No settings match “{find}”.</div>}
       <Account />
+      <ProfileSection />
 
       <section className="glass card-section">
         <h2>Content</h2>
@@ -227,7 +229,7 @@ function Account() {
       <h2>AniList account</h2>
       {auth ? (
         <div className="account">
-          {auth.user.avatar && <img src={auth.user.avatar} alt="" />}
+          {(s.profilePic || auth.user.avatar) && <img src={s.profilePic || auth.user.avatar} alt="" referrerPolicy="no-referrer" />}
           <div>
             <div className="account-name">{auth.user.name}</div>
             <div className="muted">Anime and manga progress, lists, scores and dates sync with AniList. Your login is stored encrypted.</div>

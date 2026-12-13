@@ -10,7 +10,7 @@ export interface CatalogTitle {
   cover?: string;
   type?: string;
   year?: number;
-  from: 'MyAnimeList' | 'MangaDex';
+  from: 'MyAnimeList' | 'MangaDex' | 'Shikimori';
   mal?: number;
   al?: number;
   adult?: boolean;
@@ -29,16 +29,25 @@ export interface CatalogHits {
 export const NO_HITS: CatalogHits = { al: [], mal: [], titles: [] };
 
 const cache = new Map<string, Promise<CatalogHits>>();
-/** A catalogue that just failed is skipped for a while, so a dead one never slows search down. */
+/**
+ * A catalogue that keeps failing is skipped for a while, so a dead one never slows search down. One slow answer
+ * doesn't count (Jikan is often slow for a moment): only two failures in a row, and then only for a few minutes.
+ */
 const downUntil = new Map<string, number>();
-function cached(key: string, fn: () => Promise<CatalogHits>) {
+const fails = new Map<string, number>();
+function cached(key: string, fn: () => Promise<CatalogHits>, ms = 5000) {
   const site = key.split(':')[0];
   if ((downUntil.get(site) ?? 0) > Date.now()) return Promise.resolve(NO_HITS);
   if (!cache.has(key)) {
-    const p = withLimit(fn(), 3000).catch((e) => {
-      downUntil.set(site, Date.now() + 10 * 60_000);
-      throw e;
-    });
+    const p = withLimit(fn(), ms).then(
+      (r) => (fails.set(site, 0), r),
+      (e) => {
+        const n = (fails.get(site) ?? 0) + 1;
+        fails.set(site, n);
+        if (n >= 2) downUntil.set(site, Date.now() + Math.min(10, 2 * (n - 1)) * 60_000);
+        throw e;
+      },
+    );
     cache.set(key, p);
     p.catch(() => cache.delete(key));
     if (cache.size > 150) cache.delete(cache.keys().next().value!);
@@ -82,11 +91,63 @@ export function jikanSearch(q: string, kind: 'anime' | 'manga', adult: boolean |
   });
 }
 
-async function getJson(url: string) {
-  // MangaDex turns away browsers: ask through the app's own proxy, as an app.
+async function getJson(url: string, site = 'MangaDex') {
+  // MangaDex and Shikimori turn away browsers (and Shikimori sends no CORS headers): ask through the app's own
+  // proxy, as an app.
   const r = await fetch(await playableUrl(url, { 'User-Agent': 'Lumina/1.0 (anime and manga app)' }));
-  if (!r.ok) throw new Error(`MangaDex ${r.status}`);
+  if (!r.ok) throw new Error(`${site} ${r.status}`);
   return r.json();
+}
+
+const SHIKI = 'https://shikimori.io';
+const SHIKI_STATUS: Record<string, string> = { anons: 'NOT_YET_RELEASED', ongoing: 'RELEASING', released: 'FINISHED', paused: 'HIATUS', discontinued: 'CANCELLED' };
+const SHIKI_FORMAT: Record<string, string> = {
+  tv: 'TV',
+  movie: 'MOVIE',
+  ova: 'OVA',
+  ona: 'ONA',
+  special: 'SPECIAL',
+  tv_special: 'TV_SHORT',
+  music: 'MUSIC',
+  pv: 'MUSIC',
+  cm: 'MUSIC',
+  manga: 'MANGA',
+  manhwa: 'MANGA',
+  manhua: 'MANGA',
+  light_novel: 'NOVEL',
+  novel: 'NOVEL',
+  one_shot: 'ONE_SHOT',
+  doujin: 'MANGA',
+};
+/**
+ * Shikimori search. Its ids are MyAnimeList ids, and its search forgives typos and knows fan shorthand
+ * ("tbate", "solo levling"), so it finds titles the others miss.
+ */
+export function shikimoriSearch(q: string, kind: 'anime' | 'manga', adult: boolean | null): Promise<CatalogHits> {
+  return cached(`shiki:${kind}:${adult}:${q.toLowerCase()}`, async () => {
+    const url = `${SHIKI}/api/${kind === 'manga' ? 'mangas' : 'animes'}?search=${encodeURIComponent(q)}&limit=12${adult === false ? '&censored=true' : ''}`;
+    const list = await getJson(url, 'Shikimori');
+    const titles: CatalogTitle[] = [];
+    for (const d of Array.isArray(list) ? list : []) {
+      if (!d?.id || !d.name) continue;
+      const img = d.image?.original && !String(d.image.original).includes('missing') ? SHIKI + d.image.original : undefined;
+      const year = Number(String(d.aired_on ?? '').slice(0, 4)) || undefined;
+      titles.push({
+        key: `mal:${kind}:${d.id}`,
+        title: d.name,
+        alt: [d.name, d.russian].filter(Boolean),
+        cover: img,
+        type: d.kind ? String(d.kind).replace(/_/g, ' ').replace(/^\w/, (c: string) => c.toUpperCase()) : undefined,
+        year,
+        from: 'Shikimori',
+        mal: d.id,
+        status: SHIKI_STATUS[d.status] ?? 'OTHER',
+        format: SHIKI_FORMAT[d.kind] ?? String(d.kind ?? '').toUpperCase(),
+        country: d.kind === 'manhwa' ? 'KR' : d.kind === 'manhua' ? 'CN' : 'JP',
+      });
+    }
+    return { al: [], mal: titles.map((t) => t.mal!), titles };
+  });
 }
 
 const JIKAN_STATUS: Record<string, string> = {

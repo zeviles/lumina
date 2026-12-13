@@ -21,14 +21,14 @@ import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cleanSourceDescription, cx } from '../lib/util';
 import { navigate } from '../nav';
-import { getState, setState, sourceMediaId, updateSettings, useAppState } from '../state';
+import { getState, setState, sourceMediaId, updateSettings, useAppState, watchedUpTo } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
 import { SourceCard, SourceImg } from '../components/AnimeCard';
 import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
 import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
-import { ICompass, ILibrary, ILink, ISearch, IShield } from '../components/icons';
+import { ICompass, ILibrary, ILink, IPuzzle, ISearch, IShield } from '../components/icons';
 import { setShowAdult } from '../lib/pin';
 
 /** All / General / 18+ switch for the Sources pages. While 18+ is off only general things show. */
@@ -105,6 +105,11 @@ export function Browse() {
     <div className="page">
       <div className="page-head">
         <h1>Sources</h1>
+        <div className="row-actions">
+          <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })} title="Install more sources from your repositories">
+            <IPuzzle size={15} /> Get more
+          </button>
+        </div>
       </div>
       <form
         className="search-bar glass strong"
@@ -557,14 +562,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
   );
 }
 
-function maxWatched(mediaId: number) {
-  let max = 0;
-  for (const [k, w] of Object.entries(getState().watch)) {
-    const [id, ep] = k.split(':');
-    if (Number(id) === mediaId && w.d > 0 && w.t / w.d >= getState().settings.syncThreshold) max = Math.max(max, Number(ep));
-  }
-  return max;
-}
+const maxWatched = (mediaId: number) => watchedUpTo(getState(), mediaId);
 
 /** Search AniList and pick the matching title. */
 export function LinkModal({ kind, initial, onPick, onClose }: { kind: 'anime' | 'manga'; initial: string; onPick: (m: Media) => void; onClose: () => void }) {

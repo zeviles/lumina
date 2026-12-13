@@ -1,3 +1,4 @@
+import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
@@ -9,7 +10,7 @@ import { createPortal } from 'react-dom';
 const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
 import { goBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
-import { toast, useToasts } from './lib/toast';
+import { toast, useToasts, dismissToast } from './lib/toast';
 import { cx } from './lib/util';
 import { flushPendingSync } from './lib/anilist';
 import { checkLibraryUpdates } from './lib/library';
@@ -115,24 +116,38 @@ function useBackgroundJobs() {
     // Extensions tried out while looking for a title, left over if the app closed mid-search.
     cleanupTrials();
     const syncTimer = setInterval(flush, 5 * 60_000);
-    // Keep extensions current: now, then every 6 hours while the app is open.
-    const updateExts = () =>
+    // Keep extensions current (anime and manga, from every repository): now, every hour while the app is open,
+    // and when you come back to it after an hour or more.
+    let extsAt = 0;
+    const updateExts = () => {
+      if (navigator.onLine === false) return;
+      extsAt = Date.now();
       void autoUpdateExtensions().then((names) => {
         if (names.length) toast(`Updated ${names.length === 1 ? names[0] : `${names.length} extensions`}`, 'success');
       });
+    };
     updateExts();
-    const extTimer = setInterval(updateExts, 6 * 3600_000);
-    // Keep search aware of new and upcoming releases: a few seconds after start, then hourly (it
-    // only re-downloads when its copy is 3 hours old).
+    const extTimer = setInterval(updateExts, 3600_000);
+    // Keep search aware of new and upcoming releases: a few seconds after start, then every half hour (it
+    // only re-downloads when its copy is 90 minutes old).
     const freshen = () => void refreshTitleIndex().then((changed) => changed && clearSearchCaches());
     const indexFirst = setTimeout(freshen, 4000);
-    const indexTimer = setInterval(freshen, 3600_000);
+    const indexTimer = setInterval(freshen, 30 * 60_000);
+    // New episodes / chapters of library and recently watched titles: looked for at start, every hour while open, and
+    // when you come back to the app after a while.
     const check = () => {
       const s = getState();
-      if (s.settings.autoCheckUpdates && Date.now() - s.lastUpdateCheck > 6 * 3600_000) void checkLibraryUpdates();
+      if (s.settings.autoCheckUpdates && navigator.onLine !== false && Date.now() - s.lastUpdateCheck > 3600_000) void checkLibraryUpdates();
     };
     const first = setTimeout(check, 8000);
-    const upd = setInterval(check, 30 * 60_000);
+    const upd = setInterval(check, 15 * 60_000);
+    const onBack = () => {
+      if (document.visibilityState !== 'visible') return;
+      freshen();
+      check();
+      if (Date.now() - extsAt > 3600_000) updateExts();
+    };
+    document.addEventListener('visibilitychange', onBack);
     const stopAppUpdates = startAppUpdateChecks();
     warmExtensions();
     return () => {
@@ -147,6 +162,7 @@ function useBackgroundJobs() {
       clearInterval(extTimer);
       clearTimeout(first);
       clearInterval(upd);
+      document.removeEventListener('visibilitychange', onBack);
     };
   }, []);
 }
@@ -157,6 +173,7 @@ export function App() {
   const player = usePlayer();
   const reader = useReader();
   const auth = useAppState((s) => s.auth);
+  const pic = useProfilePic();
   const showAdult = useAppState((s) => s.settings.showAdult);
   const incognito = useAppState((s) => s.settings.incognito);
   const party = usePartyState();
@@ -295,7 +312,7 @@ export function App() {
           </div>
         )}
         <button className="account-chip" onClick={() => navigate(auth ? { name: 'library' } : { name: 'settings' })}>
-          {auth?.user.avatar ? <img src={auth.user.avatar} alt="" /> : <span className="avatar-ph">AL</span>}
+          {pic ? <img src={pic} alt="" referrerPolicy="no-referrer" /> : <span className="avatar-ph">AL</span>}
           <span className="account-text">
             <b>{auth ? auth.user.name : 'Log in'}</b>
             <small>{auth ? 'Synced with AniList' : 'Sync with AniList'}</small>
@@ -382,6 +399,10 @@ export function App() {
                   <IDownload size={19} /> <span>Downloads</span>
                   {activeDownloads > 0 && <em>{activeDownloads}</em>}
                 </button>
+                <button onClick={() => (setMoreOpen(false), navigate({ name: 'extensions' }))}>
+                  <IPuzzle size={19} /> <span>Extensions</span>
+                  {extUpd > 0 && <em>{extUpd}</em>}
+                </button>
                 <button onClick={() => (setMoreOpen(false), setPartyOpen(true))}>
                   <IUsers size={19} /> <span>Watch party</span>
                   {party.status === 'live' && <em>{party.members.length}</em>}
@@ -434,8 +455,19 @@ function Toasts() {
   return (
     <div className="toasts">
       {toasts.map((t) => (
-        <div key={t.id} className={cx('toast glass strong', t.kind)}>
+        <div key={t.id} className={cx('toast glass strong', t.kind, t.action && 'has-action')}>
           {t.text}
+          {t.action && (
+            <button
+              className="btn sm primary toast-action"
+              onClick={() => {
+                dismissToast(t.id);
+                t.action!.run();
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
         </div>
       ))}
     </div>

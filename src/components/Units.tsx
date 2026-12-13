@@ -245,7 +245,7 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
       <div className="ep-grid">
         {(shown ?? episodes).map((ep, i) => {
           const w = watch[`${t.mediaId}:${ep.number}`];
-          const watched = ep.number <= t.progress;
+          const watched = ep.number <= t.progress || !!w?.c;
           const missingAudio = ep.audio && !ep.audio.includes(audio);
           return (
             <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)} onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ep, 180)} onPointerLeave={() => clearTimeout(warmTimer.current)} onPointerDown={() => warm(ep)}>

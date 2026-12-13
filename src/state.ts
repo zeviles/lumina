@@ -128,6 +128,8 @@ export interface Settings {
   incognito: boolean;
   /** Your name in watch parties when not logged in to AniList. */
   partyName: string;
+  /** Your profile picture (a character, a pet, your own picture). Empty: your AniList avatar. */
+  profilePic?: string;
   /** Library tabs you chose to hide (e.g. "st:DROPPED", "saved"). */
   hiddenLibraryTabs: string[];
 }
@@ -200,9 +202,19 @@ export interface SourceMapping {
 }
 
 export interface WatchPos {
+  /** Seconds into the episode. */
   t: number;
+  /** Episode length in seconds. */
   d: number;
+  /** When this spot was saved (ms). */
   at: number;
+  /** Watched to the end (past the "counts as watched" mark). Never cleared by syncing. */
+  c?: 1;
+  /**
+   * The save this one follows on from: the time of the copy this device knew when it saved. Another device's
+   * copy saved at or before `b` is older news (this one wins even if it is behind it, e.g. after rewinding).
+   */
+  b?: number;
 }
 
 export interface Category {
@@ -265,6 +277,8 @@ export interface ReadPos {
   page: number;
   total: number;
   at: number;
+  /** Same as WatchPos.b: the save this one follows on from. */
+  b?: number;
 }
 
 export interface AppState {
@@ -284,6 +298,8 @@ export interface AppState {
   readPos: Record<string, ReadPos>;
   /** Chapters read locally (when not tracked on AniList), key = mediaId */
   readLocal: Record<string, number>;
+  /** Episodes watched locally (the furthest one), key = mediaId. Kept with or without AniList. */
+  watchLocal: Record<string, number>;
   /** Preferred reading mode per series, key = mediaId */
   readerSeries: Record<string, SeriesReaderPref>;
   categories: Category[];
@@ -319,6 +335,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   watch: {},
   readPos: {},
   readLocal: {},
+  watchLocal: {},
   readerSeries: {},
   categories: [],
   entryCategories: {},
@@ -402,6 +419,43 @@ export function setState<K extends keyof AppState>(key: K, value: AppState[K], p
   state = { ...state, [key]: value };
   listeners.forEach((l) => l());
   if (persist) void window.lumina.store.set(key, value);
+}
+
+/**
+ * Writes these keys to disk right away (desktop: before returning). For the last save when the window closes or
+ * the app goes to the background, when an ordinary save might not finish.
+ */
+export function persistNow(...keys: (keyof AppState)[]) {
+  for (const k of keys) {
+    try {
+      if (window.lumina.store.setNow) window.lumina.store.setNow(k, state[k]);
+      else void window.lumina.store.set(k, state[k]);
+    } catch {
+      void window.lumina.store.set(k, state[k]);
+    }
+  }
+}
+
+/** The furthest episode watched on this device (kept with or without AniList, synced to your other devices). */
+export function markWatchedLocal(mediaId: number, episode: number) {
+  if (isIncognito() || !(episode > 0)) return;
+  const cur = state.watchLocal[mediaId] ?? 0;
+  if (Math.floor(episode) > cur) setState('watchLocal', { ...state.watchLocal, [mediaId]: Math.floor(episode) });
+}
+
+/**
+ * The furthest episode of a show watched on this device or your others: the local mark, plus any resume spot
+ * that is marked watched or past the "counts as watched" point (saves from before the local mark existed).
+ */
+export function watchedUpTo(s: AppState, mediaId: number): number {
+  let max = s.watchLocal?.[mediaId] ?? 0;
+  const prefix = `${mediaId}:`;
+  for (const [k, w] of Object.entries(s.watch)) {
+    if (!k.startsWith(prefix) || !w) continue;
+    const ep = Number(k.slice(prefix.length));
+    if (ep > max && (w.c || (w.d > 0 && w.t / w.d >= s.settings.syncThreshold))) max = Math.floor(ep);
+  }
+  return max;
 }
 
 export function updateSettings(patch: Partial<Settings>) {

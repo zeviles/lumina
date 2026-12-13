@@ -106,7 +106,10 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
 
       {p.status === 'connecting' && (
         <div className="party-connecting">
-          <Spinner size={22} /> {p.role === 'host' ? 'Starting the party…' : 'Joining…'}
+          <Spinner size={22} /> {p.role === 'host' ? 'Starting the party…' : `Joining ${p.code}…`}
+          <button className="btn sm ghost" onClick={() => leaveParty()}>
+            Cancel
+          </button>
         </div>
       )}
 

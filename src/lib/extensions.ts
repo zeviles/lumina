@@ -252,10 +252,28 @@ export const latestPage = (id: string, page = 1) =>
   shared(cacheKeys.latest(id, page), 5 * MIN, async () => toPage(await callExt(id, 'getLatest', [page])), page === 1);
 export const sourceFilters = (id: string) =>
   shared(`flt:${id}:`, 60 * MIN, () => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]));
-export const sourceDetails = (id: string, itemId: string) =>
-  shared(cacheKeys.details(id, itemId), 30 * MIN, () => callExt<ExtDetails>(id, 'getDetails', [itemId]), true);
-export const sourceEpisodes = (id: string, itemId: string, audio?: Audio) => {
+/**
+ * One season of a source title that lists every season under one entry, numbered on (season 2 as episodes
+ * 13–24): the entry's id with "#lumina-eps=13-24" added. Its episodes are renumbered from 1.
+ */
+const SLICE = /#lumina-eps=(\d+)-(\d+)$/;
+export const sliceItemId = (itemId: string, from: number, to: number) => `${baseItemId(itemId)}#lumina-eps=${from}-${to}`;
+/** The source's own id for a (possibly sliced) item. */
+export const baseItemId = (itemId: string) => itemId.replace(SLICE, '');
+export const sourceDetails = (id: string, itemId: string) => {
+  itemId = baseItemId(itemId);
+  return shared(cacheKeys.details(id, itemId), 30 * MIN, () => callExt<ExtDetails>(id, 'getDetails', [itemId]), true);
+};
+export const sourceEpisodes = (id: string, itemId: string, audio?: Audio): Promise<ExtEpisode[]> => {
   const a = audio ?? getState().settings.audio;
+  const slice = SLICE.exec(itemId);
+  if (slice) {
+    const from = Number(slice[1]);
+    const to = Number(slice[2]);
+    return sourceEpisodes(id, baseItemId(itemId), a).then((eps) =>
+      (eps ?? []).filter((e) => e.number >= from && e.number <= to).map((e) => ({ ...e, number: Math.round((e.number - from + 1) * 100) / 100 })),
+    );
+  }
   return shared(cacheKeys.episodes(id, itemId, a), 5 * MIN, () => callExt<ExtEpisode[]>(id, 'getEpisodes', [itemId], a), true);
 };
 export const sourceChapters = (id: string, itemId: string) =>
@@ -430,6 +448,8 @@ function words(t: string) {
   s = s.replace(/[^a-z0-9]+/g, ' ');
   s = s.replace(/\b(season|part|cour) (\d+)\b/g, 's$2').replace(/\b(\d+) (season|cour|part)\b/g, 's$1').replace(/\bs (\d+)\b/g, 's$1');
   s = s.replace(/\b(ii|iii|iv|vi)\b/g, (w) => 's' + ROMAN[w]);
+  // Romaji season names: "Dai 2 Ki", "2 Ki", "Ni no Shou"-style cours are rarer; these are the common ones.
+  s = s.replace(/\b(dai )?(\d+) ki\b/g, 's$2');
   return s.replace(/\b(the|tv|season|uncensored)\b/g, ' ').split(' ').filter(Boolean);
 }
 
@@ -462,11 +482,21 @@ export const normalizeTitle = (t: string) => words(stripAudio(t)).join('').repla
 
 /** How alike two titles are, 0..1. Season numbers must agree. */
 function similarity(a: string, b: string) {
-  const wa = words(stripAudio(a));
-  const wb = words(stripAudio(b));
-  const sa = wa.filter((w) => /^s\d+$/.test(w) && w !== 's1');
-  const sb = wb.filter((w) => /^s\d+$/.test(w) && w !== 's1');
-  if (sa.join() !== sb.join()) return 0;
+  let wa = words(stripAudio(a));
+  let wb = words(stripAudio(b));
+  const seasons = (w: string[]) => w.filter((x) => /^s\d+$/.test(x) && x !== 's1').join();
+  if (seasons(wa) !== seasons(wb)) {
+    // "Kaguya-sama 2" on one side, "… Season 2" on the other: a bare number 2–9 at the end is a season number.
+    const bare = (w: string[]) => {
+      const last = w[w.length - 1];
+      return w.length > 1 && /^[2-9]$/.test(last) && !/^\d+$/.test(w[w.length - 2]) ? [...w.slice(0, -1), 's' + last] : w;
+    };
+    const xa = bare(wa);
+    const xb = bare(wb);
+    if (seasons(xa) !== seasons(xb)) return 0;
+    wa = xa;
+    wb = xb;
+  }
   const ja = wa.filter((w) => w !== 's1').join('');
   const jb = wb.filter((w) => w !== 's1').join('');
   if (ja === jb) return 1;
@@ -526,6 +556,12 @@ export function searchQueries(media: Media): string[] {
   for (const t of [media.title.english, media.title.romaji, ...(media.synonyms ?? []).slice(0, 2)]) {
     const q = t?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
     if (q && !out.some((o) => o.toLowerCase() === q.toLowerCase())) out.push(q);
+  }
+  // Then the main title without its subtitle ("Re:Zero − Starting Life in Another World" → "Re Zero"): sites
+  // whose search is strict about extra words find it that way.
+  for (const t of [media.title.romaji, media.title.english]) {
+    const short = t?.split(/\s[:\-–—]\s|:\s/)[0]?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (short && short.length >= 3 && short.length < (t?.length ?? 0) && !out.some((o) => o.toLowerCase() === short.toLowerCase())) out.push(short);
   }
   // Last: the native title, for raw sources that only know it in Japanese/Korean/Chinese.
   if (media.type === 'MANGA' && media.title.native && !out.includes(media.title.native)) out.push(media.title.native);

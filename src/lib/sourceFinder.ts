@@ -1,10 +1,11 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
-import type { Media } from './anilist';
-import { autoMatch, healthOf, searchQueries, searchSource, supports } from './extensions';
+import { fetchMedia, type Media } from './anilist';
+import { autoMatch, healthOf, searchQueries, searchSource, sliceItemId, sourceEpisodes, supports } from './extensions';
+import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
-import type { ExtMeta, ExtSearchItem } from '../types';
+import type { ExtEpisode, ExtMeta, ExtSearchItem } from '../types';
 
 /** Runs jobs a few at a time and resolves with the first non-null answer (the rest are left to finish). */
 export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, late?: (r: T) => void): Promise<T | null> {
@@ -61,6 +62,44 @@ export function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) 
   );
 }
 
+// ───────────── Later seasons listed under the first one ─────────────
+/**
+ * Many sites list every season under one title and number on (season 2 = episodes 13–24). When a later season
+ * isn't on any source under its own name, the first season's title is looked for instead, and if that entry
+ * has enough episodes, the season's own episodes are cut out of it.
+ */
+export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise<{ ext: ExtMeta; hit: ExtSearchItem; itemId: string } | null> {
+  if (media.type === 'MANGA') return null;
+  const seasons = await seasonsOf(media.id).catch(() => []);
+  const at = seasons.findIndex((x) => x.id === media.id);
+  if (at <= 0) return null;
+  // Episodes of the seasons before this one. An unknown count means the numbering can't be worked out.
+  let before = 0;
+  for (const x of seasons.slice(0, at)) {
+    if (!x.episodes) return null;
+    before += x.episodes;
+  }
+  const own = media.episodes ?? seasons[at].episodes ?? 0;
+  const first = seasons[0];
+  const base = await fetchMedia(first.id).catch(() => null);
+  if (!base) return null;
+  const audio = getState().settings.audio;
+  return firstHit(
+    sources
+      .filter((o) => healthOf(o.id) !== 'down' && supports(o, 'anime'))
+      .map((o) => async () => {
+        const hit = await matchOn(o.id, base);
+        if (!hit) return null;
+        const eps = await sourceEpisodes(o.id, hit.id, audio).catch(() => [] as ExtEpisode[]);
+        const top = Math.max(0, ...eps.map((e) => e.number));
+        // The entry must carry on past the earlier seasons.
+        if (top < before + 1) return null;
+        return { ext: o, hit, itemId: sliceItemId(hit.id, before + 1, own ? before + own : 99999) };
+      }),
+    6,
+  );
+}
+
 // ───────────── Extensions from your repositories ─────────────
 // To know whether an extension has a title it must be installed and asked. These trial installs happen out of
 // sight (not in your extension list, not synced to other devices) and are removed again unless you keep one.
@@ -108,7 +147,7 @@ const RANK_LANG = (e: ExtMeta) => (e.lang === 'en' ? 0 : e.lang === 'all' || e.l
  * Tries the extensions in your repositories that you haven't installed (likeliest first: English, plain scripts
  * before APKs), a few at a time. Resolves with the first one that has the title, still trial-installed.
  */
-export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max = 10): Promise<RepoFind | null> {
+export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max = 24): Promise<RepoFind | null> {
   const s = getState();
   const avail = [...availableMap(await refreshRepos().catch(() => null)).values()];
   const candidates = avail
@@ -134,7 +173,7 @@ export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: 
       }
       return { meta, installed, hit };
     }),
-    3,
+    4,
     // A second find after the first one won: not needed.
     (r) => void dropTrial(r.meta.id),
   );

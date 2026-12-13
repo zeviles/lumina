@@ -22,7 +22,7 @@ export interface IndexedTitle {
 }
 
 const KEY = 'lumina.titleIndex.v1';
-const MAX_AGE = 3 * 3600_000;
+const MAX_AGE = 90 * 60_000;
 
 let memo: { at: number; items: IndexedTitle[] } | null = null;
 
@@ -84,6 +84,7 @@ async function fetchKind(kind: 'anime' | 'manga'): Promise<IndexedTitle[]> {
   const type = kind === 'manga' ? 'MANGA' : 'ANIME';
   const q = `query {
     fresh: Page(perPage: 50) { media(type: ${type}, status: RELEASING, sort: START_DATE_DESC) { ${FIELDS} } }
+    added: Page(perPage: 50) { media(type: ${type}, sort: ID_DESC) { ${FIELDS} } }
     hot: Page(perPage: 50) { media(type: ${type}, status: RELEASING, sort: TRENDING_DESC) { ${FIELDS} } }
     soon: Page(perPage: 50) { media(type: ${type}, status: NOT_YET_RELEASED, sort: POPULARITY_DESC) { ${FIELDS} } }
     done: Page(perPage: 30) { media(type: ${type}, status: FINISHED, sort: [END_DATE_DESC, POPULARITY_DESC]) { ${FIELDS} } }

@@ -535,7 +535,7 @@ function MoreTitles({ items }: { items: CatalogTitle[] }) {
     <section className="row more-titles">
       <div className="row-head">
         <h2>
-          More titles <span className="muted small">from MyAnimeList and MangaDex</span>
+          More titles <span className="muted small">from MyAnimeList, Shikimori and MangaDex</span>
         </h2>
       </div>
       <RowScroller>

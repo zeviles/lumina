@@ -8,7 +8,7 @@
 // Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
 import { adultFilter, browse, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
 import { refreshTitleIndex, titleIndex } from './titleIndex';
-import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, type CatalogTitle } from './catalogs';
+import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, shikimoriSearch, type CatalogTitle } from './catalogs';
 
 type Page = { media: Media[]; pageInfo: { hasNextPage: boolean; total?: number }; extras?: CatalogTitle[] };
 
@@ -267,12 +267,14 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const broad: Promise<Media[]> = filtered
     ? Promise.all([1, 2].map((page) => withTimeout(browse({ ...plain, page }).then((r) => r.media), 6000, [] as Media[]))).then((p) => p.flat())
     : Promise.resolve([]);
-  const [first, kitsu, mal, mdx, wide] = await Promise.all([
+  const [first, kitsu, mal, mdx, shiki, wide] = await Promise.all([
     (cleaned ? browseWithAlt(o, cleaned) : browse(o).then((main) => ({ main, alt: [] as Media[] }))).catch((e) => e as Error),
     withTimeout(kitsuIds(kq, kind), 4000, { al: [] as number[], mal: [] as number[] }),
-    // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read).
-    withTimeout(jikanSearch(kq, kind, allowAdult), 3200, NO_HITS),
-    kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 3200, NO_HITS) : Promise.resolve(NO_HITS),
+    // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read; Shikimori,
+    // whose typo-tolerant search knows fan shorthand). A slow one is left behind rather than waited for.
+    withTimeout(jikanSearch(kq, kind, allowAdult), 4000, NO_HITS),
+    kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 3500, NO_HITS) : Promise.resolve(NO_HITS),
+    withTimeout(shikimoriSearch(kq, kind, allowAdult), 3500, NO_HITS),
     broad,
   ]);
   const rawList = first instanceof Error ? [] : first.main.media;
@@ -282,7 +284,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const local = localMatches(cleaned || q, kind, o.adult);
   if (cleaned) for (const l of localMatches(q, kind, o.adult)) if (!local.some((x) => x.id === l.id)) local.push(l);
   const needAl = [...new Set([...kitsu.al, ...mdx.al.slice(0, 8), ...local.map((l) => l.id)])].filter((id) => !have.has(id));
-  const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
+  const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8), ...shiki.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
   const fromKitsu =
     !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), 6000, [] as Media[]) : [];
   if (first instanceof Error && !fromKitsu.length) throw first;
@@ -317,7 +319,12 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   }
   // Placing in the other catalogues: their top picks are trusted even under a name AniList spells differently.
   const catRank = (m: Media) => {
-    const r = [mdx.al.indexOf(m.id), m.idMal ? mal.mal.indexOf(m.idMal) : -1, m.idMal ? mdx.mal.indexOf(m.idMal) : -1].filter((x) => x >= 0);
+    const r = [
+      mdx.al.indexOf(m.id),
+      m.idMal ? mal.mal.indexOf(m.idMal) : -1,
+      m.idMal ? mdx.mal.indexOf(m.idMal) : -1,
+      m.idMal ? shiki.mal.indexOf(m.idMal) : -1,
+    ].filter((x) => x >= 0);
     return r.length ? Math.min(...r) : 99;
   };
   for (const m of media.values()) {
@@ -351,7 +358,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
   const seenTitle = new Set(ranked.flatMap((m) => [m.title.english, m.title.romaji].filter(Boolean).map((t) => norm(t!))));
   const extras: CatalogTitle[] = [];
-  for (const t of [...mal.titles, ...mdx.titles]) {
+  for (const t of [...mal.titles, ...mdx.titles, ...shiki.titles]) {
     if ((t.mal && knownMal.has(t.mal)) || (t.al && knownAl.has(t.al))) continue;
     if (!extraPasses(t)) continue;
     const n = norm(t.title);
@@ -359,6 +366,8 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     const score = Math.max(...[t.title, ...t.alt].map((x) => titleScore(qWords, x)));
     if (score < 0.55) continue;
     seenTitle.add(n);
+    // The same title from two catalogues (MyAnimeList and Shikimori share ids) is shown once.
+    if (t.mal) knownMal.add(t.mal);
     extras.push(t);
   }
   return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first instanceof Error ? false : first.main.pageInfo.hasNextPage } };

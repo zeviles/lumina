@@ -25,6 +25,8 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 const DEV_URL = process.env.LUMINA_DEV_URL;
+// Dev / tests only: keep this run's data (library, progress, logins) in its own folder, apart from the installed app.
+if (!app.isPackaged && process.env.LUMINA_USER_DATA) app.setPath('userData', path.resolve(process.env.LUMINA_USER_DATA));
 let win: BrowserWindow | null = null;
 
 const userDir = () => app.getPath('userData');
@@ -1120,10 +1122,14 @@ function prefetchAfter(ck: string) {
   const pos = segOrder.get(ck);
   if (!pos) return;
   const want = new Set(pos.list.slice(pos.i + 1, pos.i + 1 + READ_AHEAD));
-  // A seek: read-ahead of this playlist outside the new window is wasted bandwidth.
+  // A seek: read-ahead of this playlist outside the new window is wasted bandwidth. So is read-ahead of another
+  // quality of the same video once the player switched away from it (on a slow connection it would compete
+  // with the quality actually playing, and stall it).
+  const hk = ck.slice(0, ck.indexOf(' '));
   for (const k of segCache.keys()) {
     const o = segOrder.get(k);
-    if (o && o.list === pos.list && !want.has(k) && k !== ck) dropSeg(k);
+    if (!o || k === ck) continue;
+    if (o.list === pos.list ? !want.has(k) : k.startsWith(hk + ' ')) dropSeg(k);
   }
   for (const next of want) {
     if (segCache.has(next)) continue;
@@ -1295,10 +1301,54 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
       if (!body) return new Response('Not found', { status: 404 });
       return new Response(new Uint8Array(body), { status: 200, headers: imageHeaders(pageType(inBook[2]), body.length) });
     }
+    // Video files are served with byte ranges: without them the player can't seek a downloaded episode (and
+    // resuming one silently started again from 0:00).
+    if (/\.(mp4|m4v|mkv|webm|mov|ts|m4s|aac|mp3)$/i.test(p)) return serveFileRange(p, req.headers.get('range'));
     const r = await net.fetch(pathToFileURL(p).href, { headers: req.headers });
     return new Response(r.body, { status: r.status, headers: passHeaders(r.headers) });
   }
   return new Response('Not found', { status: 404 });
+}
+
+const VIDEO_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ts': 'video/mp2t',
+  '.m4s': 'video/iso.segment',
+  '.aac': 'audio/aac',
+  '.mp3': 'audio/mpeg',
+};
+/** A local file, honouring a "Range: bytes=a-b" request (206 Partial Content), so media can seek. */
+async function serveFileRange(file: string, range: string | null): Promise<Response> {
+  let size: number;
+  try {
+    const st = await fsp.stat(file);
+    if (!st.isFile()) return new Response('Not found', { status: 404 });
+    size = st.size;
+  } catch {
+    return new Response('Not found', { status: 404 });
+  }
+  const type = VIDEO_TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+  const base = { 'content-type': type, 'accept-ranges': 'bytes', 'cache-control': 'no-store' };
+  const m = range ? /^bytes=(\d*)-(\d*)$/.exec(range.trim()) : null;
+  let start = 0;
+  let end = size - 1;
+  if (m && (m[1] || m[2])) {
+    if (m[1]) {
+      start = Number(m[1]);
+      if (m[2]) end = Math.min(size - 1, Number(m[2]));
+    } else {
+      start = Math.max(0, size - Number(m[2])); // "bytes=-500": the last 500 bytes
+    }
+    if (start >= size || start > end) return new Response(null, { status: 416, headers: { ...base, 'content-range': `bytes */${size}` } });
+  }
+  const stream = Readable.toWeb(fs.createReadStream(file, { start, end })) as unknown as ReadableStream;
+  const headers: Record<string, string> = { ...base, 'content-length': String(end - start + 1) };
+  if (m) headers['content-range'] = `bytes ${start}-${end}/${size}`;
+  return new Response(stream, { status: m ? 206 : 200, headers });
 }
 
 // ───────────────────────── Downloads ─────────────────────────
@@ -1698,6 +1748,12 @@ function registerIpc() {
     store[key] = key === 'auth' ? sealAuth(value) : value;
     if (key === 'auth') saveAuth();
     saveStore();
+  });
+  // Last saves (window closing, app hidden): on disk before the renderer goes on.
+  ipcMain.on('store:setNow', (e, key: string, value: unknown) => {
+    if (key !== 'auth') store[key] = value;
+    flushStore();
+    e.returnValue = true;
   });
 
   ipcMain.handle('anilist:login', (_e, clientId: string, mode?: string) =>

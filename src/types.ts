@@ -124,6 +124,8 @@ export interface ExtStream {
   /** Extra request headers (e.g. Referer) needed to load the stream. */
   headers?: Record<string, string>;
   subtitles?: ExtSubtitle[];
+  /** Opening / ending (and recap) times the source knows for this exact video, in seconds. */
+  skips?: { type: 'op' | 'ed' | 'recap'; start: number; end: number }[];
 }
 
 export interface ExtSettingField {

@@ -20,6 +20,8 @@ declare global {
       store: {
         getAll(): Promise<Record<string, any>>;
         set(key: string, value: unknown): Promise<void>;
+        /** Desktop: writes to disk before returning (last saves when closing). */
+        setNow?(key: string, value: unknown): unknown;
       };
       /** mode 'browser' (default): system browser + loopback redirect. 'window': in-app window (pin redirect). */
       anilistLogin(clientId: string, mode?: 'browser' | 'window'): Promise<string>;
