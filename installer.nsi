@@ -73,11 +73,15 @@ FileErrorText "Lumina couldn't replace a file that is still in use:$\r$\n$0$\r$\
 ; The installer is 32-bit, and a 32-bit Get-Process can't see where 64-bit programs (like the bridge's Java)
 ; run from, so they were never closed and kept the files locked: that was why updates failed. Win32_Process
 ; reports every program's path, and the 64-bit PowerShell (Sysnative) is used where there is one.
+; Never "taskkill /T": Lumina starts this installer, so killing Lumina's process tree killed the installer
+; itself right after "Closing Lumina" (0.8.2 to 0.9.1), and updates only worked when Lumina happened to exit
+; first. Lumina closes itself once it sees installing.lock, so wait for that (up to 8 s) before forcing it.
 !macro CloseLumina
-  nsExec::Exec 'taskkill /F /T /IM Lumina.exe'
   StrCpy $8 "powershell"
   IfFileExists "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" 0 +2
     StrCpy $8 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+  nsExec::Exec `"$8" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($$i = 0; $$i -lt 16; $$i++) { if (-not (Get-Process -Name Lumina -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 }"`
+  nsExec::Exec 'taskkill /F /IM Lumina.exe'
   nsExec::Exec `"$8" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "for ($$i = 0; $$i -lt 60; $$i++) { $$left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $$_.Name -eq 'Lumina.exe' -or ($$_.ExecutablePath -and $$_.ExecutablePath -like '$INSTDIR\*') }); if ($$left.Count -eq 0) { break }; $$left | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }"`
   Sleep 800
 !macroend

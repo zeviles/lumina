@@ -742,17 +742,34 @@ html.window-effect .grain { display: none; }
 
 /* ───────────── App update popup ───────────── */
 .update-backdrop { z-index: 120; }
-.update-modal { width: min(480px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 14px; padding: 22px; }
+.update-modal { width: min(480px, calc(100vw - 32px)); max-height: calc(100vh - 32px); overflow: auto; display: flex; flex-direction: column; gap: 14px; padding: 22px; }
 .update-head { display: flex; gap: 14px; align-items: center; }
 .update-head h3 { margin: 0 0 2px; font-size: 18px; }
 .update-icon { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center; flex: none; color: #fff;
   background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 62%), hsl(calc(var(--hue) + 18) var(--acc-sat) 42%)); box-shadow: 0 8px 22px hsl(var(--hue) 70% 40% / 0.45); }
-.update-notes { max-height: 220px; overflow: auto; padding: 12px 14px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--glass-border); }
-.update-notes pre { margin: 6px 0 0; white-space: pre-wrap; font: inherit; color: var(--muted); }
+.update-notes { max-height: min(220px, 32vh); flex: none; overflow: auto; padding: 12px 14px; border-radius: 12px; background: rgba(255, 255, 255, 0.04); border: 1px solid var(--glass-border); }
+.update-notes-title { display: block; margin-bottom: 6px; }
+.update-notes-body { color: var(--muted); line-height: 1.5; }
+.update-notes-body h4 { margin: 10px 0 4px; font-size: 13px; color: var(--text, #fff); }
+.update-notes-body h4:first-child { margin-top: 0; }
+.update-notes-body p { margin: 4px 0; }
+.update-notes-body ul { margin: 2px 0 6px; padding-left: 18px; }
+.update-notes-body li { margin: 3px 0; }
+.update-notes-body b { color: var(--text, #fff); font-weight: 600; }
+.update-error { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; line-height: 1.45;
+  background: rgba(255, 92, 122, 0.1); border: 1px solid rgba(255, 92, 122, 0.35); color: #ffb3c1; }
+.update-error .muted { margin-top: 4px; color: var(--muted); }
+.update-error-mark { flex: none; width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 12px;
+  background: rgba(255, 92, 122, 0.25); color: #ffd5dd; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.update-actions .btn { flex: 1 1 auto; justify-content: center; white-space: nowrap; }
+.update-actions .update-main { flex: 1 1 100%; }
+.update-actions:not(:has(.btn.glass)) .update-main { flex-basis: 100%; }
+.update-links { flex: 1 1 100%; display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 18px; margin-top: 2px; }
+.btn-link { background: none; border: 0; padding: 6px 2px; color: var(--muted); font: inherit; font-size: 13px; cursor: pointer; }
+.btn-link:hover { color: var(--text, #fff); text-decoration: underline; }
 .update-progress { display: flex; flex-direction: column; gap: 6px; }
 .update-progress.row-center { flex-direction: row; align-items: center; gap: 10px; }
-.update-modal .form-actions { display: flex; gap: 8px; align-items: center; margin: 0; }
-.update-modal .form-actions .spacer { flex: 1; }
 .update-feed { min-width: 260px; }
 
 /* ───────────── "Watch on" source picker ───────────── */

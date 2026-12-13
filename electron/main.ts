@@ -2145,17 +2145,18 @@ function registerIpc() {
         /* a folder we can't write to (Program Files): the installer's own folder is used */
       }
       const args = `/S /UPDATE${target ? ` /D=${target}` : ''}`;
+      // First through Windows' own "start": the installer then runs apart from Lumina (not as its child), so
+      // nothing that closes Lumina's process tree can take the installer down with it.
       launch(() => {
-        // Written out as-is (Node would quote "/D=C:\…" and the installer would ignore it), so the path is quoted by hand.
-        const c = spawn(file, [args], { argv0: `"${file}"`, detached: true, stdio: 'ignore', cwd: dir, windowsVerbatimArguments: true });
+        const c = spawn('cmd.exe', ['/d', '/c', `start "" "${file}" ${args}`], { detached: true, stdio: 'ignore', cwd: dir, windowsHide: true, windowsVerbatimArguments: true });
         c.on('error', () => {});
         c.unref();
       });
       let ok = await started(12_000);
       if (!ok) {
-        // Through Windows' own "start", which runs it apart from Lumina.
+        // Directly. Written out as-is (Node would quote "/D=C:\…" and the installer would ignore it), so the path is quoted by hand.
         launch(() => {
-          const c = spawn('cmd.exe', ['/d', '/c', `start "" "${file}" ${args.replace('/S ', '')}`], { detached: true, stdio: 'ignore', cwd: dir, windowsHide: true, windowsVerbatimArguments: true });
+          const c = spawn(file, [args], { argv0: `"${file}"`, detached: true, stdio: 'ignore', cwd: dir, windowsVerbatimArguments: true });
           c.on('error', () => {});
           c.unref();
         });

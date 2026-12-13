@@ -3,6 +3,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import fsp from 'fs/promises';
+import https from 'https';
 import path from 'path';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -35,55 +36,112 @@ export async function downloadUpdate(
     if (old === 'install.log' || old === 'installing.lock') continue;
     await fsp.rm(path.join(dir, old), { recursive: true, force: true }).catch(() => {});
   }
-  // Each download writes its own file and only takes the real name once it's complete and verified.
-  const part = path.join(dir, `${name}.${crypto.randomBytes(4).toString('hex')}.part`);
-  // Resumable: a dropped connection carries on from where it stopped (HTTP Range), up to 5 tries, instead
-  // of failing the whole update. The checksum is taken from the finished file.
+  // Up to three tries, each writing its own file that only takes the real name once it's complete and verified.
+  // A file that comes out wrong (a proxy, antivirus or flaky connection changed it) is thrown away and fetched
+  // again from scratch, the last time through Node's own connection instead of Chromium's (no cache, no
+  // resuming), so one bad download never ends the update.
+  let lastBad = '';
+  for (const how of ['chromium', 'chromium-fresh', 'node'] as const) {
+    const part = path.join(dir, `${name}.${crypto.randomBytes(4).toString('hex')}.part`);
+    const got = await fetchFile(how, url, part, appVersion, send).catch(async (err) => {
+      await fsp.rm(part, { force: true }).catch(() => {});
+      lastBad = (err as Error).message;
+      return null;
+    });
+    if (!got) continue;
+    const hash = await fileHash(part);
+    if (!want || hash === want) {
+      send('update:progress', { received: got.received, total: got.received });
+      return placeFile(part, file, dir, name);
+    }
+    await fsp.rm(part, { force: true }).catch(() => {});
+    lastBad = 'checksum';
+    console.warn(`[update] ${how} download of ${name} came out wrong: ${got.received} bytes, sha256 ${hash}, expected ${want}`);
+  }
+  if (lastBad === 'checksum') {
+    throw new Error('The update downloaded three times but never matched GitHub\'s checksum, so nothing was installed. Something on this network may be changing downloads.');
+  }
+  throw new Error(`The download didn't finish (${lastBad || 'no answer'}). Check your connection and try again.`);
+}
+
+type Send = (channel: string, data: { received: number; total: number }) => void;
+
+/** Downloads `url` into `part`. "chromium" resumes dropped connections; the others always start from zero. */
+async function fetchFile(how: 'chromium' | 'chromium-fresh' | 'node', url: string, part: string, appVersion: string, send: Send) {
   let total = 0;
   let received = 0;
   let last = 0;
   let lastErr = '';
+  const tick = () => {
+    if (Date.now() - last > 150) {
+      last = Date.now();
+      send('update:progress', { received, total });
+    }
+  };
   for (let attempt = 0; attempt < 5; attempt++) {
     if (attempt) await new Promise((res) => setTimeout(res, 1500 * attempt));
-    const have = fs.existsSync(part) ? (await fsp.stat(part)).size : 0;
+    const have = how === 'chromium' && fs.existsSync(part) ? (await fsp.stat(part)).size : 0;
     try {
-      const r = await net.fetch(url, {
-        headers: { 'User-Agent': `Lumina/${appVersion}`, ...(have ? { Range: `bytes=${have}-` } : {}) },
-      });
-      if (r.status === 416 && have && total && have >= total) break; // already complete
-      if (!r.ok || !r.body) throw new Error(`server answered ${r.status}`);
-      const resumed = r.status === 206 && have > 0;
-      const len = Number(r.headers.get('content-length')) || 0;
-      total = resumed ? have + len : len;
-      received = resumed ? have : 0;
-      const body = Readable.fromWeb(r.body as any);
-      body.on('data', (chunk: Buffer) => {
-        received += chunk.length;
-        if (Date.now() - last > 150) {
-          last = Date.now();
-          send('update:progress', { received, total });
-        }
-      });
-      await pipeline(body, fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' }));
-      if (!total || received >= total) {
-        lastErr = '';
-        break;
+      if (how === 'node') {
+        received = 0;
+        total = await nodeGet(url, part, appVersion, (n, t) => {
+          received = n;
+          total = t;
+          tick();
+        });
+        received = (await fsp.stat(part)).size;
+      } else {
+        const r = await net.fetch(url, {
+          cache: 'no-store',
+          headers: { 'User-Agent': `Lumina/${appVersion}`, 'Cache-Control': 'no-cache', ...(have ? { Range: `bytes=${have}-` } : {}) },
+        } as any);
+        if (r.status === 416 && have && total && have >= total) break; // already complete
+        if (!r.ok || !r.body) throw new Error(`server answered ${r.status}`);
+        const resumed = r.status === 206 && have > 0;
+        const len = Number(r.headers.get('content-length')) || 0;
+        total = resumed ? have + len : len;
+        received = resumed ? have : 0;
+        const body = Readable.fromWeb(r.body as any);
+        body.on('data', (chunk: Buffer) => {
+          received += chunk.length;
+          tick();
+        });
+        await pipeline(body, fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' }));
+        received = (await fsp.stat(part)).size;
       }
+      if (!total || received >= total) return { received, total };
       lastErr = 'the connection closed early';
     } catch (err) {
       lastErr = (err as Error).message;
     }
   }
-  if (lastErr) {
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw new Error(`The download didn't finish (${lastErr}). Check your connection and try again.`);
-  }
-  const got = await fileHash(part);
-  send('update:progress', { received, total: total || received });
-  if (want && got !== want) {
-    await fsp.rm(part, { force: true }).catch(() => {});
-    throw new Error('The downloaded update is damaged or was changed (checksum mismatch). Nothing was installed. Try again.');
-  }
+  throw new Error(lastErr || 'no answer');
+}
+
+/** Plain HTTPS download through Node (follows GitHub's redirect to its file server). Resolves to the size. */
+function nodeGet(url: string, dest: string, appVersion: string, progress: (n: number, total: number) => void, hops = 0): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { 'User-Agent': `Lumina/${appVersion}`, 'Cache-Control': 'no-cache' }, timeout: 30_000 }, (res) => {
+      const code = res.statusCode ?? 0;
+      if (code >= 300 && code < 400 && res.headers.location && hops < 8) {
+        res.resume();
+        return void nodeGet(new URL(res.headers.location, url).toString(), dest, appVersion, progress, hops + 1).then(resolve, reject);
+      }
+      if (code !== 200) {
+        res.resume();
+        return reject(new Error(`server answered ${code}`));
+      }
+      const total = Number(res.headers['content-length']) || 0;
+      let n = 0;
+      res.on('data', (c: Buffer) => progress((n += c.length), total));
+      pipeline(res, fs.createWriteStream(dest)).then(() => resolve(total), reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('the connection stalled')));
+    req.on('error', reject);
+  });
+}
+
+async function placeFile(part: string, file: string, dir: string, name: string): Promise<string> {
   // Into place. If an old copy under that name is still locked, keep a fresh name instead.
   let dest = file;
   await fsp.rm(file, { force: true }).catch(() => {});
