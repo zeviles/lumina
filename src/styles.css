@@ -1706,3 +1706,11 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
   .segmented-thumb { display: none; }
   .segmented button.on { background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 59% / 0.95), rgba(106,168,255,0.85)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.4); }
 }
+
+/* End of a season: a clear card over the last frame. */
+.season-end-wrap { background: rgba(6,4,14,0.55); backdrop-filter: blur(6px); z-index: 6; pointer-events: auto; }
+.season-end { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 26px 26px 22px; border-radius: 24px; max-width: min(440px, calc(100vw - 32px)); animation: popInBig 0.4s var(--spring); }
+.season-end-badge { padding: 5px 12px; border-radius: 99px; font-size: 12px; font-weight: 750; letter-spacing: 0.06em; text-transform: uppercase; background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 59% / 0.95), rgba(106,168,255,0.85)); color: #fff; }
+.season-end-title { font-size: 20px; line-height: 1.25; overflow-wrap: anywhere; }
+.season-end-actions { display: flex; flex-direction: column; gap: 8px; width: 100%; margin-top: 8px; }
+.season-end-actions .btn { width: 100%; justify-content: center; min-height: 42px; white-space: normal; text-align: center; }

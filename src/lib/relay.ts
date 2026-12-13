@@ -100,7 +100,7 @@ class Broker {
   private later() {
     if (this.closed) return;
     const ws = this.ws;
-    setTimeout(() => this.ws === ws && !this.ws && this.connect(), Math.min(15_000, 1000 * 2 ** this.retry++));
+    setTimeout(() => this.ws === ws && !this.ws && this.connect(), Math.min(this.retry > 6 ? 60_000 : 15_000, 1000 * 2 ** this.retry++));
   }
   private feed(chunk: Uint8Array) {
     const b = new Uint8Array(this.buf.length + chunk.length);

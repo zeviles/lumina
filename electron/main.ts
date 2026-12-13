@@ -2131,8 +2131,23 @@ function registerIpc() {
           /* try the next way */
         }
       };
+      // Install over the copy that is running, wherever it is: the installer's default folder is only right for
+      // copies it installed itself, so an update of a copy elsewhere (an older installer's folder, a folder picked
+      // at setup) went to the default folder and you kept opening the old version. /D= must come last, unquoted.
+      const here = path.dirname(process.execPath);
+      let target = '';
+      try {
+        const probe = path.join(here, `.lumina-write-test-${process.pid}`);
+        fs.writeFileSync(probe, '');
+        fs.rmSync(probe, { force: true });
+        if (fs.existsSync(path.join(here, 'resources', 'app.asar'))) target = here;
+      } catch {
+        /* a folder we can't write to (Program Files): the installer's own folder is used */
+      }
+      const args = `/S /UPDATE${target ? ` /D=${target}` : ''}`;
       launch(() => {
-        const c = spawn(file, ['/S', '/UPDATE'], { detached: true, stdio: 'ignore', cwd: dir });
+        // Written out as-is (Node would quote "/D=C:\…" and the installer would ignore it), so the path is quoted by hand.
+        const c = spawn(file, [args], { argv0: `"${file}"`, detached: true, stdio: 'ignore', cwd: dir, windowsVerbatimArguments: true });
         c.on('error', () => {});
         c.unref();
       });
@@ -2140,7 +2155,7 @@ function registerIpc() {
       if (!ok) {
         // Through Windows' own "start", which runs it apart from Lumina.
         launch(() => {
-          const c = spawn('cmd.exe', ['/d', '/c', 'start', '""', file, '/UPDATE'], { detached: true, stdio: 'ignore', cwd: dir, windowsHide: true });
+          const c = spawn('cmd.exe', ['/d', '/c', `start "" "${file}" ${args.replace('/S ', '')}`], { detached: true, stdio: 'ignore', cwd: dir, windowsHide: true, windowsVerbatimArguments: true });
           c.on('error', () => {});
           c.unref();
         });

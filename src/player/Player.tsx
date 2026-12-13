@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Hls, { FetchLoader } from 'hls.js';
-import { closePlayer, openPlayer, type PlayerProps } from '../nav';
+import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
 import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
@@ -103,7 +103,12 @@ export function Player(props: PlayerProps) {
   const cover = online ? props.cover : props.task.cover;
   const queueIdx = online ? -1 : props.queue.findIndex((t) => t.id === props.task.id);
   const hasPrev = online ? props.index > 0 : queueIdx > 0;
-  const hasNext = online ? props.index < props.episodes.length - 1 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
+  // The next episode is the next *number*: sources that list an episode twice (two cuts, a re-upload) used to
+  // send "next" back into the same episode, so the last one seemed to loop.
+  const nextIndex = online ? props.episodes.findIndex((e, i) => i > props.index && Math.floor(e.number) > Math.floor(epNumber)) : -1;
+  const hasNext = online ? nextIndex >= 0 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
+  /** The last episode of the season (AniList's count), even if the source lists more after it. */
+  const seasonEnd = !!totalEpisodes && Math.floor(epNumber) >= totalEpisodes;
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -179,6 +184,25 @@ export function Player(props: PlayerProps) {
   const [stalled, setStalled] = useState(false);
   /** Seconds left before the next episode starts (after the end), or null. */
   const [upNext, setUpNext] = useState<number | null>(null);
+  /** The season (or everything the source has) is watched: the end screen is up. */
+  const [finished, setFinished] = useState(false);
+  const [sequel, setSequel] = useState<{ id: number; title: string } | null>(null);
+  useEffect(() => setFinished(false), [epNumber, mediaId]);
+  // Find the next season while the last episode plays, so the end screen can offer it straight away.
+  useEffect(() => {
+    if (!online || hasNext && !seasonEnd || mediaId <= 0) return setSequel(null);
+    let alive = true;
+    fetchMedia(mediaId)
+      .then((m) => {
+        const e = m.relations?.edges.find((x) => x.relationType === 'SEQUEL' && x.node.type === 'ANIME' && ['TV', 'TV_SHORT', 'ONA', 'OVA', 'MOVIE', 'SPECIAL'].includes(x.node.format ?? ''));
+        if (alive) setSequel(e ? { id: e.node.id, title: e.node.title.english || e.node.title.romaji || 'Next season' } : null);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mediaId, epNumber, hasNext, seasonEnd]);
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
   const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch'>('streams');
@@ -287,8 +311,11 @@ export function Player(props: PlayerProps) {
     (delta: number) => {
       savePosition();
       if (props.kind === 'online') {
-        const index = props.index + delta;
-        if (index >= 0 && index < props.episodes.length) openPlayer({ ...props, index });
+        let index = props.index + delta;
+        // Skip entries with the same episode number (duplicates on the source).
+        const cur = Math.floor(props.episodes[props.index].number);
+        while (index > 0 && index < props.episodes.length - 1 && Math.floor(props.episodes[index].number) === cur) index += delta;
+        if (index >= 0 && index < props.episodes.length && index !== props.index) openPlayer({ ...props, index });
       } else {
         const next = props.queue[queueIdx + delta];
         if (next) openPlayer({ ...props, task: next });
@@ -296,6 +323,12 @@ export function Player(props: PlayerProps) {
     },
     [props, queueIdx, savePosition],
   );
+  /** To the next episode number (skipping duplicate entries). */
+  const goNext = useCallback(() => {
+    if (props.kind === 'online') {
+      if (nextIndex >= 0) (savePosition(), openPlayer({ ...props, index: nextIndex }));
+    } else goTo(1);
+  }, [props, nextIndex, goTo, savePosition]);
 
   useEffect(() => {
     addHistory({
@@ -716,12 +749,12 @@ export function Player(props: PlayerProps) {
     if (upNext == null) return;
     if (upNext <= 0) {
       setUpNext(null);
-      goTo(1);
+      goNext();
       return;
     }
     const t = setTimeout(() => setUpNext((n) => (n == null ? n : n - 1)), 1000);
     return () => clearTimeout(t);
-  }, [upNext, goTo]);
+  }, [upNext, goNext]);
 
   useEffect(() => {
     const v = videoRef.current;
@@ -808,6 +841,8 @@ export function Player(props: PlayerProps) {
     const v = videoRef.current!;
     setTime(v.currentTime);
     updateBuffered();
+    // Seeked back from the end screen: put it away.
+    if (finished && !v.ended && v.duration - v.currentTime > 3) setFinished(false);
     if (Date.now() - lastSave.current > 5000) {
       lastSave.current = Date.now();
       savePosition();
@@ -856,7 +891,14 @@ export function Player(props: PlayerProps) {
     // In a party, guests wait for the host to start the next episode.
     const pt = getParty();
     if (pt.status === 'live' && pt.role === 'guest') return;
-    if (hasNext && getState().settings.autoNext) setUpNext(5);
+    // Last episode of the season (or of what the source has): say so clearly instead of sitting on the last
+    // frame, and never roll on into the next season's episodes on its own.
+    if (!hasNext || seasonEnd) {
+      setUpNext(null);
+      setFinished(true);
+      return;
+    }
+    if (getState().settings.autoNext) setUpNext(5);
   };
 
   // Watch party: let the party read and steer this player, and tell it what the user does.
@@ -1052,7 +1094,7 @@ export function Player(props: PlayerProps) {
           setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain'));
           break;
         case 'n':
-          if (hasNext) goTo(1);
+          if (hasNext) goNext();
           break;
         case '?':
         case '/':
@@ -1318,14 +1360,60 @@ export function Player(props: PlayerProps) {
           </div>
           <div className="up-next-text">
             <span className="muted small">Up next</span>
-            <b>Episode {online ? props.episodes[props.index + 1]?.number : props.queue[queueIdx + 1]?.episode}</b>
+            <b>Episode {online ? props.episodes[nextIndex]?.number : props.queue[queueIdx + 1]?.episode}</b>
           </div>
-          <button className="btn sm primary" onClick={() => (setUpNext(null), goTo(1))}>
+          <button className="btn sm primary" onClick={() => (setUpNext(null), goNext())}>
             <INext size={16} /> Play now
           </button>
           <button className="btn sm glass" onClick={() => setUpNext(null)}>
             Cancel
           </button>
+        </div>
+      )}
+      {finished && !error && (
+        <div className="player-center season-end-wrap">
+          <div className="season-end glass strong" role="dialog" aria-label="Season finished">
+            <span className="season-end-badge">{seasonEnd ? 'Season finished' : totalEpisodes && epNumber < totalEpisodes ? 'End of this source' : "You're all caught up"}</span>
+            <b className="season-end-title">{title}</b>
+            <span className="muted small">
+              {seasonEnd
+                ? `You've watched all ${totalEpisodes} episodes.${sequel ? '' : ' No next season is out yet.'}`
+                : totalEpisodes && epNumber < totalEpisodes
+                  ? `This source stops at episode ${epNumber} of ${totalEpisodes}. Pick another source on the show's page for the rest.`
+                  : `Episode ${epNumber} is the newest one out. New episodes show up in your library when they're released.`}
+            </span>
+            <div className="season-end-actions">
+              {sequel && (seasonEnd || !totalEpisodes) && (
+                <button
+                  className="btn primary"
+                  onClick={() => {
+                    close();
+                    navigate({ name: 'anime', id: sequel.id });
+                  }}
+                >
+                  <INext size={16} /> Next season: {sequel.title}
+                </button>
+              )}
+              {hasNext && seasonEnd && (
+                <button className="btn glass" onClick={() => (setFinished(false), goNext())}>
+                  Keep going: episode {online ? props.episodes[nextIndex]?.number : ''}
+                </button>
+              )}
+              <button
+                className="btn glass"
+                onClick={() => {
+                  const v = videoRef.current;
+                  setFinished(false);
+                  if (v) (v.currentTime = 0), void v.play().catch(() => {});
+                }}
+              >
+                Watch again
+              </button>
+              <button className="btn ghost" onClick={close}>
+                <IBack size={16} /> Back to episodes
+              </button>
+            </div>
+          </div>
         </div>
       )}
       {error && (
@@ -1367,7 +1455,7 @@ export function Player(props: PlayerProps) {
         <button className="icon-btn big" onClick={togglePlay} aria-label="Play/Pause">
           {playing ? <IPause size={34} /> : <IPlay size={34} />}
         </button>
-        <button className="icon-btn" onClick={() => goTo(1)} disabled={!hasNext} aria-label="Next episode">
+        <button className="icon-btn" onClick={goNext} disabled={!hasNext} aria-label="Next episode">
           <INext size={26} />
         </button>
       </div>
@@ -1470,7 +1558,7 @@ export function Player(props: PlayerProps) {
           <button className="icon-btn big" onClick={togglePlay} title="Play/Pause (Space)">
             {playing ? <IPause size={24} /> : <IPlay size={24} />}
           </button>
-          <button className="icon-btn" onClick={() => goTo(1)} disabled={!hasNext} title="Next episode (N)">
+          <button className="icon-btn" onClick={goNext} disabled={!hasNext} title="Next episode (N)">
             <INext size={20} />
           </button>
           <div className="volume">

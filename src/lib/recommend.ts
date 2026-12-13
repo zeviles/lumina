@@ -114,9 +114,22 @@ export async function continueList(kind: MediaKind, current: LibraryEntry[]): Pr
   return mergeContinue(kind, current, all, true);
 }
 
+/** The last episode/chapter of this History entry was seen to the end (from the saved position). */
+function finishedHere(h: HistoryItem): boolean {
+  if (h.kind === 'manga') return true;
+  const w = getState().watch[`${h.mediaId}:${h.number}`];
+  return !!w && w.d > 0 && w.t >= w.d - 60;
+}
+
 function mergeContinue(kind: MediaKind, current: LibraryEntry[], media: Record<number, Media>, stubs: boolean): ContinueItem[] {
   const out = new Map<number, ContinueItem>();
-  for (const e of current) out.set(e.media.id, { media: e.media, progress: e.progress, at: (e.updatedAt ?? 0) * 1000 });
+  for (const e of current) {
+    // Every episode/chapter done but AniList still says "watching" (e.g. it couldn't be updated): it's finished,
+    // so it doesn't belong here (opening it only played the last episode again).
+    const total = isManga(e.media) ? e.media.chapters : e.media.episodes;
+    if (total && e.progress >= total) continue;
+    out.set(e.media.id, { media: e.media, progress: e.progress, at: (e.updatedAt ?? 0) * 1000 });
+  }
 
   const hist = historyOf(kind).slice(0, 40);
 
@@ -125,6 +138,9 @@ function mergeContinue(kind: MediaKind, current: LibraryEntry[], media: Record<n
     if (have) {
       // Opened in Lumina more recently than AniList last changed: move it up, keep the higher progress.
       if (h.at > have.at) out.set(h.mediaId, { ...have, at: h.at, progress: Math.max(have.progress, Math.floor(h.number) - 1) });
+      // Watched the final episode to the end here: finished, even if AniList hasn't heard yet.
+      const total = isManga(have.media) ? have.media.chapters : have.media.episodes;
+      if (total && Math.floor(h.number) >= total && finishedHere(h)) out.delete(h.mediaId);
       continue;
     }
     // A title AniList couldn't be asked about (offline, slow): shown from History's name and cover.
