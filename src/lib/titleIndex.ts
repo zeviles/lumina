@@ -87,6 +87,9 @@ async function fetchKind(kind: 'anime' | 'manga'): Promise<IndexedTitle[]> {
     added: Page(perPage: 50) { media(type: ${type}, sort: ID_DESC) { ${FIELDS} } }
     hot: Page(perPage: 50) { media(type: ${type}, status: RELEASING, sort: TRENDING_DESC) { ${FIELDS} } }
     soon: Page(perPage: 50) { media(type: ${type}, status: NOT_YET_RELEASED, sort: POPULARITY_DESC) { ${FIELDS} } }
+    soon2: Page(page: 2, perPage: 50) { media(type: ${type}, status: NOT_YET_RELEASED, sort: POPULARITY_DESC) { ${FIELDS} } }
+    announced: Page(perPage: 50) { media(type: ${type}, status: NOT_YET_RELEASED, sort: ID_DESC) { ${FIELDS} } }
+    added2: Page(page: 2, perPage: 50) { media(type: ${type}, sort: ID_DESC) { ${FIELDS} } }
     done: Page(perPage: 30) { media(type: ${type}, status: FINISHED, sort: [END_DATE_DESC, POPULARITY_DESC]) { ${FIELDS} } }
   }`;
   const d = await gql<Record<string, { media: any[] }>>(q, {}, { useCache: false });

@@ -1671,3 +1671,38 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
 .pfp-own .inline-form { width: 100%; display: flex; gap: 8px; }
 .pfp-own .inline-form .input { flex: 1; min-width: 0; }
 .party-ava-img { object-fit: cover; }
+
+/* ───── 0.8.9: phones and touch screens ───── */
+/* A tap leaves :hover stuck on what was tapped (a bottom-bar tab looked selected on every page after): touch
+   screens get no hover looks. */
+@media (hover: none) {
+  .nav-item:hover, .account-chip:hover, .icon-btn:not(:disabled):hover, button.pill:hover, .ep:hover, .match-item:hover,
+  .menu button:hover, .source-row:hover, .ch:hover, .activity:hover, .ext-item:hover, .mode-opt:hover, .ov-page:hover,
+  .btn.ghost:hover, .tabs button:hover, .party-btn:hover { background-color: transparent; }
+  .btn.glass:hover, .icon-btn.glass:not(:disabled):hover { background-color: rgba(255,255,255,0.08); box-shadow: none; }
+  .btn.primary:not(:disabled):hover { transform: none; filter: none; }
+  .nav-item:hover svg, .card:hover .card-img img { transform: none; }
+  .card:hover .card-img { transform: none; box-shadow: 0 10px 26px -12px rgba(0,0,0,0.8); }
+  .ext-item:hover { transform: none; box-shadow: none; }
+  .controls .icon-btn.big:hover { transform: none; }
+  .btn.primary:hover::after { transform: translateX(-120%); transition: none; }
+  /* Taps still show: a short press look instead. */
+  .nav-item:active, .icon-btn:active, .ep:active, .ch:active, .ext-item:active, .source-row:active, .menu button:active { background-color: rgba(255,255,255,0.1); }
+}
+/* Fingers need bigger targets than a mouse: switches, chips and toggles are at least 36 px tall. */
+@media (pointer: coarse) {
+  .segmented button { min-height: 34px; padding-top: 6px; padding-bottom: 6px; }
+  .segmented.sm button { min-height: 32px; }
+  button.pill, .label-chip { min-height: 34px; display: inline-flex; align-items: center; }
+  .sub-swatch { min-width: 34px; min-height: 34px; }
+  button.link { padding: 6px 2px; margin: -6px -2px; }
+}
+/* Narrow screens: a switch with many options keeps every word whole (it may scroll sideways), instead of
+   cutting labels to "Auro…". */
+@media (max-width: 560px) {
+  .segmented { overflow-x: auto; scrollbar-width: none; max-width: 100%; grid-template-columns: repeat(var(--n), max-content); }
+  .segmented::-webkit-scrollbar { display: none; }
+  .segmented button { overflow: visible; text-overflow: clip; padding-left: 12px; padding-right: 12px; }
+  .segmented-thumb { display: none; }
+  .segmented button.on { background: linear-gradient(135deg, hsl(var(--hue) var(--acc-sat) 59% / 0.95), rgba(106,168,255,0.85)); box-shadow: inset 0 1px 0 rgba(255,255,255,0.4); }
+}

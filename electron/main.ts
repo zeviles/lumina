@@ -2220,6 +2220,17 @@ function updateInstalling(): boolean {
 }
 
 app.whenReady().then(() => {
+  // Some routers and internet providers filter plain DNS for the public sync relays (broker.emqx.io and
+  // broker.hivemq.com came back as "no such host" on a user's network while they worked everywhere else).
+  // Names are looked up over encrypted DNS first (falling back to normal lookups), which gets past that.
+  try {
+    app.configureHostResolver({
+      secureDnsMode: 'automatic',
+      secureDnsServers: ['https://cloudflare-dns.com/dns-query', 'https://dns.google/dns-query'],
+    });
+  } catch {
+    /* older Electron: plain lookups only */
+  }
   // Opened while an update installs: don't start the old copy (it would offer the same update again and
   // keep its files locked, so the install fails). The installer opens Lumina itself when it's done.
   if (app.isPackaged && updateInstalling()) {

@@ -421,14 +421,17 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
         if (!isUnsupported(t)) throw t
         return src.getVideoList(ep)
     }
-    // All servers at once (they used to be asked one after another), each with its own time limit,
-    // so one slow server no longer holds up the rest. Order is kept.
+    // All servers at once, each with its own time limit. Once one server has given videos, the others get a
+    // short grace period and whatever has answered by then is used: the episode starts in a few seconds
+    // instead of waiting on the slowest server (up to 25 s). Order is kept.
     val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
     val videos = kotlinx.coroutines.coroutineScope {
-        hosters.map { h ->
+        val firstOk = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val got = arrayOfNulls<List<Video>>(hosters.size)
+        val jobs = hosters.mapIndexed { i, h ->
             async(kotlinx.coroutines.Dispatchers.IO) {
                 try {
-                    kotlinx.coroutines.withTimeoutOrNull(25_000) {
+                    (kotlinx.coroutines.withTimeoutOrNull(25_000) {
                         (h.videoList ?: src.getVideoList(h)).let { list ->
                             list.map { v ->
                                 async(kotlinx.coroutines.Dispatchers.IO) {
@@ -436,13 +439,23 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
                                 }
                             }.awaitAll().filterNotNull()
                         }
-                    } ?: emptyList()
+                    } ?: emptyList()).also { got[i] = it; if (it.isNotEmpty()) firstOk.complete(Unit) }
                 } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) throw t
                     errors += t
                     emptyList()
                 }
             }
-        }.awaitAll().flatten()
+        }
+        val all = async { jobs.awaitAll() }
+        kotlinx.coroutines.selects.select<Unit> {
+            all.onAwait { }
+            firstOk.onAwait { }
+        }
+        if (!all.isCompleted) kotlinx.coroutines.withTimeoutOrNull(3_000) { all.await() }
+        jobs.forEach { it.cancel() }
+        all.cancel()
+        got.filterNotNull().flatten()
     }
     if (videos.isEmpty() && errors.isNotEmpty()) throw errors.first()
     return videos
@@ -457,7 +470,7 @@ private fun streamType(src: AnimeHttpSource, url: String, headers: okhttp3.Heade
     if (FILE_URL.containsMatchIn(url) || !url.startsWith("http")) return "mp4"
     return runCatching {
         val req = okhttp3.Request.Builder().url(url).headers(headers).header("Range", "bytes=0-31").build()
-        src.client.newBuilder().callTimeout(8, java.util.concurrent.TimeUnit.SECONDS).build()
+        src.client.newBuilder().callTimeout(4, java.util.concurrent.TimeUnit.SECONDS).build()
             .newCall(req).execute().use { r ->
                 val ct = r.header("Content-Type").orEmpty().lowercase()
                 val head = r.body.source().let { s -> if (s.request(7)) s.peek().readUtf8(7) else "" }

@@ -152,7 +152,7 @@ export function Settings() {
 
       <section className="glass card-section">
         <h2>Library</h2>
-        <SettingRow title="Check for new episodes and chapters" desc="Checks your library's sources when the app starts and every 6 hours while it's open.">
+        <SettingRow title="Check for new episodes and chapters" desc="Checks the sources of your library and of what you watched or read recently: when the app starts, every hour while it's open, and when you come back to it.">
           <Toggle
             checked={s.autoCheckUpdates}
             onChange={(v) => {
@@ -161,7 +161,7 @@ export function Settings() {
             }}
           />
         </SettingRow>
-        <SettingRow title="Update extensions automatically" desc="Installs new versions of your extensions from their repositories when the app starts and every 6 hours.">
+        <SettingRow title="Update extensions automatically" desc="Installs new versions of your extensions from their repositories when the app starts, every hour, and when you come back to it.">
           <Toggle checked={s.autoUpdateExts} onChange={(v) => updateSettings({ autoUpdateExts: v })} />
         </SettingRow>
         <SettingRow title="Download folder" desc="Downloaded episodes and chapters are stored in the app's data folder.">
@@ -664,7 +664,7 @@ function AppUpdates() {
           </button>
         </div>
       </SettingRow>
-      <SettingRow title="Ask me when an update is available" desc="Checks when Lumina starts and every 6 hours. Nothing is installed until you say yes.">
+      <SettingRow title="Ask me when an update is available" desc="Checks when Lumina starts, every hour, and when you come back to it. Nothing is installed until you say yes.">
         <Toggle checked={s.appUpdateCheck} onChange={(v) => updateSettings({ appUpdateCheck: v })} />
       </SettingRow>
       {skipped && (

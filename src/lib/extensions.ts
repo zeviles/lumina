@@ -395,7 +395,7 @@ async function probeStream(s: ExtStream, timeoutMs: number): Promise<number> {
  * highest-ranked one that answers within a moment of the fastest wins, and ones that don't answer at all move
  * to the back. Hosts that are down no longer cost a long wait before the next mirror is tried.
  */
-export async function preferResponsive(sorted: ExtStream[], budgetMs = 6000): Promise<ExtStream[]> {
+export async function preferResponsive(sorted: ExtStream[], budgetMs = 3500): Promise<ExtStream[]> {
   if (sorted.length < 2) return sorted;
   const head = sorted.slice(0, 4);
   const results: (number | null | undefined)[] = head.map(() => undefined);
@@ -412,7 +412,7 @@ export async function preferResponsive(sorted: ExtStream[], budgetMs = 6000): Pr
           if (i === 0 || results.slice(0, i).every((r) => r === null)) return (clearTimeout(hard), done());
           if (!firstAt) {
             firstAt = performance.now();
-            setTimeout(() => (clearTimeout(hard), done()), 700); // a moment for a better-ranked one to answer too
+            setTimeout(() => (clearTimeout(hard), done()), 400); // a moment for a better-ranked one to answer too
           }
         })
         .catch(() => (results[i] = null))

@@ -7,7 +7,7 @@ import { IPlay, IStar } from '../components/icons';
 import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { cap } from '../lib/util';
-import { continueList, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
+import { continueList, continueNow, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
 
@@ -52,6 +52,8 @@ export function Home() {
   // Continue watching/reading: AniList's current list + whatever you opened in Lumina.
   useEffect(() => {
     let alive = true;
+    // What this device already knows first (instant, offline too), then AniList's answer.
+    setCont(continueNow(kind, current));
     continueList(kind, current).then((c) => alive && setCont(c), () => {});
     return () => {
       alive = false;
@@ -83,8 +85,16 @@ export function Home() {
       />
     </div>
   );
-  if (error) return <div className="page home">{switcher}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
-  if (!data) return <div className="page home">{switcher}<SkeletonHome /></div>;
+  const contRow = cont.length > 0 && (
+    <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
+      {cont.map((c) => (
+        <AnimeCard key={c.media.id} media={c.media} progress={c.progress} />
+      ))}
+    </Row>
+  );
+  // Continue watching doesn't wait for AniList: it shows while the rest loads, and when AniList can't be reached.
+  if (error) return <div className="page home">{switcher}{contRow}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
+  if (!data) return <div className="page home">{switcher}{contRow}<SkeletonHome /></div>;
 
   const heroes = data.trending.media.filter((m) => m.bannerImage && visible(m)).slice(0, 6);
   const forYou = (recs?.media ?? []).filter(visible);
@@ -96,13 +106,7 @@ export function Home() {
     <div className="page home">
       {switcher}
       {heroes.length > 0 && <Hero items={heroes} />}
-      {cont.length > 0 && (
-        <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
-          {cont.map((c) => (
-            <AnimeCard key={c.media.id} media={c.media} progress={c.progress} />
-          ))}
-        </Row>
-      )}
+      {contRow}
       {forYou.length > 0 && (
         <Row title="Recommended for you" subtitle={recs?.because.length ? `Because you ${kind === 'manga' ? 'read' : 'watched'} ${recs.because.join(', ')}` : undefined}>
           {forYou.map((m) => (

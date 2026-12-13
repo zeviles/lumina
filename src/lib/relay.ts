@@ -8,7 +8,19 @@
 //
 // The MQTT 3.1.1 subset used here (connect, subscribe, publish QoS 0, ping) is small enough to write out.
 
-const PUBLIC_BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt'];
+/**
+ * Public relays. Some networks (routers, internet providers, DNS filters) block the well-known names
+ * broker.emqx.io and broker.hivemq.com while letting other names for the very same servers through:
+ * broker-cn.emqx.io is the same EMQX cluster, mqtt-dashboard.com the same HiveMQ broker. Every device
+ * connects to all of them, so a device that can only reach one name still meets the others there.
+ */
+const PUBLIC_BROKERS = [
+  'wss://mqtt-dashboard.com:8884/mqtt',
+  'wss://broker-cn.emqx.io:8084/mqtt',
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+  'wss://test.mosquitto.org:8081/mqtt',
+];
 /** Tests only: localStorage "lumina.dev.brokers" = JSON list of broker URLs (e.g. a local test broker). */
 function brokers(): string[] {
   try {

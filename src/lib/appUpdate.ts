@@ -61,8 +61,19 @@ const ASSET_PATTERNS: Record<string, RegExp> = {
 export async function fetchLatest(feed: string, target = window.lumina.update.target): Promise<AppUpdate> {
   const repo = githubRepo(feed);
   if (repo) {
-    const rel = await window.lumina.update.fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
-    if (!rel?.tag_name) throw new Error(rel?.message === 'Not Found' ? `No published release found in ${repo}.` : 'Unexpected answer from GitHub.');
+    // GitHub's API allows 60 requests an hour per network (shared by everyone behind the same router or phone
+    // carrier): when it says no, or doesn't answer, read the release's latest.json straight from the download
+    // link instead, which has no such limit.
+    let rel: any = null;
+    try {
+      rel = await window.lumina.update.fetchJson(`https://api.github.com/repos/${repo}/releases/latest`);
+    } catch {
+      rel = null;
+    }
+    if (!rel?.tag_name) {
+      if (rel?.message === 'Not Found') throw new Error(`No published release found in ${repo}.`);
+      return fetchFromDownloads(repo, target);
+    }
     const assets: any[] = rel.assets ?? [];
     const version = String(rel.tag_name).replace(/^v/i, '');
     // GitHub's own list first: the file for this device, with the checksum GitHub computed when it was
@@ -93,6 +104,14 @@ export async function fetchLatest(feed: string, target = window.lumina.update.ta
     };
   }
   return fetchManifest(feed.trim(), target);
+}
+
+/** The latest release's latest.json through github.com/…/releases/latest/download (no API, no rate limit). */
+async function fetchFromDownloads(repo: string, target: string): Promise<AppUpdate> {
+  const m = await fetchManifest(`https://github.com/${repo}/releases/latest/download/latest.json`, target, `https://github.com/${repo}/releases/latest`);
+  // Pin the files to this version's release: "latest" could move on to a newer one mid-download.
+  const pin = (u?: string) => u?.replace(`/releases/latest/download/`, `/releases/download/v${m.version}/`);
+  return { ...m, url: pin(m.url), page: `https://github.com/${repo}/releases/tag/v${m.version}` };
 }
 
 async function fetchManifest(url: string, target: string, page?: string): Promise<AppUpdate> {
@@ -153,16 +172,22 @@ export async function checkForAppUpdate(manual = false): Promise<AppUpdate | nul
     set({ phase: 'error', update: latest, open: true, error: FAILED_MSG + failReason() });
     return latest;
   }
-  set({ phase: 'available', update: latest, open: true, error: undefined });
+  // "Later" keeps it in Settings without the popup coming back at every hourly check: once more after 6 hours.
+  const quiet = !manual && !state.open && state.phase === 'available' && state.update?.version === latest.version && Date.now() - laterAt < 6 * 3600_000;
+  set({ phase: 'available', update: latest, open: !quiet, error: undefined });
   return latest;
 }
+let laterAt = 0;
 
 /** Later: close the popup but keep the update on offer in Settings (asked again at the next check). Skip: forget this version. */
 export function dismissUpdate(skip: boolean) {
   if (skip && state.update) {
     setState('skippedAppVersion', state.update.version);
     set({ open: false, phase: 'idle', update: undefined });
-  } else set({ open: false, phase: state.phase === 'error' ? 'available' : state.phase });
+  } else {
+    laterAt = Date.now();
+    set({ open: false, phase: state.phase === 'error' ? 'available' : state.phase });
+  }
 }
 
 export const reopenUpdate = () => set({ open: true });
@@ -220,19 +245,38 @@ function checkPendingUpdate() {
   else failedUpdate = pending;
 }
 
-/** Startup check after a short delay, then every 6 hours. Returns a cleanup function. */
+/**
+ * Checks a few seconds after start, every hour, when the app comes back to the front (phones keep it running
+ * in the background for days, where timers stop), and when the network comes back. A check that failed (no
+ * network, a busy server) is tried again in 10 minutes instead of waiting for the next hour.
+ */
 export function startAppUpdateChecks(): () => void {
   checkPendingUpdate();
-  const run = () => {
+  let lastOk = 0;
+  let lastTry = 0;
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  const run = (force = false) => {
     if (!getState().settings.appUpdateCheck) return;
-    checkForAppUpdate(false).catch(() => {
-      /* offline or feed unreachable: try again later */
-    });
+    if (!force && Date.now() - lastOk < 55 * 60_000) return;
+    if (Date.now() - lastTry < 60_000) return;
+    lastTry = Date.now();
+    clearTimeout(retry);
+    checkForAppUpdate(false).then(
+      () => (lastOk = Date.now()),
+      () => (retry = setTimeout(() => run(true), 10 * 60_000)),
+    );
   };
-  const first = setTimeout(run, 4000);
-  const every = setInterval(run, 6 * 3600_000);
+  const first = setTimeout(() => run(true), 4000);
+  const every = setInterval(() => run(), 60 * 60_000);
+  const onFront = () => document.visibilityState === 'visible' && run();
+  const onOnline = () => run(true);
+  document.addEventListener('visibilitychange', onFront);
+  window.addEventListener('online', onOnline);
   return () => {
     clearTimeout(first);
+    clearTimeout(retry);
     clearInterval(every);
+    document.removeEventListener('visibilitychange', onFront);
+    window.removeEventListener('online', onOnline);
   };
 }

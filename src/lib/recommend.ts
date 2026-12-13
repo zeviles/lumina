@@ -56,14 +56,69 @@ async function linkSourceTitles(kind: MediaKind): Promise<HistoryItem[]> {
 }
 
 /** AniList's current list + local History, most recent first, without finished titles. */
+// Titles for the row are kept on the device, so it shows at once (and offline) instead of after AniList answers.
+const CONT_MEDIA = 'lumina.contMedia.v1';
+function savedMedia(): Record<number, Media> {
+  try {
+    return JSON.parse(localStorage.getItem(CONT_MEDIA) ?? '{}');
+  } catch {
+    return {};
+  }
+}
+function keepMedia(list: Media[]) {
+  if (!list.length) return;
+  const all = { ...savedMedia() };
+  for (const m of list) {
+    // The fields the card shows; descriptions and the rest are fetched when the title opens.
+    const { id, idMal, title, coverImage, type, episodes, chapters, format, status, season, seasonYear, averageScore, genres, tags, isAdult, nextAiringEpisode, mediaListEntry } = m as any;
+    all[id] = { id, idMal, title, coverImage, type, episodes, chapters, format, status, season, seasonYear, averageScore, genres, tags, isAdult, nextAiringEpisode, mediaListEntry } as Media;
+  }
+  const ids = Object.keys(all);
+  if (ids.length > 300) for (const k of ids.slice(0, ids.length - 300)) delete all[Number(k)];
+  try {
+    localStorage.setItem(CONT_MEDIA, JSON.stringify(all));
+  } catch {
+    /* storage full: it is only a cache */
+  }
+}
+/** A card made from History alone (name and cover), for a title AniList hasn't been asked about yet. */
+function stubMedia(h: HistoryItem): Media {
+  return {
+    id: h.mediaId,
+    title: { romaji: h.title, english: h.title, userPreferred: h.title, native: null },
+    coverImage: { large: h.cover ?? null, extraLarge: h.cover ?? null },
+    type: h.kind === 'manga' ? 'MANGA' : 'ANIME',
+    genres: [],
+    isAdult: false,
+  } as Media;
+}
+
+/**
+ * The row straight away, from what this device already has (History, the AniList list loaded last, titles
+ * saved last time). continueList then fills in anything missing from AniList.
+ */
+export function continueNow(kind: MediaKind, current: LibraryEntry[]): ContinueItem[] {
+  return mergeContinue(kind, current, savedMedia(), true);
+}
+
 export async function continueList(kind: MediaKind, current: LibraryEntry[]): Promise<ContinueItem[]> {
+  const saved = savedMedia();
+  const hist = historyOf(kind).slice(0, 40);
+  const known = new Set(current.map((e) => e.media.id));
+  // Only titles not seen before are fetched (once): the row no longer waits for AniList on every start.
+  const missing = [...new Set(hist.filter((h) => !known.has(h.mediaId) && !saved[h.mediaId]).map((h) => h.mediaId))].slice(0, 30);
+  const fetched = missing.length ? await mediaByIds({ ids: missing, kind, adult: 'all' }).catch(() => [] as Media[]) : [];
+  keepMedia([...fetched, ...current.map((e) => e.media)]);
+  const all = { ...saved };
+  for (const m of fetched) all[m.id] = m;
+  return mergeContinue(kind, current, all, true);
+}
+
+function mergeContinue(kind: MediaKind, current: LibraryEntry[], media: Record<number, Media>, stubs: boolean): ContinueItem[] {
   const out = new Map<number, ContinueItem>();
   for (const e of current) out.set(e.media.id, { media: e.media, progress: e.progress, at: (e.updatedAt ?? 0) * 1000 });
 
   const hist = historyOf(kind).slice(0, 40);
-  const missing = hist.filter((h) => !out.has(h.mediaId)).map((h) => h.mediaId).slice(0, 30);
-  const fetched = missing.length ? await mediaByIds({ ids: missing, kind, adult: 'all' }).catch(() => [] as Media[]) : [];
-  const byId = new Map(fetched.map((m) => [m.id, m]));
 
   for (const h of hist) {
     const have = out.get(h.mediaId);
@@ -72,7 +127,8 @@ export async function continueList(kind: MediaKind, current: LibraryEntry[]): Pr
       if (h.at > have.at) out.set(h.mediaId, { ...have, at: h.at, progress: Math.max(have.progress, Math.floor(h.number) - 1) });
       continue;
     }
-    const m = byId.get(h.mediaId);
+    // A title AniList couldn't be asked about (offline, slow): shown from History's name and cover.
+    const m = media[h.mediaId] ?? (stubs && h.title ? stubMedia(h) : undefined);
     if (!m) continue;
     const entry = m.mediaListEntry;
     if (entry && (entry.status === 'COMPLETED' || entry.status === 'DROPPED')) continue;
