@@ -59,6 +59,12 @@ declare global {
       };
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */
       saveFile(name: string, text: string): Promise<string>;
+      /** Android: titles to check for new episodes/chapters in the background, while the app is closed. */
+      watchList?(list: { key: string; id: string; lang?: string; itemId: string; kind: string; title: string; count: number; latest: number }[], enabled: boolean, ask: boolean): Promise<void>;
+      /** Android: a page a tapped notification asked to open ('updates'), once. */
+      takeOpen?(): Promise<string>;
+      /** Android: send a stream to another app (a cast app or another player), with its headers. */
+      castVideo?(url: string, headers: Record<string, string> | undefined, title: string, hls: boolean): Promise<void>;
       /** Desktop: a site's Cloudflare check, shown inside Lumina when it wants a click. */
       cf?: {
         on(cb: (ev: { type: 'show' | 'frame' | 'close'; host?: string; jpeg?: string; width?: number; height?: number }) => void): () => void;

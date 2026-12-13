@@ -51,6 +51,10 @@ function warmYouTube() {
 
 const useTrailers = () => getState().settings.trailerPreviews;
 
+/** Phones show cards about 110 px wide: AniList's "large" cover (230 px) is plenty there and a fraction of the
+ * data of the full-size one, so lists scroll smoother and use less mobile data. */
+const SMALL_SCREEN = typeof window !== 'undefined' && Math.min(window.screen?.width ?? 9999, window.innerWidth) < 600;
+
 export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; progress?: number; badge?: string; typeTag?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -112,7 +116,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       }}
     >
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        <Cover media={media} loading="lazy" draggable={false} />
+        <Cover media={media} size={SMALL_SCREEN ? 'large' : 'extraLarge'} loading="lazy" decoding="async" draggable={false} />
         <div className="card-shine" />
         {media.averageScore ? (
           <span className="chip score">

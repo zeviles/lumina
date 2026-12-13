@@ -3,12 +3,14 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { autoMatch, healthOf, loadSubtitle, playableUrl, preferResponsive, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
+import { autoMatch, healthOf, loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
+import { logNote } from '../lib/diagnostics';
+import { downloadAhead } from '../lib/downloads';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
@@ -186,6 +188,7 @@ export function Player(props: PlayerProps) {
   const [upNext, setUpNext] = useState<number | null>(null);
   /** The season (or everything the source has) is watched: the end screen is up. */
   const [finished, setFinished] = useState(false);
+  const mirrorSaved = useRef('');
   const [sequel, setSequel] = useState<{ id: number; title: string } | null>(null);
   useEffect(() => setFinished(false), [epNumber, mediaId]);
   // Find the next season while the last episode plays, so the end screen can offer it straight away.
@@ -376,7 +379,7 @@ export function Player(props: PlayerProps) {
     sourceStreams(props.extId, ep!.id, audio)
       .then(async (list) => {
         if (!alive) return;
-        const sorted = sortStreams(list ?? [], audio);
+        const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(list ?? [], audio)) : sortStreams(list ?? [], audio);
         if (!sorted.length) throw new Error('No playable streams found for this episode.');
         if (sorted[0].audio && sorted[0].audio !== audio) toast(`No ${audio.toUpperCase()} version found, playing ${sorted[0].audio.toUpperCase()}`);
         // Start on a mirror that actually answers (all of the best ones are asked at once).
@@ -432,10 +435,16 @@ export function Player(props: PlayerProps) {
       const win = await Promise.any(others.map((e) => tryOne(e.id)));
       const name = st.installed[win.extId]?.name ?? 'another source';
       toast(`That source stopped working. Switched to ${name}, same spot.`, 'success');
+      // Next time this show starts on the source that worked.
+      const st2 = getState();
+      const key = mappingKey(mediaId, win.extId, audio, 'anime');
+      if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title } });
+      setState('preferredSource', { ...st2.preferredSource, [mediaId]: win.extId });
       carryRef.current = true;
       openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
       return true;
     } catch {
+      logNote('error', `No source could play ${title} ep ${epNumber}:`, reason);
       setError(`${reason ? reason + ' ' : ''}No other installed source has this episode right now.`);
       setLoading(false);
       return false;
@@ -449,6 +458,7 @@ export function Player(props: PlayerProps) {
   /** A stream failed: move on to the next one (keeping the position); after the last, try another source. */
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
+    logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
     if (list && idx < list.length - 1) {
       beginSwap();
       toast(`Stream ${idx + 1} didn't work, trying the next one…`);
@@ -872,6 +882,13 @@ export function Player(props: PlayerProps) {
     const s = getState();
     // Kept on this device (and your others) whether or not AniList is linked.
     markWatchedLocal(mediaId, epNumber);
+    // Next episodes for offline, on Wi-Fi, if that's turned on.
+    if (props.kind === 'online' && mediaId > 0 && (s.settings.autoDownloadNext ?? 0) > 0) {
+      void downloadAhead({ extId: props.extId, itemId: props.itemId, mediaId, title, cover, total: totalEpisodes }, props.episodes, epNumber, audio).then(
+        (n) => n > 0 && toast(`Downloading the next ${n === 1 ? 'episode' : `${n} episodes`} for offline`, 'success'),
+        () => {},
+      );
+    }
     savePosition();
     if (s.auth && s.settings.autoSync && mediaId > 0 && !isIncognito()) {
       syncProgress(mediaId, epNumber, totalEpisodes)
@@ -1267,7 +1284,14 @@ export function Player(props: PlayerProps) {
         onLoadedData={settleLoading}
         onProgress={updateBuffered}
         onWaiting={() => setLoading(true)}
-        onPlaying={() => setLoading(false)}
+        onPlaying={() => {
+          setLoading(false);
+          const cur = streams?.[streamIdx];
+          if (cur && props.kind === 'online' && mediaId > 0 && mirrorSaved.current !== cur.url) {
+            mirrorSaved.current = cur.url;
+            rememberMirror(mediaId, props.extId, cur);
+          }
+        }}
         onCanPlay={() => setLoading(false)}
         onLoadedMetadata={onLoadedMetadata}
         onTimeUpdate={onTimeUpdate}
@@ -1628,6 +1652,21 @@ export function Player(props: PlayerProps) {
                       {s.quality ?? `Stream ${i + 1}`} {s.audio ? `· ${s.audio.toUpperCase()}` : ''}
                     </button>
                   ))}
+                  {window.lumina.castVideo && stream && (
+                    <button
+                      className="menu-cast"
+                      onClick={() => {
+                        setMenu('none');
+                        videoRef.current?.pause();
+                        savePosition();
+                        void window.lumina.castVideo!(stream.url, stream.headers, `${title} · Episode ${epNumber}`, stream.type === 'hls').catch((e) =>
+                          toast(String(e?.message ?? e), 'error'),
+                        );
+                      }}
+                    >
+                      Cast or open in another app…
+                    </button>
+                  )}
                 </div>
               )}
             </div>

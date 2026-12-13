@@ -353,15 +353,21 @@ export function Reader(props: ReaderProps) {
     }
   }, [page, pages, s.readerPrefetch, s.readerCrop, lastIdx]);
 
-  // Near the end of a chapter, fetch the next chapter's page list and its first pages.
-  const nextFetched = useRef('');
+  // The next chapter, ready before you get there: its page list as soon as this chapter has loaded (one small
+  // request), its first pages from halfway through, and a few more near the end. "Next chapter" then opens at once.
+  const nextFetched = useRef({ id: '', upTo: 0 });
   useEffect(() => {
-    if (props.kind !== 'online' || !pages || !hasNext || page < lastIdx - 3) return;
+    if (props.kind !== 'online' || !pages || !hasNext) return;
     const next = props.chapters[props.index + 1];
-    if (!next || nextFetched.current === next.id) return;
-    nextFetched.current = next.id;
-    sourcePages(props.extId, next.id)
-      .then((list) => Promise.all(list.slice(0, 3).map((p) => playableUrl(p.url, p.headers))))
+    if (!next) return;
+    if (nextFetched.current.id !== next.id) nextFetched.current = { id: next.id, upTo: 0 };
+    const want = page >= lastIdx - 3 ? 8 : page >= lastIdx / 2 ? 4 : 0;
+    const list = sourcePages(props.extId, next.id); // cached: asked once
+    if (want <= nextFetched.current.upTo) return void list.catch(() => {});
+    const from = nextFetched.current.upTo;
+    nextFetched.current.upTo = want;
+    list
+      .then((all) => Promise.all(all.slice(from, want).map((p) => playableUrl(p.url, p.headers))))
       .then((urls) =>
         urls.forEach((u) => {
           if (s.readerCrop) void cropMargins(u);

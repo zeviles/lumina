@@ -428,6 +428,49 @@ export async function preferResponsive(sorted: ExtStream[], budgetMs = 3500): Pr
   return [...ok, ...unknown, ...sorted.slice(4), ...dead];
 }
 
+// The mirror (video server) that last played for a show on a source, per device: tried first next time, so an
+// episode doesn't start on a server that failed last episode too.
+const MIRROR_KEY = 'lumina.goodMirror.v1';
+const mirrorId = (st: ExtStream) => {
+  let host = '';
+  try {
+    host = new URL(st.url).hostname.split('.').slice(-2).join('.');
+  } catch {
+    /* not a URL */
+  }
+  return `${host}|${(st.quality ?? '').replace(/\d{3,4}p/gi, '').trim().toLowerCase()}`;
+};
+export function rememberMirror(mediaId: number, extId: string, st: ExtStream) {
+  try {
+    const all = JSON.parse(localStorage.getItem(MIRROR_KEY) ?? '{}');
+    all[`${mediaId}:${extId}`] = mirrorId(st);
+    const keys = Object.keys(all);
+    if (keys.length > 400) delete all[keys[0]];
+    localStorage.setItem(MIRROR_KEY, JSON.stringify(all));
+  } catch {
+    /* only a hint */
+  }
+}
+/** The streams with the ones from the mirror that worked last time first (order otherwise kept). */
+export function preferMirror(mediaId: number, extId: string, streams: ExtStream[]): ExtStream[] {
+  let want = '';
+  try {
+    want = JSON.parse(localStorage.getItem(MIRROR_KEY) ?? '{}')[`${mediaId}:${extId}`] ?? '';
+  } catch {
+    /* none */
+  }
+  if (!want) return streams;
+  const host = want.split('|')[0];
+  const exact = streams.filter((x) => mirrorId(x) === want);
+  const sameHost = streams.filter((x) => !exact.includes(x) && host && mirrorId(x).startsWith(host + '|'));
+  if (!exact.length && !sameHost.length) return streams;
+  // Only within the right audio: a dub mirror never jumps ahead of the sub you asked for.
+  const first = streams[0]?.audio;
+  const ok = (x: ExtStream) => !first || !x.audio || x.audio === first;
+  const front = [...exact, ...sameHost].filter(ok);
+  return [...front, ...streams.filter((x) => !front.includes(x))];
+}
+
 export function sortStreams(streams: ExtStream[], audio: Audio): ExtStream[] {
   return [...streams].sort((a, b) => {
     const am = !a.audio || a.audio === audio ? 1 : 0;

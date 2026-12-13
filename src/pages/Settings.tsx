@@ -4,10 +4,11 @@ import { BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } fro
 import { UI_FONTS } from '../lib/uiFonts';
 import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
+import { clearDiagnostics, diagnosticsCount, diagnosticsReport } from '../lib/diagnostics';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
 import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
-import { READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
+import { getState, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
@@ -103,6 +104,19 @@ export function Settings() {
         <SettingRow title="Auto-play next episode">
           <Toggle checked={s.autoNext} onChange={(v) => updateSettings({ autoNext: v })} />
         </SettingRow>
+        <SettingRow title="Download the next episodes on Wi-Fi" desc="When you finish an episode, the next ones download for offline watching, only on Wi-Fi (never on mobile data).">
+          <Segmented<string>
+            size="sm"
+            value={String(s.autoDownloadNext ?? 0)}
+            onChange={(v) => updateSettings({ autoDownloadNext: Number(v) })}
+            options={[
+              { value: '0', label: 'Off' },
+              { value: '1', label: '1' },
+              { value: '2', label: '2' },
+              { value: '3', label: '3' },
+            ]}
+          />
+        </SettingRow>
         <SettingRow title="Skip intros and outros automatically" desc="Uses AniSkip timestamps when they exist for the episode. Otherwise a Skip button appears.">
           <Toggle checked={s.autoSkipIntro} onChange={(v) => updateSettings({ autoSkipIntro: v })} />
         </SettingRow>
@@ -185,6 +199,8 @@ export function Settings() {
       <Backup />
 
       <AppUpdates />
+
+      <ReportProblem />
 
       <p className="muted small center">Lumina {APP_VERSION} · Data from AniList. Lumina hosts no content; sources come from the repositories you add.</p>
     </div>
@@ -684,6 +700,55 @@ function AppUpdates() {
           <button className="btn glass" disabled={feed.trim() === s.updateFeed}>Save</button>
         </form>
       </SettingRow>
+    </section>
+  );
+}
+
+function ReportProblem() {
+  const installed = useAppState((s) => s.installed);
+  const [count, setCount] = useState(diagnosticsCount);
+  const report = () => {
+    const st = getState();
+    return diagnosticsReport({
+      Version: APP_VERSION,
+      Platform: `${window.lumina.platform} · ${navigator.userAgent}`,
+      Screen: `${window.innerWidth}×${window.innerHeight} @${window.devicePixelRatio}x`,
+      Online: navigator.onLine,
+      'Logged in to AniList': !!st.auth,
+      Extensions: Object.values(installed).map((e) => `${e.name} ${e.version}`),
+      Repositories: st.repos?.length ?? 0,
+      Settings: { audio: st.settings.audio, autoNext: st.settings.autoNext, autoSkipIntro: st.settings.autoSkipIntro, appUpdateCheck: st.settings.appUpdateCheck, autoUpdateExts: st.settings.autoUpdateExts, autoCheckUpdates: st.settings.autoCheckUpdates },
+    });
+  };
+  const save = async () => {
+    try {
+      const where = await window.lumina.saveFile(`lumina-report-${new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-')}.txt`, report());
+      if (where) toast(`Report saved to ${where}. Send that file along with what happened.`, 'success');
+    } catch (e: any) {
+      toast(`Couldn't save the report: ${e.message}`, 'error');
+    }
+  };
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(report());
+      toast('Report copied: paste it into a message.', 'success');
+    } catch {
+      toast("Couldn't copy here. Use Save report instead.", 'error');
+    }
+  };
+  return (
+    <section className="glass card-section">
+      <h2>Report a problem</h2>
+      <p className="muted small">
+        Something didn't work (a stream, sync, an update)? Lumina keeps a short log of recent errors on this device. Save or copy it and send
+        it along with what you were doing. Nothing is sent by itself, and links and passwords are blanked out.
+      </p>
+      <div className="inline-form">
+        <button className="btn primary" onClick={save}>Save report</button>
+        <button className="btn glass" onClick={copy}>Copy report</button>
+        <button className="btn ghost" onClick={() => (clearDiagnostics(), setCount(0), toast('Log cleared'))}>Clear log</button>
+      </div>
+      <p className="muted small">{count ? `${count} error${count === 1 ? '' : 's'} or warning${count === 1 ? '' : 's'} logged.` : 'Nothing has gone wrong lately.'}</p>
     </section>
   );
 }

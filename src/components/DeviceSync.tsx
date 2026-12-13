@@ -14,6 +14,7 @@ import {
   useDevices,
 } from '../lib/devices';
 import { toast } from '../lib/toast';
+import { updateSettings, useAppState } from '../state';
 import { Spinner, Toggle } from './ui';
 
 const LABELS = ['PC', 'Laptop', 'Tablet', 'Phone', 'iPad', 'TV', 'Work PC', 'Steam Deck'];
@@ -57,6 +58,37 @@ const ago = (t?: number) => {
   if (s < 86400) return `${Math.round(s / 3600)} h ago`;
   return new Date(t).toLocaleDateString();
 };
+
+/** Your own relay (see relay-worker/README.md): used first, the public ones stay as backup. */
+function OwnRelay() {
+  const saved = useAppState((s) => s.settings.ownRelay ?? '');
+  const [v, setV] = useState(saved);
+  const [open, setOpen] = useState(!!saved);
+  if (!open)
+    return (
+      <button className="btn sm ghost" onClick={() => setOpen(true)}>
+        Use your own relay…
+      </button>
+    );
+  const ok = !v.trim() || /^wss:\/\/[^\s/]+/.test(v.trim());
+  return (
+    <form
+      className="inline-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!ok) return;
+        updateSettings({ ownRelay: v.trim() });
+        toast(v.trim() ? 'Own relay saved. It is used from the next start of Lumina.' : 'Own relay removed.', 'success');
+      }}
+    >
+      <input className="input glass sm" placeholder="wss://lumina-relay.your-name.workers.dev" value={v} onChange={(e) => setV(e.target.value)} />
+      <button className="btn sm glass" disabled={!ok || v.trim() === saved}>
+        Save
+      </button>
+      {!ok && <span className="small muted">The address starts with wss://</span>}
+    </form>
+  );
+}
 
 export function DeviceSync() {
   const d = useDevices();
@@ -237,6 +269,7 @@ export function DeviceSync() {
             ) : (
               <p className="small muted">Sync relay: {d.links} of {d.linksOf} links up.</p>
             )}
+            <OwnRelay />
             {d.problem && <p className="small" style={{ color: 'var(--warn, #ffcf7a)' }}>{d.problem}</p>}
             {d.peers.length > 0 && (
               <button className="btn sm ghost danger-text" onClick={() => leaveGroup()}>

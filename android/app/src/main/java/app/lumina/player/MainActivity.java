@@ -1,5 +1,7 @@
 package app.lumina.player;
 
+import android.content.Intent;
+
 import android.os.Bundle;
 import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
@@ -13,5 +15,36 @@ public class MainActivity extends BridgeActivity {
         // (text running out of buttons and cards). Lumina has its own Interface size setting instead.
         WebView wv = getBridge() != null ? getBridge().getWebView() : null;
         if (wv != null) wv.getSettings().setTextZoom(100);
+        takeOpen(getIntent());
+    }
+
+    /** Lumina is on screen (the background new-episode check stays quiet then: the app checks itself). */
+    static volatile boolean inFront = false;
+    /** A page a notification asked to open ("updates"), until the app takes it. */
+    static volatile String pendingOpen = null;
+
+    private static void takeOpen(Intent i) {
+        if (i != null && i.hasExtra("lumina.open")) {
+            pendingOpen = i.getStringExtra("lumina.open");
+            i.removeExtra("lumina.open");
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        takeOpen(intent);
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        inFront = true;
+    }
+
+    @Override
+    public void onPause() {
+        inFront = false;
+        super.onPause();
     }
 }

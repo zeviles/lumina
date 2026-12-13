@@ -1714,3 +1714,4 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
 .season-end-title { font-size: 20px; line-height: 1.25; overflow-wrap: anywhere; }
 .season-end-actions { display: flex; flex-direction: column; gap: 8px; width: 100%; margin-top: 8px; }
 .season-end-actions .btn { width: 100%; justify-content: center; min-height: 42px; white-space: normal; text-align: center; }
+.menu .menu-cast { border-top: 1px solid rgba(255,255,255,0.1); margin-top: 4px; padding-top: 10px; }

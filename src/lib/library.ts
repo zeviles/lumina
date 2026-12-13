@@ -127,6 +127,29 @@ export const useCheckingUpdates = () =>
   );
 
 /** Looks for new episodes / chapters on the sources of library titles. Returns the number of titles with new items. */
+/**
+ * Android: hands the titles you follow (and what was last seen of each) to the background check, which looks for
+ * new episodes and chapters every few hours while Lumina is closed and posts a notification. Only extensions that
+ * run natively (Aniyomi/Mihon APKs) can be asked then.
+ */
+export async function pushWatchList() {
+  const api = window.lumina.watchList;
+  if (!api) return;
+  const s = getState();
+  const known = s.knownCounts;
+  const list = trackedTitles()
+    .filter((t) => s.installed[t.extId]?.apk)
+    .map((t) => {
+      const ck = `${t.mediaId}:${t.extId}`;
+      return { key: ck, id: t.extId, lang: s.installed[t.extId]?.lang, itemId: t.itemId, kind: t.kind, title: t.title, count: known[ck] ?? 0, latest: known[`${ck}#n`] ?? 0 };
+    });
+  const enabled = s.settings.autoCheckUpdates && list.length > 0;
+  // The notification permission is asked once, the first time there is something to follow.
+  const ask = enabled && !localStorage.getItem('lumina.notifAsked');
+  if (ask) localStorage.setItem('lumina.notifAsked', '1');
+  await api(list, enabled, ask).catch(() => {});
+}
+
 export async function checkLibraryUpdates(notify = true): Promise<number> {
   if (checking) return 0;
   checking = true;
@@ -175,6 +198,7 @@ export async function checkLibraryUpdates(notify = true): Promise<number> {
       }
     }
     setState('lastUpdateCheck', Date.now());
+    void pushWatchList();
   } finally {
     checking = false;
     updListeners.forEach((l) => l());

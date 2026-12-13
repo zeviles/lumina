@@ -13,7 +13,7 @@ import { getState, updateSettings, useAppState } from './state';
 import { toast, useToasts, dismissToast } from './lib/toast';
 import { cx } from './lib/util';
 import { flushPendingSync } from './lib/anilist';
-import { checkLibraryUpdates } from './lib/library';
+import { checkLibraryUpdates, pushWatchList } from './lib/library';
 import { autoUpdateExtensions, extUpdates, useRepoData } from './lib/repos';
 import { refreshTitleIndex } from './lib/titleIndex';
 import { clearSearchCaches } from './lib/smartSearch';
@@ -23,14 +23,36 @@ import { UpdatePrompt } from './components/UpdatePrompt';
 import { PartyPanel } from './components/PartyPanel';
 import { usePartyState } from './lib/party';
 import { Home } from './pages/Home';
-import { Search } from './pages/Search';
-import { Library } from './pages/Library';
-import { AnimePage } from './pages/Anime';
-import { Extensions } from './pages/Extensions';
-import { Downloads, useDownloads } from './pages/Downloads';
-import { Settings } from './pages/Settings';
-import { Browse, SourceCatalog, SourceItemPage } from './pages/Sources';
-import { History, Updates } from './pages/Activity';
+import { useDownloadTasks } from './lib/downloads';
+// Only Home is in the start-up bundle; every other page loads the first time it opens (and all of them are
+// fetched quietly a few seconds after start, so opening one later is still instant). The app opens faster,
+// most of all on slower phones.
+const pages = {
+  search: () => import('./pages/Search'),
+  library: () => import('./pages/Library'),
+  anime: () => import('./pages/Anime'),
+  extensions: () => import('./pages/Extensions'),
+  downloads: () => import('./pages/Downloads'),
+  settings: () => import('./pages/Settings'),
+  sources: () => import('./pages/Sources'),
+  activity: () => import('./pages/Activity'),
+};
+const Search = lazy(() => pages.search().then((m) => ({ default: m.Search })));
+const Library = lazy(() => pages.library().then((m) => ({ default: m.Library })));
+const AnimePage = lazy(() => pages.anime().then((m) => ({ default: m.AnimePage })));
+const Extensions = lazy(() => pages.extensions().then((m) => ({ default: m.Extensions })));
+const Downloads = lazy(() => pages.downloads().then((m) => ({ default: m.Downloads })));
+const Settings = lazy(() => pages.settings().then((m) => ({ default: m.Settings })));
+const Browse = lazy(() => pages.sources().then((m) => ({ default: m.Browse })));
+const SourceCatalog = lazy(() => pages.sources().then((m) => ({ default: m.SourceCatalog })));
+const SourceItemPage = lazy(() => pages.sources().then((m) => ({ default: m.SourceItemPage })));
+const History = lazy(() => pages.activity().then((m) => ({ default: m.History })));
+const Updates = lazy(() => pages.activity().then((m) => ({ default: m.Updates })));
+setTimeout(() => {
+  // The likeliest next pages first, one after another, so they don't compete with what Home is loading.
+  const order = [pages.anime, pages.search, pages.library, pages.sources, pages.settings, pages.extensions, pages.activity, pages.downloads];
+  void order.reduce((p, load) => p.then(() => load().then(() => {}, () => {})), Promise.resolve());
+}, 3000);
 // The player (with hls.js) and the reader load on first use, so the app starts faster. They are
 // fetched in the background shortly after start, so opening one is still instant.
 const loadPlayer = () => import('./player/Player');
@@ -38,7 +60,7 @@ const loadReader = () => import('./reader/Reader');
 const Player = lazy(() => loadPlayer().then((m) => ({ default: m.Player })));
 const Reader = lazy(() => loadReader().then((m) => ({ default: m.Reader })));
 setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
-import { KindToggle } from './components/ui';
+import { KindToggle, Spinner } from './components/ui';
 import { warmExtensions } from './lib/extensions';
 import { retryFailed } from './lib/downloads';
 import { startCloudSync } from './lib/cloudSync';
@@ -140,11 +162,17 @@ function useBackgroundJobs() {
       if (s.settings.autoCheckUpdates && navigator.onLine !== false && Date.now() - s.lastUpdateCheck > 3600_000) void checkLibraryUpdates();
     };
     const first = setTimeout(check, 8000);
+    // Android: keep the background new-episode check's list current, and open Updates when a notification was tapped.
+    const watchFirst = setTimeout(() => void pushWatchList(), 12_000);
+    const opened = () =>
+      void window.lumina.takeOpen?.().then((page) => page === 'updates' && navigate({ name: 'updates' }), () => {});
+    opened();
     const upd = setInterval(check, 15 * 60_000);
     const onBack = () => {
       if (document.visibilityState !== 'visible') return;
       freshen();
       check();
+      opened();
       if (Date.now() - extsAt > 3600_000) updateExts();
     };
     document.addEventListener('visibilitychange', onBack);
@@ -161,6 +189,7 @@ function useBackgroundJobs() {
       clearInterval(indexTimer);
       clearInterval(extTimer);
       clearTimeout(first);
+      clearTimeout(watchFirst);
       clearInterval(upd);
       document.removeEventListener('visibilitychange', onBack);
     };
@@ -188,7 +217,7 @@ export function App() {
   const contentRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [q, setQ] = useState('');
-  const [tasks] = useDownloads();
+  const tasks = useDownloadTasks();
   const activeDownloads = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued').length;
   const extUpd = extUpdates(installed, repoData).length;
   useAppearance();
@@ -421,7 +450,7 @@ export function App() {
           )}
         </header>
         <main className="content" ref={contentRef}>
-          {page}
+          <Suspense fallback={<div className="center-pad"><Spinner /></div>}>{page}</Suspense>
         </main>
       </div>
 

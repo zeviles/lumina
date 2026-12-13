@@ -12,6 +12,7 @@ import { useSyncExternalStore } from 'react';
 import { getState, setState } from '../state';
 import { toast } from './toast';
 
+import { logNote } from './diagnostics';
 export const APP_VERSION = __APP_VERSION__;
 
 export interface AppUpdate {
@@ -218,6 +219,7 @@ export async function installUpdate() {
     // Android: the system installer is now on screen. If the user backs out, let them try again.
     if (window.lumina.platform === 'android') set({ phase: 'available' });
   } catch (e: any) {
+    logNote('error', 'Update install failed:', e);
     set({ phase: 'error', error: String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '') });
   } finally {
     off();
@@ -263,7 +265,7 @@ export function startAppUpdateChecks(): () => void {
     clearTimeout(retry);
     checkForAppUpdate(false).then(
       () => (lastOk = Date.now()),
-      () => (retry = setTimeout(() => run(true), 10 * 60_000)),
+      (e) => (logNote('warn', 'Update check failed:', e), (retry = setTimeout(() => run(true), 10 * 60_000))),
     );
   };
   const first = setTimeout(() => run(true), 4000);

@@ -1,3 +1,5 @@
+import { logNote } from './diagnostics';
+import { getState } from '../state';
 // Fallback path for watch parties and device sync when two devices can't connect directly (phone data, strict
 // routers, different networks). Messages go through public MQTT brokers over secure WebSockets, which works on
 // any network that can open a web page.
@@ -29,8 +31,12 @@ function brokers(): string[] {
   } catch {
     /* not set */
   }
-  return PUBLIC_BROKERS;
+  // Your own relay first (Settings → Sync with another device), or the one built into this release.
+  const own = (getState().settings.ownRelay || BUILT_IN_RELAY).trim();
+  return own && /^wss?:\/\//.test(own) ? [own, ...PUBLIC_BROKERS.filter((u) => u !== own)] : PUBLIC_BROKERS;
 }
+/** Lumina's own relay (relay-worker/), once it is online; empty until then. */
+const BUILT_IN_RELAY = '';
 
 type Handler = (payload: any) => void;
 
@@ -91,6 +97,7 @@ class Broker {
     };
     ws.onclose = ws.onerror = () => {
       if (this.ws !== ws) return;
+      if (!this.ready) logNote('warn', `Relay unreachable: ${this.url}`);
       this.ready = false;
       this.ws = null;
       clearInterval(this.ping);

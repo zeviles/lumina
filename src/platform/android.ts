@@ -15,6 +15,9 @@ interface NativePlugin {
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
   anilistBrowserLogin(o: { clientId: string }): Promise<{ token: string }>;
   saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
+  setWatchList(o: { list: string; enabled: boolean; ask: boolean }): Promise<void>;
+  takeOpen(): Promise<{ open: string }>;
+  openVideo(o: { url: string; headers: Record<string, string>; title: string; hls: boolean }): Promise<void>;
   secureGet(o: { key: string }): Promise<{ value?: string }>;
   secureSet(o: { key: string; value: string }): Promise<void>;
   setImmersive(o: { on: boolean }): Promise<void>;
@@ -347,6 +350,9 @@ export async function installAndroidBridge() {
         ? (await Native.anilistLogin({ clientId: clientId.trim() })).token
         : (await Native.anilistBrowserLogin({ clientId: clientId.trim() })).token,
     saveFile: async (name, text) => (await Native.saveFile({ name, text })).path,
+    watchList: (list, enabled, ask) => Native.setWatchList({ list: JSON.stringify(list), enabled, ask }),
+    takeOpen: async () => (await Native.takeOpen()).open,
+    castVideo: (url, headers, title, hls) => Native.openVideo({ url, headers: headers ?? {}, title, hls }),
     anilistLogout: () => Native.clearCookies(),
     repos: { fetch: (urls) => Promise.all(urls.map(fetchRepo)) },
     ext: {

@@ -290,6 +290,46 @@ public class LuminaNativePlugin extends Plugin {
         getActivity().runOnUiThread(() -> CookieManager.getInstance().removeAllCookies(v -> call.resolve()));
     }
 
+    /**
+     * Hands an episode's stream to another app (Web Video Caster, MX Player, VLC…): to cast it to a Chromecast or
+     * TV, or play it there. The site's headers (Referer and the like) go along in the extras those apps read, since
+     * most streams don't play without them.
+     */
+    @PluginMethod
+    public void openVideo(PluginCall call) {
+        String url = call.getString("url", "");
+        if (!(url.startsWith("http://") || url.startsWith("https://"))) {
+            call.reject("This stream can't be opened in another app.");
+            return;
+        }
+        boolean hls = Boolean.TRUE.equals(call.getBoolean("hls", false));
+        Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(Uri.parse(url), hls ? "application/x-mpegURL" : "video/*");
+        i.putExtra("title", call.getString("title", "Lumina"));
+        JSObject h = call.getObject("headers", new JSObject());
+        java.util.ArrayList<String> pairs = new java.util.ArrayList<>();
+        android.os.Bundle bundle = new android.os.Bundle();
+        java.util.Iterator<String> keys = h.keys();
+        while (keys.hasNext()) {
+            String k = keys.next();
+            String v = h.optString(k, "");
+            pairs.add(k);
+            pairs.add(v);
+            bundle.putString(k, v);
+        }
+        i.putExtra("headers", pairs.toArray(new String[0])); // MX Player, Web Video Caster
+        i.putExtra("android.media.intent.extra.HTTP_HEADERS", bundle); // apps using Android's media extras
+        if (h.has("Referer")) i.putExtra("referer", h.optString("Referer"));
+        if (h.has("User-Agent")) i.putExtra("user-agent", h.optString("User-Agent"));
+        Intent chooser = Intent.createChooser(i, "Cast or play with…").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            getContext().startActivity(chooser);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("No app on this phone can play it. Install Web Video Caster or MX Player to cast.");
+        }
+    }
+
     @PluginMethod
     public void openExternal(PluginCall call) {
         String url = call.getString("url", "");
@@ -399,5 +439,36 @@ public class LuminaNativePlugin extends Plugin {
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         getContext().startActivity(i);
         call.resolve();
+    }
+
+    /** The titles to look for new episodes/chapters in the background (see NewEpisodesWorker), from the app. */
+    @PluginMethod
+    public void setWatchList(PluginCall call) {
+        String list = call.getString("list", "[]");
+        boolean on = Boolean.TRUE.equals(call.getBoolean("enabled", true)) && list.length() > 2;
+        getContext().getSharedPreferences(NewEpisodesWorker.PREFS, android.content.Context.MODE_PRIVATE).edit().putString("list", list).apply();
+        try {
+            NewEpisodesWorker.schedule(getContext(), on);
+        } catch (Exception e) {
+            call.reject("Couldn't schedule the check: " + e.getMessage());
+            return;
+        }
+        // Android 13+: notifications need the user's OK; asked once, when there is something to follow.
+        if (on && Build.VERSION.SDK_INT >= 33 && Boolean.TRUE.equals(call.getBoolean("ask", false))
+            && ContextCompat.checkSelfPermission(getContext(), Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            && getActivity() != null) {
+            ActivityCompat.requestPermissions(getActivity(), new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4203);
+        }
+        call.resolve();
+    }
+
+    /** A page a notification asked to open, once. */
+    @PluginMethod
+    public void takeOpen(PluginCall call) {
+        JSObject r = new JSObject();
+        String open = MainActivity.pendingOpen;
+        MainActivity.pendingOpen = null;
+        r.put("open", open == null ? "" : open);
+        call.resolve(r);
     }
 }

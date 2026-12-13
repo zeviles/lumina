@@ -36,6 +36,8 @@ export interface Settings {
   /** Fraction of an episode watched before it counts as watched (0.5 – 1). */
   syncThreshold: number;
   autoNext: boolean;
+  /** After an episode is watched, download this many of the next ones on Wi-Fi (0 = off). */
+  autoDownloadNext: number;
   titleLang: TitleLang;
   /** Anime or manga on Home / Browse / Library. */
   kind: MediaKind;
@@ -122,6 +124,8 @@ export interface Settings {
   // App updates
   /** Where new Lumina versions are published: a GitHub repo ("owner/repo") or a latest.json link. */
   updateFeed: string;
+  /** Your own sync relay (relay-worker/), used first, alongside the public ones. Empty = public relays only. */
+  ownRelay?: string;
   /** Check for a new Lumina version on startup and every few hours. */
   appUpdateCheck: boolean;
   /** Incognito: nothing watched or read is saved (history, resume spots, AniList progress, recommendations). */
@@ -146,6 +150,7 @@ export const defaultSettings: Settings = {
   autoSync: true,
   syncThreshold: 0.8,
   autoNext: true,
+  autoDownloadNext: 0,
   titleLang: 'english',
   kind: 'anime',
   blockedTags: [],

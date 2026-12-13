@@ -86,6 +86,40 @@ export async function downloadChapter(t: DownloadTarget, ch: ExtChapter): Promis
   );
 }
 
+/**
+ * On Wi-Fi (or a wired PC), not on mobile data or with Data Saver on. Phones that don't say which network
+ * they're on count as mobile data, to be safe.
+ */
+export function onUnmeteredNetwork(): boolean {
+  const c = (navigator as any).connection;
+  if (navigator.onLine === false) return false;
+  if (c?.saveData) return false;
+  const type: string | undefined = c?.type;
+  if (type) return type === 'wifi' || type === 'ethernet';
+  return window.lumina.platform !== 'android';
+}
+
+/** After an episode: the next few (by number) download in the background, quietly, on Wi-Fi only. */
+export async function downloadAhead(t: DownloadTarget, episodes: ExtEpisode[], after: number, audio: Audio = getState().settings.audio): Promise<number> {
+  const n = getState().settings.autoDownloadNext ?? 0;
+  if (n <= 0 || !onUnmeteredNetwork()) return 0;
+  const seen = new Set<number>();
+  const next = episodes
+    .filter((e) => Math.floor(e.number) > Math.floor(after))
+    .sort((a, b) => a.number - b.number)
+    .filter((e) => !seen.has(Math.floor(e.number)) && seen.add(Math.floor(e.number)))
+    .slice(0, n);
+  let started = 0;
+  for (const ep of next) {
+    try {
+      if ((await downloadEpisode(t, ep, audio)) !== 'skipped') started++;
+    } catch {
+      /* this one has no stream right now: the rest still go */
+    }
+  }
+  return started;
+}
+
 export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: Audio = getState().settings.audio): Promise<StartResult> {
   ensure();
   const prev = findDownload(t.mediaId, 'anime', ep.number);
