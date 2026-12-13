@@ -19,6 +19,7 @@ import { refreshTitleIndex } from './lib/titleIndex';
 import { clearSearchCaches } from './lib/smartSearch';
 import { PinPromptHost, setShowAdult } from './lib/pin';
 import { startAppUpdateChecks } from './lib/appUpdate';
+import { startRelayList } from './lib/relay';
 import { UpdatePrompt } from './components/UpdatePrompt';
 import { PartyPanel } from './components/PartyPanel';
 import { usePartyState } from './lib/party';
@@ -177,6 +178,8 @@ function useBackgroundJobs() {
     };
     document.addEventListener('visibilitychange', onBack);
     const stopAppUpdates = startAppUpdateChecks();
+    // The relay list on GitHub (device sync and parties): read now, then hourly and when back in front.
+    startRelayList();
     warmExtensions();
     return () => {
       stopAppUpdates();

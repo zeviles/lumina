@@ -23,7 +23,7 @@ import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressM
 
 const STORE = 'lumina.devices.v1';
 /** Heartbeat: devices say they're here this often, even with nothing new. */
-const TICK_MS = 20_000;
+const TICK_MS = 15_000;
 /**
  * Seen within this long counts as online: four heartbeats, so a lost message or two (or a timer the system
  * delayed while the app was in the background) doesn't show a device that is on as offline.
@@ -374,7 +374,7 @@ async function publish(topic: string, sealed: string): Promise<boolean> {
   let ok = true;
   for (let i = 0; i < n; i++) {
     ok = relay.send(topic, { f: st().me, c: { id, n, i, d: sealed.slice(i * CHUNK, (i + 1) * CHUNK) } }) && ok;
-    await new Promise((r) => setTimeout(r, 40));
+    await new Promise((r) => setTimeout(r, 15));
   }
   return ok;
 }
@@ -638,6 +638,7 @@ export function askDevices(mediaId: number) {
 
 // ───── pairing ─────
 let pairKey: CryptoKey | null = null;
+const welcomes = new Map<string, { topic: string; msg: string }>();
 async function onPairRequest(raw: any) {
   const s = st();
   if (!pairKey || !relay || !s.on) return;
@@ -645,13 +646,20 @@ async function onPairRequest(raw: any) {
   if (!m || m.t !== 'join' || typeof m.pub !== 'string' || typeof m.reply !== 'string' || !/^[a-z0-9]{8,24}$/.test(m.reply)) return;
   const id = typeof m.me === 'string' && /^[a-z0-9]{4,16}$/.test(m.me) ? m.me : '';
   if (!id || id === s.me) return;
+  // The same request comes again until our answer arrives: send the same answer again (no new keys each time).
+  const cached = welcomes.get(m.reply);
+  if (cached) return void publish(cached.topic, cached.msg);
   const mine = await newEcdh();
   const shared = await sharedKey(mine.privateKey, m.pub);
   const name = String(m.name || 'Device').slice(0, 30);
   removed.delete(id);
   save({ ...s, peers: { ...s.peers, [id]: { name, seen: Date.now() } } });
   const box = await seal(shared, { g: s.g, k: s.k, peers: { ...st().peers, [s.me]: { name: s.name, seen: Date.now() } } });
-  await publish(`${await pairTopic(s.code)}/r/${m.reply}`, await seal(pairKey, { t: 'welcome', pub: await exportPub(mine.publicKey), box, from: s.me, name: s.name }));
+  const wTopic = `${await pairTopic(s.code)}/r/${m.reply}`;
+  const wMsg = await seal(pairKey, { t: 'welcome', pub: await exportPub(mine.publicKey), box, from: s.me, name: s.name });
+  welcomes.set(m.reply, { topic: wTopic, msg: wMsg });
+  setTimeout(() => welcomes.delete(m.reply), 60_000);
+  await publish(wTopic, wMsg);
   toast(`${name} added. Syncing…`, 'success');
   // Tell the rest of the group about the new device straight away.
   void sendGroup({ t: 'beat' });
@@ -668,7 +676,10 @@ export async function pairWith(input: string) {
   if (!code) return setP('error', 'That code doesn’t look right. It has 10 letters and numbers, like 7KQ4M-ZPX9H.');
   if (code === st().code) return setP('error', 'That’s this device’s own code. Enter it on the other device, or type the other device’s code here.');
   setP('working', 'Looking for your other device…');
-  const tmp = new Relay();
+  // The connections device sync already has open are used when they're up: no new connections to wait for.
+  const reuse = relay && relay.isUp() ? relay : null;
+  const tmp = reuse ?? new Relay();
+  let replyTopic = '';
   try {
     if (!(await tmp.whenReady(10_000))) throw new Error('Couldn’t reach the sync relay. Check this device is online.');
     const key = await codeKey(code);
@@ -676,18 +687,19 @@ export async function pairWith(input: string) {
     const reply = randId(16);
     const mine = await newEcdh();
     const s = st();
+    replyTopic = `${topic}/r/${reply}`;
     const answer = new Promise<any>((res) => {
-      tmp.listen(`${topic}/r/${reply}`, async (raw) => {
+      tmp.listen(replyTopic, async (raw) => {
         const m = await unseal(key, collect(raw));
         if (m?.t === 'welcome') res(m);
       });
     });
     const join = await seal(key, { t: 'join', pub: await exportPub(mine.publicKey), reply, me: s.me, name: s.name });
-    // The relays don't keep messages: ask a few times while the other device subscribes.
+    // The relays don't keep messages: ask again while the other device subscribes, quickly at first.
     let got: any = null;
-    for (let i = 0; i < 10 && !got; i++) {
+    for (let i = 0; i < 16 && !got; i++) {
       tmp.send(topic, { f: s.me, x: join });
-      got = await Promise.race([answer, new Promise((r) => setTimeout(() => r(null), 2500))]);
+      got = await Promise.race([answer, new Promise((r) => setTimeout(() => r(null), i < 6 ? 800 : 2500))]);
     }
     if (!got) throw new Error('No answer. Check the code, and that Lumina is open on the other device.');
     const shared = await sharedKey(mine.privateKey, got.pub);
@@ -707,7 +719,8 @@ export async function pairWith(input: string) {
   } catch (e: any) {
     setP('error', e.message);
   } finally {
-    tmp.close();
+    if (reuse) reuse.unlisten(replyTopic);
+    else tmp.close();
   }
 }
 
@@ -759,10 +772,14 @@ export async function syncDevicesNow(): Promise<boolean> {
 }
 
 // ───── lifecycle ─────
-async function begin(announce: boolean) {
+async function begin(announce: boolean, reuse: Relay | null = null) {
   const s = st();
-  if (!s.on) return;
-  const r = new Relay();
+  if (!s.on) {
+    reuse?.close();
+    if (relay === reuse) relay = null;
+    return;
+  }
+  const r = reuse ?? new Relay();
   relay = r;
   // A broker came back (or connected late): whatever was sent while none were up was lost, so ask the others
   // for their data again and send ours.
@@ -816,22 +833,23 @@ function watchChanges() {
     if (!gKey || !st().on) return;
     if (!firstChange) firstChange = Date.now();
     clearTimeout(soon);
-    // Wait for a quiet moment (progress saves come in bursts), but never longer than 5 s after the first change.
-    const wait = Math.max(0, Math.min(1500, firstChange + 5000 - Date.now()));
+    // Wait for a quiet moment (progress saves come in bursts), but never longer than 2 s after the first change.
+    const wait = Math.max(0, Math.min(600, firstChange + 2000 - Date.now()));
     soon = window.setTimeout(() => {
       firstChange = 0;
       void tickNow();
     }, wait);
   });
 }
-function stop() {
+function stop(keepRelay = false) {
   clearInterval(tick);
   tick = undefined;
   unwatch?.();
   unwatch = null;
   clearTimeout(soon);
-  relay?.close();
-  relay = null;
+  if (keepRelay) relay?.unlistenAll();
+  else relay?.close();
+  if (!keepRelay) relay = null;
   gKey = null;
   pairKey = null;
   topics = null;
@@ -840,8 +858,10 @@ function stop() {
 }
 async function restart(announce: boolean) {
   if (!running) return;
-  stop();
-  await begin(announce);
+  // Same connections, new topics: after linking, the first sync goes out at once instead of after reconnecting.
+  const keep = relay;
+  stop(true);
+  await begin(announce, keep);
 }
 
 /** Starts device sync (at app start). Also syncs when the app goes to the background and comes back. */

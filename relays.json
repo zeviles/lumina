@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "note": "Sync relays for Lumina's device sync and watch parties. Every copy of Lumina reads this file within an hour. Use wss:// addresses only; all are used at once, so a dead one costs nothing while the others work.",
+  "relays": [
+    "wss://mqtt-dashboard.com:8884/mqtt",
+    "wss://broker-cn.emqx.io:8084/mqtt",
+    "wss://broker.emqx.io:8084/mqtt",
+    "wss://broker.hivemq.com:8884/mqtt",
+    "wss://test.mosquitto.org:8081/mqtt"
+  ]
+}

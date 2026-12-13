@@ -84,6 +84,11 @@ if (online) {
   const dl = await get(`https://github.com/${repo}/releases/latest/download/latest.json`);
   if (dl.body?.version !== version) bad(`releases/latest/download/latest.json gives ${dl.body?.version ?? dl.status}, not ${version}`);
   else ok('latest.json download link gives this version');
+  // 2b) The relay list every copy reads for device sync and parties.
+  const rl = await get(`https://raw.githubusercontent.com/${repo}/main/relays.json`);
+  const relays = (rl.body?.relays ?? []).filter((u) => typeof u === 'string' && u.startsWith('wss://'));
+  if (!relays.length) bad('relays.json on GitHub is missing or has no wss:// relays (sync would fall back to the built-in list)');
+  else ok(`relays.json lists ${relays.length} relays`);
   // 3) Every file the app would download answers.
   for (const target of Object.keys(TARGETS)) {
     const u = manifest?.platforms?.[target]?.url;

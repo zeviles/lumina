@@ -19,6 +19,7 @@ npm run dist:android   # Android APK (needs Node 24+, JDK 21, Android SDK)
 
 ## Sync
 - **Device sync** (Settings → Sync with another device): a one-time pairing code links two devices. Messages go through public MQTT relays, end-to-end encrypted. Nothing is stored on the relays.
+- **Relay list**: `relays.json` on GitHub `main` (raw.githubusercontent.com, jsDelivr as backup) lists the sync relays. Every copy re-reads it hourly, so a dead relay is replaced by editing that file, with no app release. `scripts/check-release.mjs --online` checks it.
 - **AniList** (Settings → Log in with AniList): watch and read progress live on AniList. Offline changes queue and send when back online. Use the same Client ID on each device.
 
 ## Conventions

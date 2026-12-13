@@ -31,12 +31,83 @@ function brokers(): string[] {
   } catch {
     /* not set */
   }
-  // Your own relay first (Settings → Sync with another device), or the one built into this release.
-  const own = (getState().settings.ownRelay || BUILT_IN_RELAY).trim();
-  return own && /^wss?:\/\//.test(own) ? [own, ...PUBLIC_BROKERS.filter((u) => u !== own)] : PUBLIC_BROKERS;
+  // Your own relay first (Settings → Sync with another device), or the one built into this release, then the
+  // list from GitHub (or, until it has been read once, the one built into the app).
+  const own = (getState()?.settings?.ownRelay || BUILT_IN_RELAY).trim();
+  const list = remoteList() ?? PUBLIC_BROKERS;
+  return own && /^wss?:\/\//.test(own) ? [own, ...list.filter((u) => u !== own)] : list;
 }
 /** Lumina's own relay (relay-worker/), once it is online; empty until then. */
 const BUILT_IN_RELAY = '';
+
+// ───── The relay list on GitHub ─────
+// relays.json in the repository says which relays to use. Every copy of Lumina reads it at start, every hour and
+// when it comes back to the front, so a relay that shuts down is replaced for everyone without a new app version.
+// Read from GitHub, else through jsDelivr's mirror of it; the last good copy is kept for offline starts.
+const LIST_URLS = ['https://raw.githubusercontent.com/zeviles/lumina/main/relays.json', 'https://cdn.jsdelivr.net/gh/zeviles/lumina@main/relays.json'];
+const LIST_KEY = 'lumina.relayList.v1';
+const MAX_RELAYS = 10;
+
+function remoteList(): string[] | null {
+  try {
+    const c = JSON.parse(localStorage.getItem(LIST_KEY) ?? 'null');
+    return Array.isArray(c?.relays) && c.relays.length ? c.relays : null;
+  } catch {
+    return null;
+  }
+}
+/** Only secure WebSocket addresses, no duplicates, at most 10. Anything else in the file is ignored. */
+export function cleanRelayList(data: any): string[] | null {
+  const raw: unknown[] = Array.isArray(data?.relays) ? data.relays : [];
+  const out = [...new Set(raw.filter((u): u is string => typeof u === 'string' && /^wss:\/\/[a-z0-9.-]+(:\d+)?(\/[\w./-]*)?$/i.test(u.trim())).map((u) => u.trim()))];
+  return out.length ? out.slice(0, MAX_RELAYS) : null;
+}
+
+let listAt = 0;
+let listRun: Promise<void> | null = null;
+/** Reads relays.json (at most every ~55 minutes unless forced) and updates every open relay connection live. */
+export function refreshRelayList(force = false): Promise<void> {
+  if (!force && Date.now() - listAt < 55 * 60_000) return Promise.resolve();
+  listRun ??= (async () => {
+    try {
+      for (const url of LIST_URLS) {
+        try {
+          const ctl = new AbortController();
+          const t = setTimeout(() => ctl.abort(), 8000);
+          const r = await fetch(`${url}?t=${Math.floor(Date.now() / 600_000)}`, { cache: 'no-store', signal: ctl.signal });
+          clearTimeout(t);
+          if (!r.ok) continue;
+          const list = cleanRelayList(await r.json());
+          if (!list) continue;
+          listAt = Date.now();
+          const before = JSON.stringify(remoteList());
+          localStorage.setItem(LIST_KEY, JSON.stringify({ at: listAt, relays: list }));
+          if (before !== JSON.stringify(list)) {
+            logNote('info', `Relay list updated: ${list.length} relays`);
+            for (const r of live) r.useBrokers(brokers());
+          }
+          return;
+        } catch {
+          /* try the mirror */
+        }
+      }
+    } finally {
+      listRun = null;
+    }
+  })();
+  return listRun;
+}
+let listTimer: ReturnType<typeof setInterval> | undefined;
+/** Keeps the relay list current while the app runs (start, hourly, back in front, back online). */
+export function startRelayList() {
+  if (listTimer) return;
+  void refreshRelayList(true);
+  listTimer = setInterval(() => void refreshRelayList(), 60 * 60_000);
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && void refreshRelayList());
+  window.addEventListener('online', () => void refreshRelayList());
+}
+/** Every open Relay, so a new list reaches all of them (device sync, parties, pairing). */
+const live = new Set<Relay>();
 
 type Handler = (payload: any) => void;
 
@@ -70,7 +141,7 @@ class Broker {
   /** When anything last arrived from the broker (its ping answers included). */
   private lastRx = 0;
   constructor(
-    private url: string,
+    readonly url: string,
     private topics: () => string[],
     private onPublish: (topic: string, payload: Uint8Array) => void,
     private onReady: () => void = () => {},
@@ -144,13 +215,13 @@ class Broker {
       for (const t of this.topics()) this.subscribe(t);
       this.lastRx = Date.now();
       this.onReady();
-      // Ping every 20 s. The broker always answers, so a minute of silence means the connection died without
+      // Ping every 10 s. The broker always answers, so 25 s of silence means the connection died without
       // saying so (Wi-Fi change, sleep, a router dropping it): reconnect instead of sending into nothing.
       clearInterval(this.ping);
       this.ping = window.setInterval(() => {
         if (this.stale()) return this.reconnect();
         if (this.ws?.readyState === 1) this.ws.send(new Uint8Array([0xc0, 0]));
-      }, 20_000);
+      }, 10_000);
     } else if (type === 3) {
       // PUBLISH
       const tl = (body[0] << 8) | body[1];
@@ -160,9 +231,9 @@ class Broker {
       this.onPublish(topic, body.subarray(start));
     }
   }
-  /** Connected on paper, but nothing heard for a minute. */
+  /** Connected on paper, but nothing heard for 25 s (pings are answered every 10 s). */
   stale() {
-    return this.ready && Date.now() - this.lastRx > 60_000;
+    return this.ready && Date.now() - this.lastRx > 25_000;
   }
   /** Drops the current connection (if any) and connects again right away. */
   reconnect() {
@@ -194,7 +265,7 @@ class Broker {
     this.ws.send(packet(0x82, [...u16(id), ...mstr(topic), 0]));
   }
   publish(topic: string, payload: Uint8Array) {
-    if (!this.ready || this.ws?.readyState !== 1) return false;
+    if (!this.ready || this.ws?.readyState !== 1 || this.stale()) return false;
     this.ws.send(packet(0x30, [...mstr(topic), ...payload]));
     return true;
   }
@@ -212,21 +283,50 @@ class Broker {
 
 /** A connection to the relay brokers, listening on a set of topics. */
 export class Relay {
-  private brokers: Broker[];
+  private brokers: Broker[] = [];
   private handlers = new Map<string, Handler>();
   private seen = new Map<string, number>();
+  /** Messages sent through each broker on a topic we listen to, waiting for it to bring them back. */
+  private waiting = new Map<Broker, Map<string, number>>();
+  private watchdog: ReturnType<typeof setInterval>;
   /** Called when a broker (re)connects and has subscribed: messages sent while all were down were lost. */
   onUp: (() => void) | null = null;
   constructor() {
-    this.brokers = brokers().map(
-      (u) =>
-        new Broker(
+    this.useBrokers(brokers());
+    live.add(this);
+    // A broker that takes messages but doesn't pass them on (it happens: overloaded, half-broken) is caught by
+    // its own copy not coming back, and reconnected; the others carried the message meanwhile.
+    this.watchdog = setInterval(() => {
+      const now = Date.now();
+      for (const [b, ids] of this.waiting) {
+        let late = false;
+        for (const [id, at] of ids) {
+          if (now - at > 8000) (late = true), ids.delete(id);
+        }
+        if (late && b.ready) {
+          logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
+          b.reconnect();
+        }
+      }
+    }, 4000);
+  }
+  /** Uses this list of relays from now on: new ones connect, ones no longer listed are closed. Live, no restart. */
+  useBrokers(urls: string[]) {
+    const keep = this.brokers.filter((b) => urls.includes(b.url));
+    for (const b of this.brokers) if (!urls.includes(b.url)) (b.close(), this.waiting.delete(b));
+    const have = new Set(keep.map((b) => b.url));
+    const added = urls
+      .filter((u) => !have.has(u))
+      .map((u) => {
+        const b: Broker = new Broker(
           u,
           () => [...this.handlers.keys()],
-          (t, p) => this.deliver(t, p),
+          (t, p) => this.deliver(t, p, b),
           () => setTimeout(() => this.onUp?.(), 300),
-        ),
-    );
+        );
+        return b;
+      });
+    this.brokers = urls.map((u) => keep.find((b) => b.url === u) ?? added.find((b) => b.url === u)!);
   }
   /** How many brokers there are. */
   size() {
@@ -256,6 +356,14 @@ export class Relay {
   check() {
     for (const b of this.brokers) b.check();
   }
+  /** Stops handling a topic (its messages are then ignored here). */
+  unlisten(topic: string) {
+    this.handlers.delete(topic);
+  }
+  /** Stops handling every topic, keeping the connections open for reuse. */
+  unlistenAll() {
+    this.handlers.clear();
+  }
   listen(topic: string, h: Handler) {
     this.handlers.set(topic, h);
     for (const b of this.brokers) b.subscribe(topic);
@@ -265,10 +373,19 @@ export class Relay {
     const bytes = enc.encode(JSON.stringify({ i: id, p: payload }));
     if (bytes.length > 60_000) return false;
     let any = false;
-    for (const b of this.brokers) any = b.publish(topic, bytes) || any;
+    const track = this.handlers.has(topic);
+    for (const b of this.brokers) {
+      const sent = b.publish(topic, bytes);
+      any = sent || any;
+      if (sent && track) {
+        let w = this.waiting.get(b);
+        if (!w) this.waiting.set(b, (w = new Map()));
+        if (w.size < 200) w.set(id, Date.now());
+      }
+    }
     return any;
   }
-  private deliver(topic: string, payload: Uint8Array) {
+  private deliver(topic: string, payload: Uint8Array, from?: Broker) {
     const h = this.handlers.get(topic);
     if (!h) return;
     let m: any;
@@ -278,6 +395,8 @@ export class Relay {
       return;
     }
     if (typeof m?.i !== 'string') return;
+    // Our own message came back through this broker: it delivers.
+    if (from) this.waiting.get(from)?.delete(m.i);
     // The same message arrives once per broker: handle the first copy only.
     const now = Date.now();
     if (this.seen.has(m.i)) return;
@@ -288,6 +407,8 @@ export class Relay {
   close() {
     for (const b of this.brokers) b.close();
     this.handlers.clear();
+    clearInterval(this.watchdog);
+    live.delete(this);
   }
 }
 
