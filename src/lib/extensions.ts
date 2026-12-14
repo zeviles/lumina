@@ -267,6 +267,11 @@ export const baseItemId = (itemId: string) => itemId.replace(SLICE, '').replace(
 export const sliceItemId = (itemId: string, from: number, to: number) => `${baseItemId(itemId)}#lumina-eps=${from}-${to}`;
 export const joinItemId = (itemId: string, more: string[]) =>
   more.length ? `${baseItemId(itemId)}#lumina-join=${more.map((x) => encodeURIComponent(baseItemId(x))).join(',')}` : baseItemId(itemId);
+/** The range a cut item id keeps ([from, to]), or null for a plain or joined one. */
+export const sliceRange = (itemId: string): [number, number] | null => {
+  const m = SLICE.exec(itemId);
+  return m ? [Number(m[1]), Number(m[2])] : null;
+};
 /** Whether an item id is already cut down to some of its episodes. */
 export const isSliced = (itemId: string) => SLICE.test(itemId);
 /** The extra entries a joined item id adds after its own (none for a plain or cut id). */

@@ -3,8 +3,10 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { autoMatch, healthOf, loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, searchQueries, searchSource, sortStreams, sourceEpisodes, sourceStreams, usableExtensions, vttBlobUrl } from '../lib/extensions';
+import { loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
+import { findEpisodeElsewhere } from '../lib/sourceFinder';
+import { seasonsOf, type Season } from '../lib/seasons';
 import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
@@ -190,6 +192,22 @@ export function Player(props: PlayerProps) {
   const [finished, setFinished] = useState(false);
   const mirrorSaved = useRef('');
   const [sequel, setSequel] = useState<{ id: number; title: string } | null>(null);
+  /** Where this entry sits in the show ("Season 3", Part 1) and the entry after it, for the end screen. */
+  const [place, setPlace] = useState<{ here: Season; next: Season | null } | null>(null);
+  useEffect(() => {
+    setPlace(null);
+    if (mediaId <= 0) return;
+    let alive = true;
+    seasonsOf(mediaId)
+      .then((list) => {
+        const at = list.findIndex((x) => x.id === mediaId);
+        if (alive && at >= 0) setPlace({ here: list[at], next: list[at + 1] ?? null });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [mediaId]);
   useEffect(() => setFinished(false), [epNumber, mediaId]);
   // Find the next season while the last episode plays, so the end screen can offer it straight away.
   useEffect(() => {
@@ -206,6 +224,12 @@ export function Player(props: PlayerProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mediaId, epNumber, hasNext, seasonEnd]);
+  // What comes next in the show: the next part of this season, or the next season (adult entries only if shown).
+  const showAdultPlace = useAppState((st) => st.settings.showAdult);
+  const nextUp =
+    place?.next && (showAdultPlace || !place.next.isAdult) && place.next.status !== 'NOT_YET_RELEASED'
+      ? { season: place.next, samePart: !!place.next.part && place.next.group === place.here.group }
+      : null;
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
   const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch'>('streams');
@@ -381,7 +405,26 @@ export function Player(props: PlayerProps) {
         if (!alive) return;
         const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(list ?? [], audio)) : sortStreams(list ?? [], audio);
         if (!sorted.length) throw new Error('No playable streams found for this episode.');
-        if (sorted[0].audio && sorted[0].audio !== audio) toast(`No ${audio.toUpperCase()} version found, playing ${sorted[0].audio.toUpperCase()}`);
+        if (sorted[0].audio && sorted[0].audio !== audio) {
+          // This source hasn't got your Sub/Dub for this episode: play what it has, and look on your other
+          // sources meanwhile. One that has it takes over from the same moment.
+          const from = props;
+          const other = sorted[0].audio.toUpperCase();
+          const t = toast(`No ${audio.toUpperCase()} here, playing ${other} while looking on your other sources…`, 'info', undefined, 20_000);
+          void fetchMedia(mediaId)
+            .then((media) => findEpisodeElsewhere(media, epNumber, audio, from.extId, true))
+            .then((win) => {
+              dismissToast(t);
+              if (!alive || !win) return void (alive && toast(`No ${audio.toUpperCase()} version on any of your sources, playing ${other}.`));
+              const st2 = getState();
+              const key = mappingKey(mediaId, win.extId, audio, 'anime');
+              if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title: win.title } });
+              toast(`${audio.toUpperCase()} found on ${st2.installed[win.extId]?.name ?? 'another source'}, switching…`, 'success');
+              carryRef.current = true;
+              openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
+            })
+            .catch(() => dismissToast(t));
+        }
         // Start on a mirror that actually answers (all of the best ones are asked at once).
         if (sorted.length > 1) setPhase('mirror');
         const ranked = await preferResponsive(sorted).catch(() => sorted);
@@ -415,30 +458,17 @@ export function Player(props: PlayerProps) {
     setPhase('switch');
     try {
       const st = getState();
-      const others = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => e.id !== from.extId && healthOf(e.id) !== 'down');
-      if (!others.length) return false;
       const media = await fetchMedia(mediaId);
-      const n = Math.floor(epNumber);
-      const tryOne = async (extId: string) => {
-        for (const q of searchQueries(media).slice(0, 2)) {
-          const hit = autoMatch(await searchSource(extId, q).catch(() => []), media, audio);
-          if (!hit) continue;
-          const eps = await sourceEpisodes(extId, hit.id, audio);
-          const index = eps.findIndex((e) => Math.floor(e.number) === n);
-          if (index < 0) throw new Error('no episode');
-          const list = sortStreams((await sourceStreams(extId, eps[index].id, audio)) ?? [], audio);
-          if (!list.length) throw new Error('no streams');
-          return { extId, itemId: hit.id, episodes: eps, index };
-        }
-        throw new Error('not found');
-      };
-      const win = await Promise.any(others.map((e) => tryOne(e.id)));
+      // Every other source at once: your saved links first (cut and joined ones too), then by name, then cut out
+      // of an earlier season. One with your Sub/Dub choice wins over one without.
+      const win = await findEpisodeElsewhere(media, epNumber, audio, from.extId);
+      if (!win) throw new Error('not found');
       const name = st.installed[win.extId]?.name ?? 'another source';
       toast(`That source stopped working. Switched to ${name}, same spot.`, 'success');
       // Next time this show starts on the source that worked.
       const st2 = getState();
       const key = mappingKey(mediaId, win.extId, audio, 'anime');
-      if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title } });
+      if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title: win.title } });
       setState('preferredSource', { ...st2.preferredSource, [mediaId]: win.extId });
       carryRef.current = true;
       openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
@@ -1420,25 +1450,40 @@ export function Player(props: PlayerProps) {
       {finished && !error && (
         <div className="player-center season-end-wrap">
           <div className="season-end glass strong" role="dialog" aria-label="Season finished">
-            <span className="season-end-badge">{seasonEnd ? 'Season finished' : totalEpisodes && epNumber < totalEpisodes ? 'End of this source' : "You're all caught up"}</span>
+            <span className="season-end-badge">
+              {seasonEnd
+                ? place?.here.part
+                  ? `${place.here.group} · Part ${place.here.part} finished`
+                  : `${place?.here.label ?? 'Season'} finished`
+                : totalEpisodes && epNumber < totalEpisodes
+                  ? 'End of this source'
+                  : "You're all caught up"}
+            </span>
             <b className="season-end-title">{title}</b>
             <span className="muted small">
               {seasonEnd
-                ? `You've watched all ${totalEpisodes} episodes.${sequel ? '' : ' No next season is out yet.'}`
+                ? `You've watched all ${totalEpisodes} episodes${place?.here.part ? ` of Part ${place.here.part}` : ''}.${
+                    nextUp ? (nextUp.samePart ? ` ${place!.here.group} carries on in Part ${nextUp.season.part}.` : '') : sequel ? '' : ' Nothing comes after this yet.'
+                  }`
                 : totalEpisodes && epNumber < totalEpisodes
                   ? `This source stops at episode ${epNumber} of ${totalEpisodes}. Pick another source on the show's page for the rest.`
                   : `Episode ${epNumber} is the newest one out. New episodes show up in your library when they're released.`}
             </span>
             <div className="season-end-actions">
-              {sequel && (seasonEnd || !totalEpisodes) && (
+              {(seasonEnd || !totalEpisodes) && (nextUp || sequel) && (
                 <button
                   className="btn primary"
                   onClick={() => {
                     close();
-                    navigate({ name: 'anime', id: sequel.id });
+                    navigate({ name: 'anime', id: nextUp ? nextUp.season.id : sequel!.id });
                   }}
                 >
-                  <INext size={16} /> Next season: {sequel.title}
+                  <INext size={16} />{' '}
+                  {nextUp
+                    ? nextUp.samePart
+                      ? `Continue: ${place!.here.group} Part ${nextUp.season.part}`
+                      : `Next: ${nextUp.season.part ? `${nextUp.season.group} Part ${nextUp.season.part}` : nextUp.season.label}`
+                    : `Next season: ${sequel!.title}`}
                 </button>
               )}
               {hasNext && seasonEnd && (

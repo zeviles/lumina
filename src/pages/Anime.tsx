@@ -844,6 +844,9 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     setSuggest([]);
     // The other installed sources are searched alongside, so falling back to one costs no extra wait.
     const elsewhere = tried.current.has(media.id) ? Promise.resolve(null) : findOnInstalled(media, sources, extId);
+    // A season or part this source keeps inside an earlier entry: looked for at the same time, not after.
+    const here = sources.filter((o) => o.id === extId);
+    const sliceHere = kind !== 'manga' && here.length ? findSeasonSlice(media, here).catch(() => null) : Promise.resolve(null);
     (async () => {
       // All titles are searched at once; the first one (English, then romaji, …) with a close match wins.
       let lastError = '';
@@ -866,9 +869,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       // Not under its own name on this source: a season or part that this source lists inside an earlier entry
       // (one "Season 3" holding Part 1 and Part 2, or every season numbered on) is cut out of it. Your chosen
       // source first, also when you switch to it yourself, before anything else is tried.
-      if (kind !== 'manga') {
-        const here = sources.filter((o) => o.id === extId);
-        const slice = here.length ? await findSeasonSlice(media, here).catch(() => null) : null;
+      {
+        const slice = await sliceHere;
         if (!alive) return;
         if (slice) {
           const st0 = getState();
@@ -890,6 +892,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           if (alive) setExtId(known.id);
           return;
         }
+        // Cut-out seasons on the other sources: looked for while the name search on them finishes.
+        const sliceAll = kindKey === 'anime' ? findSeasonSlice(media, sources.filter((o) => o.id !== extId)).catch(() => null) : Promise.resolve(null);
         const first = await elsewhere;
         if (!alive) return;
         if (first) {
@@ -902,7 +906,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         }
         // A later season that your sources list under the first season's title, numbered on.
         if (kindKey === 'anime') {
-          const slice = await findSeasonSlice(media, sources);
+          const slice = await sliceAll;
           if (!alive) return;
           if (slice) {
             const st3 = getState();

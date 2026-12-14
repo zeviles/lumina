@@ -1,7 +1,7 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sliceRange, sortStreams, sourceChapters, sourceEpisodes, sourceStreams, supports, titleScore, usableExtensions } from './extensions';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
@@ -90,29 +90,42 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
   const bases: number[] = [];
   for (let j = at - 1; j >= 0 && bases.length < SLICE_BASES - 1; j--) bases.push(j);
   if (!bases.includes(0)) bases.push(0);
-  for (const j of bases) {
+  // Every base is looked for at once (one wait instead of one per season); the nearest that works wins.
+  const tries = bases.map(async (j) => {
     // Episodes from the base entry up to this one. An unknown count means the numbering can't be worked out.
     let before = 0;
-    let known = true;
     for (const x of seasons.slice(j, at)) {
-      if (!x.episodes) known = false;
-      before += x.episodes ?? 0;
+      if (!x.episodes) return null;
+      before += x.episodes;
     }
-    if (!known) continue;
-    const base = await fetchMedia(seasons[j].id).catch(() => null);
-    if (!base) continue;
-    const hit = await firstHit(
+    let base: Promise<Media | null> | null = null;
+    return firstHit(
       usable.map((o) => async () => {
-        const hit = await matchOn(o.id, base);
+        // Already linked on this source (you watched that season there): no search needed. A link that is
+        // itself cut out of an earlier entry carries on from where its cut starts.
+        const saved = findMapping(getState().mappings, seasons[j].id, o.id, audio, 'anime');
+        let hit: ExtSearchItem | null = null;
+        let start = before;
+        if (saved && !joinedIds(saved.itemId).length) {
+          hit = { id: baseItemId(saved.itemId), title: saved.title } as ExtSearchItem;
+          start += (sliceRange(saved.itemId)?.[0] ?? 1) - 1;
+        } else {
+          base ??= fetchMedia(seasons[j].id).catch(() => null);
+          const m = await base;
+          hit = m ? await matchOn(o.id, m) : null;
+        }
         if (!hit) return null;
         const eps = await sourceEpisodes(o.id, hit.id, audio).catch(() => [] as ExtEpisode[]);
         const top = Math.max(0, ...eps.map((e) => e.number));
         // The entry must carry on past the episodes before this one.
-        if (top < before + 1) return null;
-        return { ext: o, hit, itemId: sliceItemId(hit.id, before + 1, own ? before + own : 99999) };
+        if (top < start + 1) return null;
+        return { ext: o, hit, itemId: sliceItemId(hit.id, start + 1, own ? start + own : 99999) };
       }),
       6,
     );
+  });
+  for (const t of tries) {
+    const hit = await t.catch(() => null);
     if (hit) return hit;
   }
   return null;
@@ -235,6 +248,55 @@ export async function fitLink(media: Media, extId: string, itemId: string, audio
   return joinParts(media, extId, itemId, audio, kind).catch(() => null);
 }
 
+// ───────────── One episode on another source ─────────────
+/** Where a title is on one source: your saved link, else a match by name, else cut out of an earlier season. */
+export async function locateOn(media: Media, ext: ExtMeta, audio: Audio): Promise<{ itemId: string; title: string } | null> {
+  const s = getState();
+  const saved = findMapping(s.mappings, media.id, ext.id, audio, 'anime');
+  if (saved) return { itemId: saved.itemId, title: saved.title };
+  const [hit, slice] = await Promise.all([matchOn(ext.id, media).catch(() => null), findSeasonSlice(media, [ext]).catch(() => null)]);
+  if (hit) return { itemId: hit.id, title: hit.title };
+  if (slice) return { itemId: slice.itemId, title: slice.hit.title };
+  return null;
+}
+export interface EpisodeElsewhere {
+  extId: string;
+  itemId: string;
+  title: string;
+  episodes: ExtEpisode[];
+  index: number;
+  /** The stream list has the audio asked for. */
+  audioOk: boolean;
+}
+/**
+ * The same episode on another installed source, all of them asked at once. One with the audio you chose (Dub
+ * stays Dub) wins straight away; otherwise the first that plays at all, unless `needAudio` (then null).
+ */
+export async function findEpisodeElsewhere(media: Media, epNumber: number, audio: Audio, skip: string, needAudio = false): Promise<EpisodeElsewhere | null> {
+  const st = getState();
+  const others = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => e.id !== skip && healthOf(e.id) !== 'down');
+  if (!others.length) return null;
+  const n = Math.floor(epNumber);
+  let fallback: EpisodeElsewhere | null = null;
+  const best = await firstHit(
+    others.map((o) => async () => {
+      const at = await locateOn(media, o, audio);
+      if (!at) return null;
+      const episodes = await sourceEpisodes(o.id, at.itemId, audio);
+      const index = episodes.findIndex((e) => Math.floor(e.number) === n);
+      if (index < 0) return null;
+      const list = sortStreams((await sourceStreams(o.id, episodes[index].id, audio)) ?? [], audio);
+      if (!list.length) return null;
+      const found = { extId: o.id, itemId: at.itemId, title: at.title, episodes, index, audioOk: !list[0].audio || list[0].audio === audio };
+      if (found.audioOk) return found;
+      fallback ??= found;
+      return null;
+    }),
+    6,
+  );
+  return best ?? (needAudio ? null : fallback);
+}
+
 // ───────────── Extensions from your repositories ─────────────
 // To know whether an extension has a title it must be installed and asked. These trial installs happen out of
 // sight (not in your extension list, not synced to other devices) and are removed again unless you keep one.
@@ -301,7 +363,15 @@ export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: 
         void dropTrial(meta.id);
         return null;
       }
-      const hit = installed && alive() ? await matchOn(meta.id, media, 2) : null;
+      // By name, or (anime) cut out of an earlier season this extension lists, like the installed ones.
+      let hit: ExtSearchItem | null = null;
+      if (installed && alive()) {
+        const [named, slice] = await Promise.all([
+          matchOn(meta.id, media, 2).catch(() => null),
+          kind === 'anime' ? findSeasonSlice(media, [installed]).catch(() => null) : Promise.resolve(null),
+        ]);
+        hit = named && (await hasUnits(meta.id, named.id, kind)) ? named : slice ? { ...slice.hit, id: slice.itemId } : null;
+      }
       if (!hit || !installed || !alive()) {
         void dropTrial(meta.id);
         return null;
