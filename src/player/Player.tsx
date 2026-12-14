@@ -3,7 +3,7 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { findEpisodeElsewhere } from '../lib/sourceFinder';
 import { seasonsOf, type Season } from '../lib/seasons';
@@ -11,6 +11,7 @@ import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
+import { cueToText, langCode, nameTracks } from '../lib/subtitles';
 import { logNote } from '../lib/diagnostics';
 import { downloadAhead } from '../lib/downloads';
 import type { ExtStream } from '../types';
@@ -22,7 +23,40 @@ import { PartyPanel } from '../components/PartyPanel';
 interface SubTrack {
   label: string;
   lang?: string;
+  /** A subtitle file (blob URL); or '' for a track inside the video stream (hlsId). */
   src: string;
+  /** hls.js subtitle track id, for subtitles that come inside the stream. */
+  hlsId?: number;
+}
+
+/**
+ * The track to show: the one you picked last time (same name, else same language), else English (the full
+ * track before Signs & Songs / Forced), else the first. `want` is what was saved: JSON {lang, label}, or an older
+ * plain language word.
+ */
+function pickSub(list: SubTrack[], want: string | null): number {
+  if (!list.length) return -1;
+  const base = (x?: string) => (x ?? '').toLowerCase().split('-')[0];
+  const partial = (s: SubTrack) => /Signs|Songs|Forced/.test(s.label);
+  const firstOf = (lang: string) => {
+    const same = list.map((s, i) => [s, i] as const).filter(([s]) => base(s.lang) === lang);
+    return (same.find(([s]) => !partial(s)) ?? same[0])?.[1] ?? -1;
+  };
+  if (want) {
+    let w: { lang?: string; label?: string } = {};
+    try {
+      w = want.startsWith('{') ? JSON.parse(want) : { lang: langCode(want) ?? want };
+    } catch {
+      /* old value */
+    }
+    const exact = list.findIndex((s) => s.label === w.label);
+    if (exact >= 0) return exact;
+    const lang = base(w.lang);
+    const same = lang ? firstOf(lang) : -1;
+    if (same >= 0) return same;
+  }
+  const en = firstOf('en');
+  return en >= 0 ? en : 0;
 }
 
 interface SkipRange {
@@ -156,6 +190,25 @@ export function Player(props: PlayerProps) {
   });
   const [subs, setSubs] = useState<SubTrack[]>([]);
   const [activeSub, setActiveSub] = useState(-1);
+  /** Subtitles that come inside the video stream (HLS), after the subtitle files. */
+  const [streamSubs, setStreamSubs] = useState<SubTrack[]>([]);
+  const allSubs = [...subs, ...streamSubs];
+  /** You picked a track (or Off) for this episode: no automatic choice replaces it. */
+  const subChosen = useRef(false);
+  // The track you picked last time (or Off), else English, as tracks arrive.
+  useEffect(() => {
+    if (subChosen.current) return;
+    const want = localStorage.getItem('lumina.subPick');
+    setActiveSub(want === 'off' ? -1 : pickSub([...subs, ...streamSubs], want));
+  }, [subs, streamSubs]);
+  // In-stream subtitles load only while chosen.
+  useEffect(() => {
+    const h = hlsRef.current;
+    if (!h) return;
+    const id = allSubs[activeSub]?.hlsId;
+    h.subtitleTrack = id ?? -1;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSub, streamSubs]);
   const [showControls, setShowControls] = useState(true);
   const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed' | 'sleep'>('none');
   const [fit, setFit] = useState<Fit>(() => {
@@ -578,37 +631,51 @@ export function Player(props: PlayerProps) {
         src = `${window.lumina.dlBase}${task.id}/${task.entry}`;
         isHls = task.kind === 'hls';
         subsReady = Promise.all(
-          task.subtitles.map(async (s) => ({ label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(`${window.lumina.dlBase}${task.id}/${s.file}`) })),
-        );
-      } else {
-        src = await playableUrl(stream!.url, stream!.headers);
-        isHls = stream!.type === 'hls';
-        subsReady = Promise.all(
-          (stream!.subtitles ?? []).map(async (s): Promise<SubTrack | null> => {
+          task.subtitles.map(async (s) => {
             try {
-              return { label: s.label ?? s.lang ?? 'Subtitles', lang: s.lang, src: await loadSubtitle(s.url, stream!.headers) };
+              return { s, got: await loadSubtitleTrack(`${window.lumina.dlBase}${task.id}/${s.file}`) };
             } catch {
               return null;
             }
           }),
-        ).then((l) => l.filter((s): s is SubTrack => !!s));
+        ).then((l) => {
+          const ok = l.filter((x): x is NonNullable<typeof x> => !!x);
+          return nameTracks(
+            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.file, src: got.src })),
+            ok.map(({ got }) => got.detected),
+          );
+        });
+      } else {
+        src = await playableUrl(stream!.url, stream!.headers);
+        isHls = stream!.type === 'hls';
+        subsReady = Promise.all(
+          (stream!.subtitles ?? []).map(async (s) => {
+            try {
+              return { s, got: await loadSubtitleTrack(s.url, stream!.headers) };
+            } catch {
+              return null;
+            }
+          }),
+        ).then((l) => {
+          // A source listing the same file twice shows it once.
+          const ok = l.filter((x): x is NonNullable<typeof x> => !!x).filter((x, i, all) => all.findIndex((y) => y.s.url === x.s.url) === i);
+          return nameTracks(
+            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.url, src: got.src })),
+            ok.map(({ got }) => got.detected),
+          );
+        });
       }
       if (!alive) return;
       setSubs([]);
+      setStreamSubs([]);
       setActiveSub(-1);
+      subChosen.current = false;
       // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
       subsReady.then(
         (subList) => {
           if (!alive) return subList.forEach((s) => URL.revokeObjectURL(s.src));
           blobUrls.push(...subList.map((s) => s.src));
           setSubs(subList);
-          // The subtitle language you picked last time (or Off), else English, else the first.
-          const want = localStorage.getItem('lumina.subPick');
-          if (want === 'off') return setActiveSub(-1);
-          const norm = (x?: string) => (x ?? '').toLowerCase().replace(/[^a-z]/g, '');
-          const picked = want ? subList.findIndex((s) => norm(s.lang) === want || norm(s.label) === want) : -1;
-          const english = subList.findIndex((s) => /^en/i.test(s.lang ?? '') || /english/i.test(s.label));
-          setActiveSub(picked >= 0 ? picked : subList.length ? (english >= 0 ? english : 0) : -1);
         },
         () => {},
       );
@@ -716,6 +783,14 @@ export function Player(props: PlayerProps) {
             failover(`Playback failed: ${data.details}`);
           }
         });
+        // Subtitles inside the stream: listed with the others; Lumina draws them itself, like the rest.
+        hls.subtitleDisplay = false;
+        const h = hls;
+        h.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, () => {
+          if (!alive) return;
+          const named = nameTracks(h.subtitleTracks.map((t) => ({ label: t.name, lang: t.lang, hlsId: t.id, src: '' })));
+          setStreamSubs(named.map((t) => ({ ...t, label: `${t.label} · Built-in` })));
+        });
         hls.loadSource(src);
         hls.attachMedia(v);
       } else {
@@ -750,12 +825,24 @@ export function Player(props: PlayerProps) {
     let last = '';
     const tick = () => {
       raf = requestAnimationFrame(tick);
-      const track = activeSub >= 0 ? v.textTracks[activeSub] : null;
-      for (let i = 0; i < v.textTracks.length; i++) {
+      // Lumina's own tracks are the <track> elements, in the order of `subs`. (The video's textTracks list also has
+      // the stream's own tracks, so its positions don't match the menu.)
+      const els = v.querySelectorAll('track');
+      let track: TextTrack | null = null;
+      els.forEach((el, i) => {
         const want = i === activeSub ? 'hidden' : 'disabled';
-        if (v.textTracks[i].mode !== want) v.textTracks[i].mode = want;
+        if (el.track.mode !== want) el.track.mode = want;
+        if (i === activeSub) track = el.track;
+      });
+      if (!track && activeSub >= subs.length) {
+        const own = new Set(Array.from(els, (el) => el.track));
+        // The stream's chosen track (hls.js keeps it "hidden" while Lumina draws it).
+        for (let i = 0; i < v.textTracks.length; i++) {
+          const t = v.textTracks[i];
+          if (!own.has(t) && t.mode !== 'disabled' && (t.kind === 'subtitles' || t.kind === 'captions')) track = t;
+        }
       }
-      const cues = track?.cues;
+      const cues = (track as TextTrack | null)?.cues;
       let text = '';
       if (cues) {
         const t = v.currentTime - subDelay;
@@ -764,7 +851,7 @@ export function Player(props: PlayerProps) {
           const c = cues[i] as VTTCue;
           if (c.startTime <= t && c.endTime > t) parts.push(c.text);
         }
-        text = parts.join('\n').replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, '');
+        text = parts.map(cueToText).filter(Boolean).join('\n');
       }
       if (text !== last) {
         last = text;
@@ -773,12 +860,13 @@ export function Player(props: PlayerProps) {
     };
     tick();
     return () => cancelAnimationFrame(raf);
-  }, [activeSub, subs, subDelay]);
+  }, [activeSub, subs, streamSubs, subDelay]);
 
   const loadSubFile = async (f: File) => {
     try {
       const src = vttBlobUrl(await f.text());
       setSubs((prev) => [...prev, { label: f.name.replace(/\.[^.]+$/, ''), src }]);
+      subChosen.current = true;
       setActiveSub(subs.length);
       toast(`Loaded subtitles: ${f.name}`, 'success');
     } catch (e: any) {
@@ -1723,13 +1811,22 @@ export function Player(props: PlayerProps) {
             </button>
             {menu === 'subs' && (
               <div className="menu glass strong">
-                <button className={cx(activeSub === -1 && 'on')} onClick={() => (setActiveSub(-1), localStorage.setItem('lumina.subPick', 'off'), setMenu('none'))}>Off</button>
-                {subs.map((s, i) => (
-                  <button key={s.src} className={cx(activeSub === i && 'on')} onClick={() => (setActiveSub(i), localStorage.setItem('lumina.subPick', (s.lang || s.label || '').toLowerCase().replace(/[^a-z]/g, '')), setMenu('none'))}>
+                <button className={cx(activeSub === -1 && 'on')} onClick={() => ((subChosen.current = true), setActiveSub(-1), localStorage.setItem('lumina.subPick', 'off'), setMenu('none'))}>Off</button>
+                {allSubs.map((s, i) => (
+                  <button
+                    key={s.src || `hls${s.hlsId}`}
+                    className={cx(activeSub === i && 'on')}
+                    onClick={() => {
+                      subChosen.current = true;
+                      setActiveSub(i);
+                      localStorage.setItem('lumina.subPick', JSON.stringify({ lang: s.lang ?? '', label: s.label }));
+                      setMenu('none');
+                    }}
+                  >
                     {s.label}
                   </button>
                 ))}
-                {!subs.length && <span className="muted small">No subtitle tracks</span>}
+                {!allSubs.length && <span className="muted small">No subtitle tracks</span>}
                 <button onClick={() => subFileRef.current?.click()}>Load file… (SRT / VTT / ASS)</button>
                 <div className="menu-row">
                   <span>Delay</span>

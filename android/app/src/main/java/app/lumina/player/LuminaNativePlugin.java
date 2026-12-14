@@ -56,6 +56,7 @@ public class LuminaNativePlugin extends Plugin {
 
     @Override
     public void load() {
+        app.lumina.apkhost.CfSolver.INSTANCE.setActivity(new java.lang.ref.WeakReference<>(getActivity()));
         app.lumina.apkhost.ApkHost.init((android.app.Application) getContext().getApplicationContext());
         File base = getContext().getExternalFilesDir(null);
         if (base == null) base = getContext().getFilesDir();
@@ -102,6 +103,30 @@ public class LuminaNativePlugin extends Plugin {
         JSObject r = new JSObject();
         r.put("key", server.register(map));
         call.resolve(r);
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        app.lumina.apkhost.CfSolver.INSTANCE.setActivity(new java.lang.ref.WeakReference<>(getActivity()));
+    }
+
+    /** JS extensions: passes a site's Cloudflare check (hidden first, inside Lumina if it wants a click). */
+    @PluginMethod
+    public void cfSolve(PluginCall call) {
+        String url = call.getString("url", "");
+        String ua = call.getString("userAgent", "");
+        if (ua == null || ua.isEmpty()) ua = android.webkit.WebSettings.getDefaultUserAgent(getContext());
+        final String userAgent = ua;
+        apkPool.execute(() -> {
+            boolean ok = app.lumina.apkhost.CfSolver.INSTANCE.solve(getContext(), url, userAgent, new HashMap<>(), call.getString("old", null));
+            JSObject r = new JSObject();
+            r.put("ok", ok);
+            r.put("userAgent", userAgent);
+            String c = CookieManager.getInstance().getCookie(url);
+            r.put("cookie", c == null ? "" : c);
+            call.resolve(r);
+        });
     }
 
     @PluginMethod

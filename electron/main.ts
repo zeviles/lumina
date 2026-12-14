@@ -669,7 +669,34 @@ function showInApp(host: string, control: InAppControl) {
 function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cookie[]> {
   // (The check page is moved and watched with a Windows helper: elsewhere, Lumina's own window.)
   if (process.platform !== 'win32' || !findRealBrowser() || (!app.isPackaged && process.env.LUMINA_CF_BUILTIN)) return solveInWindow(url, userAgent);
-  return passInRealBrowser(url, path.join(userDir(), 'cf-browser'), { show: showInApp }).then(
+  // Like Mihon: first silently, in Lumina's own hidden browser. Most checks pass by themselves there in a few
+  // seconds and nothing is shown. Only a check that wants a click opens in Lumina's check panel.
+  return solveInWindow(url, userAgent, { quiet: true }).then(
+    (cookies) => {
+      forgetPassUa(url);
+      return cookies;
+    },
+    (e: Error) => (e.message === CF_NEEDS_CLICK ? solveWithClick(url, userAgent) : Promise.reject(e)),
+  );
+}
+
+/** A pass earned in Lumina's own browser goes with Lumina's User-Agent, not one from an earlier check in Edge. */
+function forgetPassUa(url: string) {
+  const host = new URL(url).hostname;
+  let changed = false;
+  for (const d of Object.keys(passUa()))
+    if (host === d || host.endsWith('.' + d)) {
+      delete passUa()[d];
+      changed = true;
+    }
+  if (changed) saveStore();
+}
+
+const CF_NEEDS_CLICK = 'cf-needs-click';
+function solveWithClick(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+  const owner = win && !win.isDestroyed() ? win.getNativeWindowHandle() : null;
+  const hwnd = owner ? (owner.length >= 8 ? owner.readBigUInt64LE(0) : BigInt(owner.readUInt32LE(0))) : undefined;
+  return passInRealBrowser(url, path.join(userDir(), 'cf-browser'), { show: showInApp, owner: hwnd }).then(
     async (pass) => {
       await importPass(url, pass);
       return sharedCookies(url);
@@ -682,7 +709,11 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
   );
 }
 
-function solveInWindow(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+/**
+ * Passes a check in Lumina's own browser, unseen. With `quiet`, a check that still wants something after a few
+ * seconds (a click) fails with CF_NEEDS_CLICK instead of showing a window; otherwise the window shows then.
+ */
+function solveInWindow(url: string, userAgent: string, opts: { quiet?: boolean } = {}): Promise<Electron.Cookie[]> {
   const origin = new URL(url).origin;
   const running = cfSolving.get(origin);
   if (running) return running;
@@ -725,6 +756,7 @@ function solveInWindow(url: string, userAgent: string): Promise<Electron.Cookie[
     };
     const reveal = setTimeout(() => {
       if (cf.isDestroyed()) return;
+      if (opts.quiet) return finish(new Error(CF_NEEDS_CLICK));
       cf.setTitle(`${host}: confirm you're human, then this window closes by itself`);
       cf.setIgnoreMouseEvents(false);
       cf.setFocusable(true);

@@ -206,6 +206,8 @@ export interface RealCheckOptions {
   timeoutMs?: number;
   /** Lumina's panel; gets the controls for the page. */
   show?: (host: string, control: InAppControl) => InAppView | null;
+  /** Lumina's window handle (HWND): the check page is attached to it. */
+  owner?: bigint;
 }
 
 const ON_CHECK = /just a moment|verif|attention required|un instant|einen moment|un momento|security check|^$/i;
@@ -229,6 +231,19 @@ public class LuminaWin {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] static extern IntPtr SetLong(IntPtr h, int i, IntPtr v);
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetLong(IntPtr h, int i);
+  // Makes the check page part of Lumina's window: owned by it (stays on top of Lumina, minimises with it) and
+  // without a taskbar button of its own, so it never shows up as another window or tab.
+  public static void Adopt(IntPtr h, long owner) {
+    ShowWindow(h, 0);
+    if (owner != 0) SetLong(h, -8, new IntPtr(owner));
+    long ex = GetLong(h, -20).ToInt64();
+    ex = (ex & ~0x40000L) | 0x80L;
+    SetLong(h, -20, new IntPtr(ex));
+    SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, 0x0037);
+    ShowWindow(h, 4);
+  }
   public static IntPtr Find(uint[] pids, out string title) {
     IntPtr found = IntPtr.Zero; string t = "";
     EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
@@ -240,6 +255,8 @@ public class LuminaWin {
 }
 "@
 $prof = $env:LUMINA_CF_PROFILE
+$owner = [int64]0; [void][int64]::TryParse("$env:LUMINA_CF_OWNER", [ref]$owner)
+$adopted = [IntPtr]::Zero
 $pids = @(); $lastPids = [DateTime]::MinValue; $last = $null
 $stdin = New-Object IO.StreamReader([Console]::OpenStandardInput())
 $read = $stdin.ReadLineAsync()
@@ -250,6 +267,7 @@ while ($true) {
   }
   $title = ''
   $h = if ($pids.Count) { [LuminaWin]::Find($pids, [ref]$title) } else { [IntPtr]::Zero }
+  if ($h -ne [IntPtr]::Zero -and $h -ne $adopted) { [LuminaWin]::Adopt($h, $owner); $adopted = $h }
   $now = "$($pids.Count)|$h|$title"
   $tab = [char]9
   if ($now -ne $last) { [Console]::Out.WriteLine("W" + $tab + $pids.Count + $tab + [int64]$h + $tab + $title); [Console]::Out.Flush(); $last = $now }
@@ -385,7 +403,7 @@ export function passInRealBrowser(url: string, profileDir: string, opts: RealChe
         helper = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], {
           stdio: ['pipe', 'pipe', process.env.LUMINA_CF_DEBUG ? 'inherit' : 'ignore'],
           windowsHide: true,
-          env: { ...process.env, LUMINA_CF_PROFILE: profileDir },
+          env: { ...process.env, LUMINA_CF_PROFILE: profileDir, LUMINA_CF_OWNER: opts.owner ? String(opts.owner) : '' },
         });
         helper.on('error', () => {});
         let buf = '';

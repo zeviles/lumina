@@ -14,6 +14,7 @@ import type {
   ExtStream,
 } from '../types';
 import type { Media } from './anilist';
+import { detectLang } from './subtitles';
 
 // ───────────── Error log (per extension, newest first) ─────────────
 export interface ExtLogEntry {
@@ -750,7 +751,10 @@ export function toVtt(text: string): string {
     for (const line of text.split('\n')) {
       if (!line.startsWith('Dialogue:')) continue;
       const parts = line.slice(9).split(',');
-      const body = parts.slice(iT).join(',').replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').trim();
+      const rawBody = parts.slice(iT).join(',');
+      // Vector drawings (\p1…): shapes for on-screen signs, not words.
+      if (/\{[^}]*\\p[1-9]/.test(rawBody)) continue;
+      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').trim();
       if (body) cues.push(`${ts(parts[iS])} --> ${ts(parts[iE])}\n${body}`);
     }
     return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
@@ -763,6 +767,14 @@ export function vttBlobUrl(text: string) {
 }
 
 export async function loadSubtitle(url: string, headers?: Record<string, string>): Promise<string> {
+  return (await loadSubtitleTrack(url, headers)).src;
+}
+
+/** A subtitle file as a WebVTT blob URL, with the language its text is in (when that's clear). */
+export async function loadSubtitleTrack(url: string, headers?: Record<string, string>): Promise<{ src: string; detected?: string }> {
   const res = await fetch(await playableUrl(url, headers));
-  return vttBlobUrl(await res.text());
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const vtt = toVtt(await res.text());
+  if (!/-->/.test(vtt)) throw new Error('not a subtitle file');
+  return { src: URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' })), detected: detectLang(vtt) };
 }

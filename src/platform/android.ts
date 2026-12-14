@@ -10,6 +10,7 @@ import { handleBack } from '../nav';
 import { getState } from '../state';
 
 interface NativePlugin {
+  cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; userAgent: string; cookie: string }>;
   startServer(): Promise<{ port: number }>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
@@ -187,14 +188,95 @@ function post(msg: unknown) {
   frame?.contentWindow?.postMessage(msg, '*');
 }
 
+// ───── Cloudflare (JS extensions): like Mihon, a hidden WebView passes the check; one that wants a click shows
+// inside Lumina. Later requests to the site carry the pass with the User-Agent it was earned with.
+type CfPass = { ua: string; cookie: string };
+const CF_KEY = 'lumina.cfPass.v1';
+const cfPass: Record<string, CfPass> = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(CF_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+})();
+const cfRunning = new Map<string, Promise<CfPass | null>>();
+const lower = (h: Record<string, string> | undefined) => Object.fromEntries(Object.entries(h ?? {}).map(([k, v]) => [k.toLowerCase(), String(v)]));
+const cfClearance = (cookie: string) => /(?:^|;\s*)cf_clearance=([^;]*)/.exec(cookie)?.[1];
+function isCfCheck(status: number, headers: Record<string, string>, body: string) {
+  if (status !== 403 && status !== 503 && status !== 429) return false;
+  if (headers['cf-mitigated'] === 'challenge') return true;
+  return /cloudflare/i.test(headers['server'] ?? '') && /challenge-platform|cf-chl|<title>just a moment/i.test(body.slice(0, 60_000));
+}
+function withPass(url: string, headers: Record<string, string> = {}) {
+  let origin = '';
+  try {
+    origin = new URL(url).origin;
+  } catch {
+    return headers;
+  }
+  const p = cfPass[origin];
+  if (!p) return headers;
+  const out: Record<string, string> = {};
+  let cookie = '';
+  for (const [k, v] of Object.entries(headers)) {
+    if (/^user-agent$/i.test(k)) continue;
+    if (/^cookie$/i.test(k)) cookie = String(v);
+    else out[k] = v;
+  }
+  // The pass's cookies, then the extension's own (never its stale copy of the pass).
+  const own = cookie
+    .split(';')
+    .map((x) => x.trim())
+    .filter((x) => x && !x.startsWith('cf_clearance='));
+  const names = new Set(own.map((x) => x.split('=')[0]));
+  const pass = p.cookie
+    .split(';')
+    .map((x) => x.trim())
+    .filter((x) => x && !names.has(x.split('=')[0]));
+  out['User-Agent'] = p.ua;
+  out['Cookie'] = [...pass, ...own].join('; ');
+  return out;
+}
+function solveCf(url: string, ua: string | undefined): Promise<CfPass | null> {
+  const origin = new URL(url).origin;
+  let job = cfRunning.get(origin);
+  if (!job) {
+    const old = cfPass[origin] ? cfClearance(cfPass[origin].cookie) : undefined;
+    job = Native.cfSolve({ url, userAgent: ua, old })
+      .then((r) => {
+        if (!r.ok) return null;
+        cfPass[origin] = { ua: r.userAgent, cookie: r.cookie };
+        localStorage.setItem(CF_KEY, JSON.stringify(cfPass));
+        return cfPass[origin];
+      })
+      .catch(() => null)
+      .finally(() => setTimeout(() => cfRunning.delete(origin), 1500));
+    cfRunning.set(origin, job);
+  }
+  return job;
+}
+async function extRequest(m: { url: string; method: string; headers?: Record<string, string>; body?: string }) {
+  const ask = (headers: Record<string, string> | undefined) =>
+    CapacitorHttp.request({ url: m.url, method: m.method, headers, data: m.body, responseType: 'text', connectTimeout: 15_000, readTimeout: 30_000 });
+  let r = await ask(withPass(m.url, m.headers));
+  const text = () => (typeof r.data === 'string' ? r.data : JSON.stringify(r.data ?? ''));
+  if (isCfCheck(r.status, lower(r.headers), text())) {
+    const ua = Object.entries(m.headers ?? {}).find(([k]) => /^user-agent$/i.test(k))?.[1];
+    const pass = await solveCf(m.url, cfPass[new URL(m.url).origin]?.ua ?? ua);
+    if (pass) r = await ask(withPass(m.url, m.headers));
+    else throw new Error(`${new URL(m.url).hostname}'s Cloudflare check wasn't passed. Try again, and tick the box if it asks.`);
+  }
+  return { status: r.status, headers: r.headers, body: text() };
+}
+
 async function onFrameMessage(e: MessageEvent) {
   if (!frame || e.source !== frame.contentWindow) return;
   const m = e.data;
   if (m.t === 'fetch') {
     try {
       // Fail a dead or stalled site in seconds instead of hanging the whole call on a slow connection.
-      const r = await CapacitorHttp.request({ url: m.url, method: m.method, headers: m.headers, data: m.body, responseType: 'text', connectTimeout: 15_000, readTimeout: 30_000 });
-      post({ t: 'fetchRes', id: m.id, status: r.status, headers: r.headers, body: typeof r.data === 'string' ? r.data : JSON.stringify(r.data) });
+      const r = await extRequest(m);
+      post({ t: 'fetchRes', id: m.id, status: r.status, headers: r.headers, body: r.body });
     } catch (err: any) {
       post({ t: 'fetchRes', id: m.id, error: String(err?.message ?? err) });
     }
