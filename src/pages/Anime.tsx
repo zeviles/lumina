@@ -20,7 +20,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, usableExtensions } from '../lib/extensions';
+import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
@@ -741,6 +741,38 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const audio = useAppState((s) => s.settings.audio);
   const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
+  // A link whose entry turns out empty (the source dropped it, or it was a bad match) is let go and looked
+  // for again, once per visit, so the page doesn't stay on an empty list. Not for titles that haven't started.
+  const recheck = useRef(new Set<string>());
+  useEffect(() => {
+    if (!mapping || !extId || media.status === 'NOT_YET_RELEASED') return;
+    const k = kind === 'manga' ? 'manga' : 'anime';
+    const tag = `${extId}|${mapping.itemId}`;
+    if (recheck.current.has(tag)) return;
+    recheck.current.add(tag);
+    let alive = true;
+    const linked = mapping;
+    void (k === 'manga' ? sourceChapters(extId, linked.itemId) : sourceEpisodes(extId, linked.itemId, audio)).then(
+      (list) => {
+        if (!alive || list?.length) return;
+        const all = { ...getState().mappings };
+        let changed = false;
+        for (const key of [mappingKey(media.id, extId, 'sub', k), mappingKey(media.id, extId, 'dub', k)]) {
+          if (all[key]?.itemId === linked.itemId) {
+            delete all[key];
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        tried.current.delete(media.id); // look on the other sources again too
+        setState('mappings', all);
+      },
+      () => {}, // an error isn't "empty": the list shows it, and Retry is there
+    );
+    return () => {
+      alive = false;
+    };
+  }, [kind, mapping, extId, media, audio]);
   // A link that doesn't line up with AniList is fixed up, for episodes and chapters alike: a split season
   // (AniList "Season 3" + "Season 3 Part 2") linked to one source entry shows only this part; one AniList entry
   // that the source splits ("… Part 2", "Season 2") is joined into one list. Runs on every open, so links saved
@@ -827,6 +859,21 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         const hit = autoMatch(r, media, getState().settings.audio);
         if (hit) {
           saveMapping(hit);
+          setAutoState('idle');
+          return;
+        }
+      }
+      // Not under its own name on this source: a season or part that this source lists inside an earlier entry
+      // (one "Season 3" holding Part 1 and Part 2, or every season numbered on) is cut out of it. Your chosen
+      // source first, also when you switch to it yourself, before anything else is tried.
+      if (kind !== 'manga') {
+        const here = sources.filter((o) => o.id === extId);
+        const slice = here.length ? await findSeasonSlice(media, here).catch(() => null) : null;
+        if (!alive) return;
+        if (slice) {
+          const st0 = getState();
+          setState('mappings', { ...st0.mappings, [mappingKey(media.id, extId, st0.settings.audio, 'anime')]: { extId, itemId: slice.itemId, title: slice.hit.title } });
+          setState('preferredSource', { ...st0.preferredSource, [media.id]: extId });
           setAutoState('idle');
           return;
         }

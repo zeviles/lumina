@@ -50,13 +50,21 @@ export async function matchOn(extId: string, media: Media, queries = 3): Promise
   return hits.find(Boolean) ?? null;
 }
 
-/** Every other installed source, all searched at once: the first that has the title. */
+/** Whether a source's entry really has episodes (anime) or chapters (manga): a title alone isn't enough. */
+export async function hasUnits(extId: string, itemId: string, kind: 'anime' | 'manga'): Promise<boolean> {
+  const list = await (kind === 'manga' ? sourceChapters(extId, itemId) : sourceEpisodes(extId, itemId)).catch(() => null);
+  return !!list?.length;
+}
+
+/** Every other installed source, all searched at once: the first that has the title, with something in it. */
 export function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) {
   const others = sources.filter((o) => o.id !== skip && healthOf(o.id) !== 'down');
+  const kind = media.type === 'MANGA' ? 'manga' : 'anime';
   return firstHit(
     others.map((o) => async () => {
       const hit = await matchOn(o.id, media);
-      return hit ? { ext: o, hit } : null;
+      // An entry with nothing in it (a dead page, an upcoming listing) would leave you with an empty list.
+      return hit && (await hasUnits(o.id, hit.id, kind)) ? { ext: o, hit } : null;
     }),
     6,
   );
