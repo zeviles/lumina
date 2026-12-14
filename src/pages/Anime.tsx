@@ -1050,6 +1050,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           {kind === 'manga' ? (
             <ChapterList
               t={{ extId, itemId: mapping.itemId, mediaId: media.id, title: titleOf(media), cover: media.coverImage.large ?? undefined, total: media.chapters, progress }}
+              media={media}
             />
           ) : (
             <EpisodeList

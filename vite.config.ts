@@ -17,6 +17,17 @@ export default defineConfig({
         server.middlewares.use('/proxy/', (req, res) => {
           const u = new URL(req.url ?? '', 'http://x').searchParams.get('u');
           if (!u || !(u.startsWith('http://') || u.startsWith('https://'))) return void ((res.statusCode = 400), res.end());
+          // MangaDex covers turn browsers away: fetch them here, as the app's proxy does.
+          if (u.startsWith('https://uploads.mangadex.org/')) {
+            void fetch(u, { headers: { 'User-Agent': 'Lumina-dev' } })
+              .then(async (r) => {
+                res.statusCode = r.status;
+                res.setHeader('Content-Type', r.headers.get('content-type') ?? 'image/jpeg');
+                res.end(Buffer.from(await r.arrayBuffer()));
+              })
+              .catch(() => ((res.statusCode = 502), res.end()));
+            return;
+          }
           res.statusCode = 302;
           res.setHeader('Location', u);
           res.end();
@@ -24,6 +35,8 @@ export default defineConfig({
       },
     },
   ],
+  // Dev only: MangaDex for the ?mock preview (it refuses browser origins; the app asks it natively).
+  server: { proxy: { '/mdx': { target: 'https://api.mangadex.org', changeOrigin: true, rewrite: (p) => p.replace(/^\/mdx/, ''), headers: { 'User-Agent': 'Lumina-dev', Origin: '' } } } },
   define: {
     __APP_VERSION__: JSON.stringify(pkg.version),
     __UPDATE_FEED__: JSON.stringify(updateFeed),

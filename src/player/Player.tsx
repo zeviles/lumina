@@ -3,7 +3,7 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
+import { forgetStreams, loadSubtitle, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { findEpisodeElsewhere } from '../lib/sourceFinder';
 import { seasonsOf, type Season } from '../lib/seasons';
@@ -172,9 +172,38 @@ export function Player(props: PlayerProps) {
   const scrubOn = useAppState((s) => s.settings.scrubPreview);
   const skippedRef = useRef(new Set<number>());
   const prefetched = useRef(false);
+  /** Asked the source again after every stream failed (a kept list whose links expired): once per episode. */
+  const [freshTry, setFreshTry] = useState(0);
+  const refetched = useRef('');
+  /** The episode on screen now, for callbacks made once (they'd otherwise see the first episode's values). */
+  const nowRef = useRef<{ extId: string; epId: string } | null>(null);
+  nowRef.current = props.kind === 'online' && ep ? { extId: props.extId, epId: ep.id } : null;
   const subFileRef = useRef<HTMLInputElement>(null);
   const srcInfo = useRef<{ src: string; isHls: boolean } | null>(null);
   const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
+  /** The main video's hls.js, for fetching the segment at a spot you're about to jump to. */
+  const hlsRef = useRef<Hls | null>(null);
+  const hoverWarm = useRef<number | undefined>(undefined);
+  const warm85 = useRef(0);
+  const warmed = useRef(new Set<string>());
+  /**
+   * Starts loading the video at `t` before you jump there (desktop: the proxy keeps it ready), so a skip or a
+   * click on the seek bar starts at once instead of buffering. Only what isn't buffered already.
+   */
+  const warmAt = useCallback((t: number) => {
+    const v = videoRef.current;
+    const h = hlsRef.current;
+    if (!v || !h || window.lumina.platform === 'android') return;
+    for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t && v.buffered.end(i) >= t + 4) return;
+    const frags = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.nextLoadLevel]?.details?.fragments ?? [];
+    const at = frags.findIndex((f) => f.start <= t && t < f.start + f.duration);
+    for (const f of [frags[at], frags[at + 1]]) {
+      if (!f?.url || !f.url.startsWith(window.lumina.proxyBase) || warmed.current.has(f.url)) continue;
+      warmed.current.add(f.url);
+      if (warmed.current.size > 40) warmed.current.delete(warmed.current.values().next().value!);
+      void fetch(f.url + '&warm=1').catch(() => {});
+    }
+  }, []);
   const drag = useRef<{ x: number; y: number; base: number; kind: 'vol' | 'bright' | null; moved: boolean } | null>(null);
   const [fullscreen, setFullscreen] = useState(() => window.lumina.platform === 'android');
   const hideTimer = useRef<number | undefined>(undefined);
@@ -441,7 +470,7 @@ export function Player(props: PlayerProps) {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio]);
+  }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio, freshTry]);
 
   /**
    * Every stream of this source failed: find the same episode on another installed source and carry on from the
@@ -493,6 +522,14 @@ export function Player(props: PlayerProps) {
       beginSwap();
       toast(`Stream ${idx + 1} didn't work, trying the next one…`);
       setStreamIdx(idx + 1);
+    } else if (nowRef.current && refetched.current !== `${nowRef.current.extId}|${nowRef.current.epId}`) {
+      // Every link failed: they may just have expired (lists are kept for a few hours). Ask the source once
+      // more for fresh ones before looking on other sources.
+      const { extId: x, epId } = nowRef.current;
+      refetched.current = `${x}|${epId}`;
+      forgetStreams(x, epId);
+      beginSwap();
+      setFreshTry((n) => n + 1);
     } else {
       void switchRef.current(reason).then((ok) => {
         if (!ok && !switchingRef.current) {
@@ -593,7 +630,7 @@ export function Player(props: PlayerProps) {
         const reported = conn?.downlink > 0 ? conn.downlink * 1_000_000 * 0.8 : 0;
         const estimate = Math.max(300_000, Math.min(remembered || reported || 1_500_000, 50_000_000));
         const slowNet = estimate < 2_500_000 || conn?.saveData || /(^|-)2g|3g/.test(conn?.effectiveType ?? '');
-        hls = new Hls({
+        hls = hlsRef.current = new Hls({
           loader: FetchLoader as any,
           enableWorker: true,
           startLevel: -1,
@@ -694,6 +731,7 @@ export function Player(props: PlayerProps) {
       savePosition();
       stopStallWatch();
       hls?.destroy();
+      if (hlsRef.current === hls) hlsRef.current = null;
       v.removeAttribute('src');
       v.load();
       blobUrls.forEach((u) => URL.revokeObjectURL(u));
@@ -913,6 +951,12 @@ export function Player(props: PlayerProps) {
       skippedRef.current.add(sk);
       v.currentTime = skips[sk].end;
       toast(skips[sk].type === 'op' ? 'Skipped intro' : skips[sk].type === 'recap' ? 'Skipped recap' : 'Skipped outro');
+    }
+    // A skip coming up (intro, recap), or the "+85 s" button early on: have the video at its end loading already.
+    for (const r of skips) if (r.type !== 'ed' && r.start - v.currentTime < 60 && v.currentTime < r.end) warmAt(r.end);
+    if (!skips.length && v.currentTime < 240 && Date.now() - warm85.current > 40_000) {
+      warm85.current = Date.now();
+      warmAt(v.currentTime + 85);
     }
     // Resolve the next episode's streams ahead of time.
     if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {
@@ -1603,6 +1647,8 @@ export function Player(props: PlayerProps) {
             const r = e.currentTarget.getBoundingClientRect();
             const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
             setHover({ x: e.clientX - r.left, t: f * duration });
+            clearTimeout(hoverWarm.current);
+            hoverWarm.current = window.setTimeout(() => warmAt(f * duration), 250);
           }}
           onPointerLeave={() => !scrubbing.current && setHover(null)}
         >

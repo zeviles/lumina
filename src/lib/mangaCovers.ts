@@ -76,16 +76,67 @@ async function openLibrary(titles: string[]): Promise<string> {
   return '';
 }
 
-async function lookup(m: Media): Promise<string> {
-  const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
+/** Queued MangaDex/Open Library request (shared rate limit). */
+export async function queuedJson(url: string) {
   await slot();
   try {
-    let mdId: string | undefined;
-    for (const t of titles) {
-      const d = await getJson(`${API}/manga?limit=10&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&title=${encodeURIComponent(t)}`);
-      mdId = d.data?.find((x: any) => String(x.attributes?.links?.al ?? '') === String(m.id))?.id;
-      if (mdId) break;
-    }
+    return await getJson(url);
+  } finally {
+    release();
+  }
+}
+
+/** The MangaDex entry for an AniList manga (the one whose AniList link matches), cached; '' when there's none. */
+const MD_KEY = 'lumina.mdIds.v1';
+let mdIds: Record<string, { id: string; t: number }> = {};
+try {
+  mdIds = JSON.parse(localStorage.getItem(MD_KEY) || '{}');
+} catch {
+  mdIds = {};
+}
+const mdInflight = new Map<number, Promise<string>>();
+async function findMdId(m: Media): Promise<string> {
+  const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
+  for (const t of titles) {
+    const d = await getJson(`${API}/manga?limit=10&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&title=${encodeURIComponent(t)}`);
+    const id = d.data?.find((x: any) => String(x.attributes?.links?.al ?? '') === String(m.id))?.id;
+    if (id) return id;
+  }
+  return '';
+}
+export function mangadexId(m: Media): Promise<string> {
+  const hit = mdIds[m.id];
+  if (hit && (hit.id || Date.now() - hit.t < MISS_TTL)) return Promise.resolve(hit.id);
+  let p = mdInflight.get(m.id);
+  if (!p) {
+    p = (async () => {
+      await slot();
+      try {
+        return await findMdId(m);
+      } finally {
+        release();
+      }
+    })()
+      .then((id) => {
+        mdIds[m.id] = { id, t: Date.now() };
+        try {
+          localStorage.setItem(MD_KEY, JSON.stringify(mdIds));
+        } catch {
+          /* only a cache */
+        }
+        return id;
+      })
+      .finally(() => mdInflight.delete(m.id));
+    mdInflight.set(m.id, p);
+  }
+  return p;
+}
+
+async function lookup(m: Media): Promise<string> {
+  const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
+  const mdId = await mangadexId(m).catch(() => '');
+  await slot();
+  try {
     if (mdId) {
       const c = await getJson(`${API}/cover?limit=1&manga[]=${mdId}&locales[]=en&order[volume]=asc`);
       const file = c.data?.[0]?.attributes?.fileName;

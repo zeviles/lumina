@@ -1083,7 +1083,25 @@ const segOrder = new Map<string, { list: string[]; i: number }>();
 const segCache = new Map<string, SegEntry>();
 let segBytes = 0;
 
+/**
+ * Segments fetched ahead of a jump the player expects (the end of the intro, a spot you hover on the seek bar):
+ * kept out of the read-ahead's clean-up until used or old, so the jump starts on video that's already here.
+ */
+const pinned = new Set<string>();
+const PIN_MAX = 4;
+function warmSeg(ck: string) {
+  if (!segOrder.has(ck)) return;
+  pinned.delete(ck);
+  pinned.add(ck);
+  while (pinned.size > PIN_MAX) {
+    const old = pinned.values().next().value!;
+    pinned.delete(old);
+    dropSeg(old);
+  }
+  if (!segCache.has(ck)) startSeg(ck);
+}
 function dropSeg(ck: string, abort = true) {
+  pinned.delete(ck);
   const e = segCache.get(ck);
   if (!e) return;
   segCache.delete(ck);
@@ -1128,30 +1146,31 @@ function prefetchAfter(ck: string) {
   const hk = ck.slice(0, ck.indexOf(' '));
   for (const k of segCache.keys()) {
     const o = segOrder.get(k);
-    if (!o || k === ck) continue;
+    if (!o || k === ck || pinned.has(k)) continue;
     if (o.list === pos.list ? !want.has(k) : k.startsWith(hk + ' ')) dropSeg(k);
   }
-  for (const next of want) {
-    if (segCache.has(next)) continue;
-    const sp = next.indexOf(' ');
-    const key = next.slice(0, sp);
-    const target = next.slice(sp + 1);
-    const ctl = new AbortController();
-    const entry: SegEntry = { ctl, at: Date.now(), size: 0, p: Promise.resolve(null) };
-    entry.p = fetchRetry(target, { ...(headerSets.get(key) ?? {}) }, ctl.signal)
-      .then(async (r) => {
-        if (!r.ok) return null;
-        const body = Buffer.from(await r.arrayBuffer());
-        if (segCache.get(next) === entry) {
-          entry.size = body.length;
-          segBytes += body.length;
-          trimSegCache();
-        }
-        return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', body };
-      })
-      .catch(() => null);
-    segCache.set(next, entry);
-  }
+  for (const next of want) if (!segCache.has(next)) startSeg(next);
+}
+/** Starts fetching one segment into the read-ahead store. */
+function startSeg(next: string) {
+  const sp = next.indexOf(' ');
+  const key = next.slice(0, sp);
+  const target = next.slice(sp + 1);
+  const ctl = new AbortController();
+  const entry: SegEntry = { ctl, at: Date.now(), size: 0, p: Promise.resolve(null) };
+  entry.p = fetchRetry(target, { ...(headerSets.get(key) ?? {}) }, ctl.signal)
+    .then(async (r) => {
+      if (!r.ok) return null;
+      const body = Buffer.from(await r.arrayBuffer());
+      if (segCache.get(next) === entry) {
+        entry.size = body.length;
+        segBytes += body.length;
+        trimSegCache();
+      }
+      return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', body };
+    })
+    .catch(() => null);
+  segCache.set(next, entry);
 }
 
 /**
@@ -1240,6 +1259,11 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
         const got = await inflight.catch(() => null);
         if (got) return new Response(new Uint8Array(got.body), { status: 200, headers: imageHeaders(got.type, got.body.length) });
       }
+    }
+    // The player expects a jump here soon: fetch this segment now, answer at once.
+    if (u.searchParams.get('warm') === '1') {
+      warmSeg(ck);
+      return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*' } });
     }
     // Video segments the read-ahead already has (or is fetching).
     if (!range) {
@@ -2050,7 +2074,7 @@ function registerIpc() {
   });
   // English manga covers: MangaDex refuses the renderer's file:// origin, so the main process asks for it.
   ipcMain.handle('covers:get', async (_e, url: string) => {
-    if (typeof url !== 'string' || !/^https:\/\/(api\.mangadex\.org\/(manga|cover)\?|openlibrary\.org\/search\.json\?)/.test(url)) throw new Error('Bad cover API link.');
+    if (typeof url !== 'string' || !/^https:\/\/(api\.mangadex\.org\/(manga|cover|manga\/[0-9a-f-]{36}\/aggregate)\?|openlibrary\.org\/search\.json\?)/.test(url)) throw new Error('Bad cover API link.');
     const r = await net.fetch(url, { headers: { Accept: 'application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
     if (!r.ok) throw new Error(`Cover API answered ${r.status}`);
     return r.json();

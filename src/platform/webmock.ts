@@ -35,6 +35,8 @@ export function installWebMock() {
   (window as any).lumina = {
     platform,
     proxyBase: '/proxy/',
+    // MangaDex refuses browser origins: the dev server forwards these (vite.config.ts, /mdx).
+    coverApi: async (url: string) => (await fetch(url.replace('https://api.mangadex.org', '/mdx'))).json(),
     dlBase: '/dl/',
     canOpenFolder: false,
     windowEffect: 'none',
@@ -71,7 +73,7 @@ export function installWebMock() {
         if (method === 'getPopular' || method === 'getLatest') return delay({ items: items(id, args[0] ?? 1), hasNextPage: (args[0] ?? 1) < 3 }, 700);
         if (method === 'search') return delay({ items: items(id, 1).slice(0, 8), hasNextPage: false });
         if (method === 'getDetails') return delay({ id: args[0], title: `Title ${args[0]}`, description: 'A demo title.', genres: ['Action'] });
-        if (method === 'getChapters') return delay(Array.from({ length: 30 }, (_, i) => ({ id: `c${i + 1}`, number: i + 1 })));
+        if (method === 'getChapters') return delay(Array.from({ length: 232 }, (_, i) => ({ id: `c${i + 1}`, number: i + 1, date: Date.UTC(2018, 11, 3) + i * 7 * 86400_000, group: i > 182 ? undefined : 'Official' })));
         if (method === 'getEpisodes') return delay(Array.from({ length: 12 }, (_, i) => ({ id: `e${i + 1}`, number: i + 1 })));
         if (method === 'getPages') return delay(Array.from({ length: 10 }, (_, i) => ({ url: `https://picsum.photos/seed/p${i}/800/1200` })));
         if (method === 'getStreams') return delay([{ url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', type: 'hls', quality: '720p' }]);

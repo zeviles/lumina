@@ -345,26 +345,79 @@ export function extMethods(meta: ExtMeta): Promise<string[]> {
   return methodCache.get(key)!;
 }
 
-// Streams are cached briefly so "next episode" can be resolved ahead of time.
+// Streams are cached so "next episode" can be resolved ahead of time. Working them out is the slow part of
+// starting an episode (some extensions take 5–10 s), while the links themselves usually stay good for hours.
+// So the lists are also kept on this device for a few hours: opening or resuming an episode again starts at once
+// after one quick check that the link still answers (a dead one is fetched fresh, as before).
 const streamCache = new Map<string, { at: number; p: Promise<ExtStream[]> }>();
+const STREAM_MEM_MS = 30 * 60_000;
+const STREAM_KEEP_KEY = 'lumina.streams.v1';
+const STREAM_KEEP_MS = 3 * 3600_000;
+const STREAM_KEEP_MAX = 60;
+type KeptStreams = Record<string, { at: number; list: ExtStream[] }>;
+const readKept = (): KeptStreams => {
+  try {
+    return JSON.parse(localStorage.getItem(STREAM_KEEP_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+};
+function keepStreams(key: string, list: ExtStream[]) {
+  if (!list.length) return;
+  const all = readKept();
+  all[key] = { at: Date.now(), list };
+  const keys = Object.keys(all).sort((x, y) => all[x].at - all[y].at);
+  for (const k of keys) if (Date.now() - all[k].at > STREAM_KEEP_MS || Object.keys(all).length > STREAM_KEEP_MAX) delete all[k];
+  try {
+    localStorage.setItem(STREAM_KEEP_KEY, JSON.stringify(all));
+  } catch {
+    /* full: only a speed-up */
+  }
+}
+/** A kept list stopped working (links expired): forget it here and on this device, so the next ask is fresh. */
+export function forgetStreams(id: string, episodeId: string) {
+  const all = readKept();
+  for (const a of ['sub', 'dub']) {
+    const key = `${id}\u0000${episodeId}\u0000${a}`;
+    streamCache.delete(key);
+    delete all[key];
+  }
+  try {
+    localStorage.setItem(STREAM_KEEP_KEY, JSON.stringify(all));
+  } catch {
+    /* only a speed-up */
+  }
+}
+function askStreams(id: string, episodeId: string, a: Audio, key: string): Promise<ExtStream[]> {
+  const p = callExt<ExtStream[]>(id, 'getStreams', [episodeId], a).then((list) => {
+    keepStreams(key, list ?? []);
+    return list;
+  });
+  return p;
+}
 export function sourceStreams(id: string, episodeId: string, audio?: Audio): Promise<ExtStream[]> {
   const a = audio ?? getState().settings.audio;
   const key = `${id}\u0000${episodeId}\u0000${a}`;
   const hit = streamCache.get(key);
-  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
+  if (hit && Date.now() - hit.at < STREAM_MEM_MS) return hit.p;
   // Many sources return sub and dub together: reuse the other audio's answer when it already has ours.
-  const other = streamCache.get(`${id}\u0000${episodeId}\u0000${a === 'dub' ? 'sub' : 'dub'}`);
-  if (other && Date.now() - other.at < 10 * 60_000) {
-    const fresh = () => callExt<ExtStream[]>(id, 'getStreams', [episodeId], a);
-    const p = other.p.then(
-      (list) => (list.some((x) => x.audio === a) ? list : fresh()),
-      () => fresh(),
+  const otherKey = `${id}\u0000${episodeId}\u0000${a === 'dub' ? 'sub' : 'dub'}`;
+  const other = streamCache.get(otherKey);
+  const kept = readKept()[key] ?? readKept()[otherKey];
+  let p: Promise<ExtStream[]>;
+  if (other && Date.now() - other.at < STREAM_MEM_MS) {
+    p = other.p.then(
+      (list) => (list.some((x) => x.audio === a) ? list : askStreams(id, episodeId, a, key)),
+      () => askStreams(id, episodeId, a, key),
     );
-    streamCache.set(key, { at: Date.now(), p });
-    p.catch(() => streamCache.delete(key));
-    return p;
-  }
-  const p = callExt<ExtStream[]>(id, 'getStreams', [episodeId], a);
+  } else if (kept && Date.now() - kept.at < STREAM_KEEP_MS && kept.list.some((x) => !x.audio || x.audio === a)) {
+    // Kept from earlier: used if its best link still answers (a fraction of a second), else asked afresh.
+    const best = sortStreams(kept.list, a)[0];
+    p = probeStream(best, 2500).then(
+      () => kept.list,
+      () => askStreams(id, episodeId, a, key),
+    );
+  } else p = askStreams(id, episodeId, a, key);
   streamCache.set(key, { at: Date.now(), p });
   p.catch(() => streamCache.delete(key));
   return p;

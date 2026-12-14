@@ -329,6 +329,14 @@ export async function installAndroidBridge() {
   window.lumina = {
     platform: 'android',
     proxyBase: `${base}/proxy/`,
+    // MangaDex and Open Library (volume covers): natively, as the desktop does from its main process, since
+    // MangaDex refuses requests from the app's web origin.
+    coverApi: async (url: string) => {
+      if (!/^https:\/\/(api\.mangadex\.org\/(manga|cover|manga\/[0-9a-f-]{36}\/aggregate)\?|openlibrary\.org\/search\.json\?)/.test(url)) throw new Error('Bad cover API link.');
+      const r = await CapacitorHttp.get({ url, headers: { Accept: 'application/json', 'User-Agent': 'Lumina' }, responseType: 'text' });
+      if (r.status >= 400) throw new Error(`Cover API answered ${r.status}`);
+      return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
+    },
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
