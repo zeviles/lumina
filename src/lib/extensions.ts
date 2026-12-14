@@ -252,32 +252,65 @@ export const latestPage = (id: string, page = 1) =>
   shared(cacheKeys.latest(id, page), 5 * MIN, async () => toPage(await callExt(id, 'getLatest', [page])), page === 1);
 export const sourceFilters = (id: string) =>
   shared(`flt:${id}:`, 60 * MIN, () => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]));
-/**
- * One season of a source title that lists every season under one entry, numbered on (season 2 as episodes
- * 13–24): the entry's id with "#lumina-eps=13-24" added. Its episodes are renumbered from 1.
- */
-const SLICE = /#lumina-eps=(\d+)-(\d+)$/;
+// ───────────── Linked entries that don't line up with AniList ─────────────
+// A source can list a show differently from AniList: one entry for a season AniList splits in parts, or two
+// entries ("… Part 2", "Season 2") for what AniList has as one. A link can therefore carry extra instructions
+// after the source's own id, which every list of episodes or chapters follows:
+//   "#lumina-eps=13-24"            only units 13–24 of the entry, numbered from 1 (a cut);
+//   "#lumina-join=<id2>,<id3>"     the entry followed by those entries, numbered on (a join).
+// Both work for episodes and chapters. Links saved by older versions (cuts only) still read the same, and an
+// id with something unknown after it is used as it is.
+const SLICE = /#lumina-eps=(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)$/;
+const JOIN = /#lumina-join=([^#]*)$/;
+/** The source's own id for a (possibly cut or joined) item. */
+export const baseItemId = (itemId: string) => itemId.replace(SLICE, '').replace(JOIN, '');
 export const sliceItemId = (itemId: string, from: number, to: number) => `${baseItemId(itemId)}#lumina-eps=${from}-${to}`;
-/** The source's own id for a (possibly sliced) item. */
-export const baseItemId = (itemId: string) => itemId.replace(SLICE, '');
+export const joinItemId = (itemId: string, more: string[]) =>
+  more.length ? `${baseItemId(itemId)}#lumina-join=${more.map((x) => encodeURIComponent(baseItemId(x))).join(',')}` : baseItemId(itemId);
+/** Whether an item id is already cut down to some of its episodes. */
+export const isSliced = (itemId: string) => SLICE.test(itemId);
+/** The extra entries a joined item id adds after its own (none for a plain or cut id). */
+export const joinedIds = (itemId: string): string[] => {
+  const m = JOIN.exec(itemId);
+  return m ? m[1].split(',').filter(Boolean).map((x) => decodeURIComponent(x)) : [];
+};
+const round = (n: number) => Math.round(n * 100) / 100;
+/** Episodes or chapters of a (possibly cut or joined) item: `load` fetches one plain entry. */
+function units<T extends { number: number }>(itemId: string, load: (plainId: string) => Promise<T[]>): Promise<T[]> {
+  const cut = SLICE.exec(itemId);
+  if (cut) {
+    const from = Number(cut[1]);
+    const to = Number(cut[2]);
+    return load(baseItemId(itemId)).then((list) =>
+      (list ?? []).filter((e) => e.number >= from && e.number <= to).map((e) => ({ ...e, number: round(e.number - from + 1) })),
+    );
+  }
+  const more = joinedIds(itemId);
+  if (!more.length) return load(itemId);
+  return Promise.all([load(baseItemId(itemId)), ...more.map((x) => load(x).catch(() => [] as T[]))]).then((lists) => {
+    const out: T[] = [];
+    let top = 0;
+    for (const list of lists) {
+      const sorted = [...(list ?? [])].sort((x, y) => x.number - y.number);
+      const low = sorted.find((e) => e.number > 0)?.number ?? 0;
+      // An entry that starts again at 1 is numbered on after the ones before; one already numbered on is kept.
+      const shift = low && low <= top ? top : 0;
+      for (const e of sorted) out.push(shift ? { ...e, number: round(e.number + shift) } : e);
+      for (const e of sorted) top = Math.max(top, round(e.number + shift));
+    }
+    return out;
+  });
+}
 export const sourceDetails = (id: string, itemId: string) => {
   itemId = baseItemId(itemId);
   return shared(cacheKeys.details(id, itemId), 30 * MIN, () => callExt<ExtDetails>(id, 'getDetails', [itemId]), true);
 };
 export const sourceEpisodes = (id: string, itemId: string, audio?: Audio): Promise<ExtEpisode[]> => {
   const a = audio ?? getState().settings.audio;
-  const slice = SLICE.exec(itemId);
-  if (slice) {
-    const from = Number(slice[1]);
-    const to = Number(slice[2]);
-    return sourceEpisodes(id, baseItemId(itemId), a).then((eps) =>
-      (eps ?? []).filter((e) => e.number >= from && e.number <= to).map((e) => ({ ...e, number: Math.round((e.number - from + 1) * 100) / 100 })),
-    );
-  }
-  return shared(cacheKeys.episodes(id, itemId, a), 5 * MIN, () => callExt<ExtEpisode[]>(id, 'getEpisodes', [itemId], a), true);
+  return units(itemId, (plain) => shared(cacheKeys.episodes(id, plain, a), 5 * MIN, () => callExt<ExtEpisode[]>(id, 'getEpisodes', [plain], a), true));
 };
-export const sourceChapters = (id: string, itemId: string) =>
-  shared(cacheKeys.chapters(id, itemId), 5 * MIN, () => callExt<ExtChapter[]>(id, 'getChapters', [itemId]), true);
+export const sourceChapters = (id: string, itemId: string): Promise<ExtChapter[]> =>
+  units(itemId, (plain) => shared(cacheKeys.chapters(id, plain), 5 * MIN, () => callExt<ExtChapter[]>(id, 'getChapters', [plain]), true));
 // Page lists are cached so the next chapter can be fetched while you read the current one.
 const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
 export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
@@ -483,13 +516,19 @@ export function sortStreams(streams: ExtStream[], audio: Audio): ExtStream[] {
 const ORD: Record<string, string> = { first: '1', second: '2', third: '3', fourth: '4', fifth: '5', sixth: '6', seventh: '7', eighth: '8', ninth: '9', tenth: '10' };
 const ROMAN: Record<string, string> = { ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
 
-/** Lower-case words with seasons written one way: "2nd Season", "Season 2", "Second Season", "S2", "II" → "s2". */
+/**
+ * Lower-case words with seasons written one way: "2nd Season", "Season 2", "Second Season", "S2", "II" → "s2".
+ * Split seasons are their own token: "Part 2", "2nd Cour", "Part II" → "p2" (a part is not a season: "Season 3
+ * Part 2" is season 3, second half).
+ */
 function words(t: string) {
   let s = t.toLowerCase().replace(/&/g, ' and ').replace(/['’`]/g, '');
   s = s.replace(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b/g, (w) => ORD[w]);
   s = s.replace(/\b(\d+)(st|nd|rd|th)\b/g, '$1');
   s = s.replace(/[^a-z0-9]+/g, ' ');
-  s = s.replace(/\b(season|part|cour) (\d+)\b/g, 's$2').replace(/\b(\d+) (season|cour|part)\b/g, 's$1').replace(/\bs (\d+)\b/g, 's$1');
+  s = s.replace(/\b(part|cour) (ii|iii|iv|vi)\b/g, (_m, _w, r: string) => 'p' + ROMAN[r]);
+  s = s.replace(/\b(part|cour) (\d+)\b/g, 'p$2').replace(/\b(\d+) (cour|part)\b/g, 'p$1');
+  s = s.replace(/\bseason (\d+)\b/g, 's$1').replace(/\b(\d+) season\b/g, 's$1').replace(/\bs (\d+)\b/g, 's$1');
   s = s.replace(/\b(ii|iii|iv|vi)\b/g, (w) => 's' + ROMAN[w]);
   // Romaji season names: "Dai 2 Ki", "2 Ki", "Ni no Shou"-style cours are rarer; these are the common ones.
   s = s.replace(/\b(dai )?(\d+) ki\b/g, 's$2');
@@ -521,12 +560,17 @@ export function findMapping(
 const isDub = (t: string) => /[([]\s*(eng(lish)?\s*)?dub(bed)?\s*[)\]]|\bdub(bed)?\b/i.test(t);
 const stripAudio = (t: string) => t.replace(/[([]\s*(eng(lish)?\s*)?(dub(bed)?|sub(bed)?)\s*[)\]]/gi, ' ').replace(/\b(english )?(dub(bed)?|sub(bed)?)\b/gi, ' ');
 
-export const normalizeTitle = (t: string) => words(stripAudio(t)).join('').replace(/^s1$|s1$/, '');
+/** Tokens that only restate the default ("Season 1", "Part 1") and say nothing about which entry it is. */
+const isDefault = (w: string) => w === 's1' || w === 'p1';
+export const normalizeTitle = (t: string) => words(stripAudio(t)).filter((w) => !isDefault(w)).join('') || words(stripAudio(t)).join('');
 
-/** How alike two titles are, 0..1. Season numbers must agree. */
+/** How alike two titles are, 0..1. Season and part numbers must agree. */
 function similarity(a: string, b: string) {
   let wa = words(stripAudio(a));
   let wb = words(stripAudio(b));
+  // "Season 3 Part 2" is not the whole "Season 3": a part-2 entry is cut out of its season instead (findSeasonSlice).
+  const parts = (w: string[]) => w.filter((x) => /^p\d+$/.test(x) && x !== 'p1').join();
+  if (parts(wa) !== parts(wb)) return 0;
   const seasons = (w: string[]) => w.filter((x) => /^s\d+$/.test(x) && x !== 's1').join();
   if (seasons(wa) !== seasons(wb)) {
     // "Kaguya-sama 2" on one side, "… Season 2" on the other: a bare number 2–9 at the end is a season number.
@@ -540,15 +584,18 @@ function similarity(a: string, b: string) {
     wa = xa;
     wb = xb;
   }
-  const ja = wa.filter((w) => w !== 's1').join('');
-  const jb = wb.filter((w) => w !== 's1').join('');
+  const ja = wa.filter((w) => !isDefault(w)).join('');
+  const jb = wb.filter((w) => !isDefault(w)).join('');
   if (ja === jb) return 1;
-  const A = new Set(wa.filter((w) => w !== 's1'));
-  const B = new Set(wb.filter((w) => w !== 's1'));
+  const A = new Set(wa.filter((w) => !isDefault(w)));
+  const B = new Set(wb.filter((w) => !isDefault(w)));
   let common = 0;
   for (const w of A) if (B.has(w)) common++;
   return (2 * common) / (A.size + B.size || 1) * 0.9;
 }
+
+/** How alike two titles are (0..1), with season and part numbers that must agree. */
+export const titleScore = similarity;
 
 /** A title reduced to letters and digits in any script, for exact native-title matches. */
 const nativeKey = (t: string) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');

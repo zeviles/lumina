@@ -24,7 +24,7 @@ import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
-import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '../state';
@@ -249,33 +249,69 @@ function SeasonPicker({ id }: { id: number }) {
     rowRef.current?.querySelector<HTMLElement>('.season-tab.on')?.scrollIntoView({ block: 'nearest', inline: 'center' });
   }, [seasons]);
   const list = seasons.filter((s) => showAdult || !s.isAdult);
+  // Parts of one season (AniList's "Season 3" + "Season 3 Part 2") are one tab; the parts show only for the
+  // season you're on, and only when it is split.
+  const groups: { name: string; items: Season[] }[] = [];
+  for (const s of list) {
+    const last = groups[groups.length - 1];
+    if (last && s.part && s.part > 1 && last.name === s.group) last.items.push(s);
+    else groups.push({ name: s.group ?? s.label, items: [s] });
+  }
   if (list.length < 2) return null;
+  const current = groups.find((g) => g.items.some((s) => s.id === id));
+  const go = (to: number) => to !== id && navigate({ name: 'anime', id: to }, true);
+  const info = (items: Season[]) => {
+    const year = items[0].year;
+    const known = items.every((s) => s.episodes);
+    const eps = known ? items.reduce((n, s) => n + (s.episodes ?? 0), 0) : 0;
+    const last = items[items.length - 1];
+    return [year, eps ? `${eps} eps` : last.status === 'NOT_YET_RELEASED' ? 'Upcoming' : last.status === 'RELEASING' ? 'Airing' : null].filter(Boolean).join(' · ');
+  };
   return (
     <section className="seasons glass" aria-label="Seasons">
       <div className="seasons-head">
         <h3>Seasons</h3>
-        <span className="muted small">{list.length} seasons</span>
+        <span className="muted small">{groups.length > 1 ? `${groups.length} seasons` : `${list.length} parts`}</span>
       </div>
-      <div className="season-tabs" ref={rowRef} role="tablist">
-        {list.map((s) => (
-          <button
-            key={s.id}
-            role="tab"
-            aria-selected={s.id === id}
-            className={cx('season-tab', s.id === id && 'on')}
-            title={s.title}
-            onPointerEnter={() => s.id !== id && void fetchMedia(s.id).catch(() => {})}
-            onClick={() => s.id !== id && navigate({ name: 'anime', id: s.id }, true)}
-          >
-            <b>{s.label}</b>
-            <small>
-              {[s.year, s.episodes ? `${s.episodes} eps` : s.status === 'NOT_YET_RELEASED' ? 'Upcoming' : s.status === 'RELEASING' ? 'Airing' : null]
-                .filter(Boolean)
-                .join(' · ')}
-            </small>
-          </button>
-        ))}
-      </div>
+      {groups.length > 1 && (
+        <div className="season-tabs" ref={rowRef} role="tablist">
+          {groups.map((g) => {
+            const on = g === current;
+            return (
+              <button
+                key={g.items[0].id}
+                role="tab"
+                aria-selected={on}
+                className={cx('season-tab', on && 'on')}
+                title={g.items.map((s) => s.title).join('\n')}
+                onPointerEnter={() => !on && void fetchMedia(g.items[0].id).catch(() => {})}
+                onClick={() => !on && go(g.items[0].id)}
+              >
+                <b>{g.items.length > 1 ? g.name : g.items[0].label}</b>
+                <small>{info(g.items)}</small>
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {current && current.items.length > 1 && (
+        <div className="season-parts" role="tablist" aria-label={`${current.name} parts`}>
+          {current.items.map((s, i) => (
+            <button
+              key={s.id}
+              role="tab"
+              aria-selected={s.id === id}
+              className={cx('pill', s.id === id && 'on')}
+              title={s.title}
+              onPointerEnter={() => s.id !== id && void fetchMedia(s.id).catch(() => {})}
+              onClick={() => go(s.id)}
+            >
+              Part {s.part ?? i + 1}
+              {s.episodes ? <span className="muted"> · {s.episodes} eps</span> : null}
+            </button>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -705,6 +741,27 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const audio = useAppState((s) => s.settings.audio);
   const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
+  // A link that doesn't line up with AniList is fixed up, for episodes and chapters alike: a split season
+  // (AniList "Season 3" + "Season 3 Part 2") linked to one source entry shows only this part; one AniList entry
+  // that the source splits ("… Part 2", "Season 2") is joined into one list. Runs on every open, so links saved
+  // by older versions are brought up to date too.
+  useEffect(() => {
+    if (!mapping || !extId) return;
+    let alive = true;
+    const linked = mapping;
+    const k = kind === 'manga' ? 'manga' : 'anime';
+    void fitLink(media, extId, linked.itemId, audio, k).then((itemId) => {
+      if (!alive || !itemId || itemId === linked.itemId) return;
+      const all = getState().mappings;
+      const dubKey = mappingKey(media.id, extId, 'dub', k);
+      const key = k === 'anime' && all[dubKey] === linked ? dubKey : mappingKey(media.id, extId, 'sub', k);
+      if (all[key]?.itemId !== linked.itemId) return; // changed meanwhile
+      setState('mappings', { ...all, [key]: { ...linked, itemId } });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [kind, mapping, extId, media, audio]);
   const [autoState, setAutoState] = useState<'idle' | 'searching' | 'elsewhere' | 'repos' | 'offer' | 'failed'>('idle');
   /** An extension you don't have that has this title (trial-installed until you decide). */
   const [offer, setOffer] = useState<RepoFind | null>(null);

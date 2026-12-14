@@ -249,6 +249,8 @@ export interface PartyPlayerHandle {
   apply(p: { pos: number; paused: boolean; rate: number }): void;
   /** Enough of the video is loaded to start playing smoothly. */
   ready?(): boolean;
+  /** Playing but not moving: out of video to show (a real stall, not just a short buffer). */
+  stuck?(): boolean;
 }
 let player: PartyPlayerHandle | null = null;
 let hostEpKey = '';
@@ -338,6 +340,9 @@ function closeGate() {
 }
 function openGate(key: string) {
   closeGate();
+  // A new episode: everyone gets a fresh chance to be waited for.
+  stallHistory.clear();
+  toldSlow.clear();
   if (snap.status !== 'live' || ![...guests.values()].some((g) => g.member)) return;
   gate = { key, ready: new Set(), until: Date.now() + 15_000, timer: window.setInterval(gateTick, 300), openedAt: Date.now() };
   system('Waiting for everyone to load the episode so you all start together…');
@@ -376,13 +381,31 @@ const stalled = new Map<string, string>();
 let holding = false;
 let holdTimer: number | undefined;
 /** Longest the party waits for one person: after this it goes on, and they catch up on their own. */
-const HOLD_MAX_MS = 20_000;
+const HOLD_MAX_MS = 12_000;
+/** One person holding the party up this often (within STALL_WINDOW_MS) has a slow link: the party plays on. */
+const STALL_LIMIT = 2;
+const STALL_WINDOW_MS = 120_000;
+const stallHistory = new Map<string, number[]>();
+const toldSlow = new Set<string>();
 const curKey = () => {
   const i = player?.info();
   return i ? `${i.mediaId}:${i.ep}` : '';
 };
 function hostStall(id: string, name: string, key: string) {
   if (snap.role !== 'host' || gate || key !== curKey() || !player) return;
+  // Pausing everyone again and again for one slow connection is worse than letting that person catch up.
+  const now = Date.now();
+  const past = (stallHistory.get(id) ?? []).filter((t) => now - t < STALL_WINDOW_MS);
+  if (past.length >= STALL_LIMIT) {
+    if (!toldSlow.has(id)) {
+      toldSlow.add(id);
+      const text = id === 'host' ? "The host's connection is slow: the party keeps playing." : `${name}'s connection is slow: the party keeps playing and they catch up.`;
+      system(text);
+      void broadcast({ t: 'note', text });
+    }
+    return;
+  }
+  stallHistory.set(id, [...past, now]);
   stalled.set(id, name);
   const r = player.read();
   if (holding || !r || r.paused) return;
@@ -424,10 +447,15 @@ function endHold() {
   stalled.clear();
 }
 
-/** Every device watches its own video: buffering for more than a moment is reported (to the host). */
+/**
+ * Every device watches its own video: a real stall (playing, but out of video) for more than a moment is
+ * reported to the host; it's over once a few seconds are loaded ahead again. A short buffer that still plays
+ * isn't a stall (counting it as one paused the whole party over and over on slower connections).
+ */
 let stallWatch: number | undefined;
 let stallSince = 0;
 let stallSent = '';
+const STALL_REPORT_MS = 2000;
 function watchStalls() {
   clearInterval(stallWatch);
   stallSince = 0;
@@ -437,22 +465,21 @@ function watchStalls() {
     const r = player?.read();
     const key = curKey();
     if (!player || !r || !key || gate) return;
-    const loading = !(player.ready?.() ?? true);
-    if (loading && (!r.paused || stallSent === key)) {
+    if (stallSent && stallSent !== key) stallSent = ''; // a new episode: the old stall is over
+    if (!stallSent) {
+      const stuck = !r.paused && (player.stuck ? player.stuck() : !(player.ready?.() ?? true));
+      if (!stuck) return void (stallSince = 0);
       if (!stallSince) stallSince = Date.now();
-      if (stallSent !== key && Date.now() - stallSince > 1500) {
-        stallSent = key;
-        if (snap.role === 'host') hostStall('host', 'the host', key);
-        else if (hostConn) sendReliable(hostConn, { t: 'stall', key });
-      }
-    } else if (!loading) {
+      if (Date.now() - stallSince < STALL_REPORT_MS) return;
+      stallSent = key;
+      if (snap.role === 'host') hostStall('host', 'the host', key);
+      else if (hostConn) sendReliable(hostConn, { t: 'stall', key });
+    } else if (player.ready?.() ?? true) {
+      const k = stallSent;
+      stallSent = '';
       stallSince = 0;
-      if (stallSent) {
-        const k = stallSent;
-        stallSent = '';
-        if (snap.role === 'host') hostUnstall('host');
-        else if (hostConn) sendReliable(hostConn, { t: 'unstall', key: k });
-      }
+      if (snap.role === 'host') hostUnstall('host');
+      else if (hostConn) sendReliable(hostConn, { t: 'unstall', key: k });
     }
   }, 400);
 }
@@ -558,8 +585,10 @@ function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
     if (nudging === dir) return;
     clearTimeout(nudgeTimer);
     nudging = dir;
-    player.apply({ pos: r.pos, paused: false, rate: p.rate * (dir > 0 ? 1.05 : 0.95) });
-    nudgeTimer = window.setTimeout(() => endNudge(p.rate), Math.min(30_000, (off / 0.05) * 1000 + 500));
+    // Small drift: 3% (hard to hear). Bigger: 6% to close it sooner.
+    const step = off < 1.5 ? 0.03 : 0.06;
+    player.apply({ pos: r.pos, paused: false, rate: p.rate * (1 + dir * step) });
+    nudgeTimer = window.setTimeout(() => endNudge(p.rate), Math.min(30_000, (off / step) * 1000 + 500));
     return;
   }
   // Far off: jump once, then give the video time to settle before judging again.
@@ -603,6 +632,8 @@ export function leaveParty(reason = '') {
   clearInterval(heartbeat);
   clearInterval(pinger);
   clearInterval(stallWatch);
+  stallHistory.clear();
+  toldSlow.clear();
   endHold();
   stopAudio();
   try {

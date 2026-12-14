@@ -51,7 +51,7 @@ export function UpdatePrompt() {
         {st.phase === 'installing' && (
           <div className="update-progress row-center">
             <Spinner size={18} />
-            <span className="small">{android ? 'Opening the installer… confirm the update there.' : 'Installing… Lumina closes, an “Updating Lumina” window shows the progress, and Lumina opens again by itself.'}</span>
+            <span className="small">{android ? 'Opening the installer… confirm the update there.' : 'Installing… Lumina closes and opens again on the new version in a few seconds.'}</span>
           </div>
         )}
         {st.phase === 'error' && (

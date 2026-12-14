@@ -7,6 +7,10 @@ export interface Season {
   id: number;
   /** "Season 1", "Season 3 Part 2", "Final Season"… */
   label: string;
+  /** The season a split entry belongs to ("Season 3" for "Season 3 Part 2"); parts of one season share it. */
+  group: string;
+  /** 1, 2, … when the season is split into parts or cours on AniList; undefined for a whole season. */
+  part?: number;
   title: string;
   year?: number | null;
   episodes?: number | null;
@@ -54,7 +58,7 @@ const next = (n: Node, rel: 'PREQUEL' | 'SEQUEL') => n.relations?.edges.find((e)
 
 /** Chains found so far, by every id in them (each season of a show shares one lookup). */
 const chains = new Map<number, Promise<Season[]>>();
-const STORE_KEY = 'lumina.seasons.v1';
+const STORE_KEY = 'lumina.seasons.v2';
 const DAY = 24 * 3600_000;
 function stored(): Record<string, { at: number; seasons: Season[] }> {
   try {
@@ -118,23 +122,71 @@ async function build(id: number): Promise<Season[]> {
   return label([...before, start, ...after]);
 }
 
-/** "Season 1", "Season 2"… or the part of the title that names it ("Season 3 Part 2", "The Final Season"). */
+const ORDINAL: Record<string, number> = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6 };
+const ROMAN: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5, vi: 6 };
+/** "Part 2", "Cour 2", "2nd Cour", "Part II", "Second Part" → 2. */
+function partOf(text: string): number | undefined {
+  const m =
+    /\b(?:part|cour)\s*(\d+|i{1,3}|iv|vi?)\b/i.exec(text) ??
+    /\b(\d+)(?:st|nd|rd|th)?\s+(?:part|cour)\b/i.exec(text) ??
+    /\b(first|second|third|fourth|fifth|sixth)\s+(?:part|cour)\b/i.exec(text);
+  if (!m) return undefined;
+  const w = m[1].toLowerCase();
+  return Number(w) || ROMAN[w] || ORDINAL[w] || undefined;
+}
+/** The text with its part named removed: "Season 3 Part 2" → "Season 3". */
+const withoutPart = (text: string) =>
+  text
+    .replace(/\b(?:part|cour)\s*(\d+|i{1,3}|iv|vi?)\b/gi, '')
+    .replace(/\b(\d+(?:st|nd|rd|th)?|first|second|third|fourth|fifth|sixth)\s+(?:part|cour)\b/gi, '')
+    .replace(/[\s:–—\-.]+$/, '')
+    .replace(/^[\s:–—\-.]+/, '')
+    .trim();
+
+/**
+ * "Season 1", "Season 2"… or the part of the title that names it ("Season 3 Part 2", "The Final Season").
+ * Split seasons (AniList lists "Season 3" and "Season 3 Part 2" apart) get one group, so the picker shows one
+ * "Season 3" with its parts inside; unnamed seasons are numbered by season, not by entry.
+ */
 function label(list: Node[]): Season[] {
   const base = (titleOf(list[0]) || '').trim();
-  return list.map((n, i) => {
+  let seasonNo = 0;
+  const out: Season[] = [];
+  list.forEach((n, i) => {
     const title = titleOf(n) || '';
     let rest = base && title.toLowerCase().startsWith(base.toLowerCase()) ? title.slice(base.length) : '';
     rest = rest.replace(/^[\s:–—\-.]+/, '').trim();
-    const named = /^(the\s+)?(final\s+season|season\s*\d+|\d+(st|nd|rd|th)\s+season|part\s*\d+|cour\s*\d+)/i.exec(rest);
-    const seasonLabel = named ? rest.split(/[:–—]/)[0].trim() : `Season ${i + 1}`;
-    return {
-      id: n.id,
-      label: seasonLabel.length > 28 ? `Season ${i + 1}` : seasonLabel,
-      title,
-      year: n.seasonYear ?? n.startDate?.year ?? null,
-      episodes: n.episodes ?? null,
-      status: n.status ?? null,
-      isAdult: n.isAdult,
-    };
+    const head = rest.split(/[:–—]/)[0].trim();
+    // Parts are only looked for in the bit after the show's own name (and its subtitle is ignored), so
+    // "JoJo … Part 5" style show names don't count as a split season.
+    const part = i > 0 ? partOf(head) : undefined;
+    const prev = out[out.length - 1];
+    const named = /^(the\s+)?(final\s+season|season\s*\d+|\d+(st|nd|rd|th)\s+season)/i.exec(withoutPart(head));
+    if (part && part >= 2 && prev) {
+      // The next part of the season before: same group, and that one becomes Part 1 if it wasn't marked.
+      if (!prev.part) prev.part = 1;
+      const own = `${prev.group} Part ${part}`;
+      out.push(row(n, title, head && head.length <= 28 ? head : own, prev.group, part));
+      return;
+    }
+    seasonNo++;
+    const plain = named ? withoutPart(head) : `Season ${seasonNo}`;
+    const group = plain.length > 28 ? `Season ${seasonNo}` : plain;
+    const lbl = named ? head : group;
+    out.push(row(n, title, lbl.length > 28 ? group : lbl, group, part === 1 ? 1 : undefined));
   });
+  return out;
+}
+function row(n: Node, title: string, label: string, group: string, part?: number): Season {
+  return {
+    id: n.id,
+    label,
+    group,
+    part,
+    title,
+    year: n.seasonYear ?? n.startDate?.year ?? null,
+    episodes: n.episodes ?? null,
+    status: n.status ?? null,
+    isAdult: n.isAdult,
+  };
 }

@@ -1,11 +1,11 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, healthOf, searchQueries, searchSource, sliceItemId, sourceEpisodes, supports } from './extensions';
+import { autoMatch, baseItemId, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
-import type { ExtEpisode, ExtMeta, ExtSearchItem } from '../types';
+import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem } from '../types';
 
 /** Runs jobs a few at a time and resolves with the first non-null answer (the rest are left to finish). */
 export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, late?: (r: T) => void): Promise<T | null> {
@@ -62,42 +62,169 @@ export function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) 
   );
 }
 
-// ───────────── Later seasons listed under the first one ─────────────
+// ───────────── Later seasons and parts listed under an earlier entry ─────────────
 /**
- * Many sites list every season under one title and number on (season 2 = episodes 13–24). When a later season
- * isn't on any source under its own name, the first season's title is looked for instead, and if that entry
- * has enough episodes, the season's own episodes are cut out of it.
+ * Many sites list a split season as one title ("Season 3" holds Part 1 and Part 2, episodes 1–22), and some list
+ * every season under one title and number on (season 2 = episodes 13–24). When a season or part isn't on any
+ * source under its own name, the entries before it are looked for, nearest first (Part 1, then the season
+ * before, … then season 1), and the first that runs on far enough has this one's episodes cut out of it.
  */
+const SLICE_BASES = 4;
 export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise<{ ext: ExtMeta; hit: ExtSearchItem; itemId: string } | null> {
   if (media.type === 'MANGA') return null;
   const seasons = await seasonsOf(media.id).catch(() => []);
   const at = seasons.findIndex((x) => x.id === media.id);
   if (at <= 0) return null;
-  // Episodes of the seasons before this one. An unknown count means the numbering can't be worked out.
-  let before = 0;
-  for (const x of seasons.slice(0, at)) {
-    if (!x.episodes) return null;
-    before += x.episodes;
-  }
   const own = media.episodes ?? seasons[at].episodes ?? 0;
-  const first = seasons[0];
-  const base = await fetchMedia(first.id).catch(() => null);
-  if (!base) return null;
   const audio = getState().settings.audio;
-  return firstHit(
-    sources
-      .filter((o) => healthOf(o.id) !== 'down' && supports(o, 'anime'))
-      .map((o) => async () => {
+  const usable = sources.filter((o) => healthOf(o.id) !== 'down' && supports(o, 'anime'));
+  // Bases nearest first, then season 1 (sites that number every season on under the first title).
+  const bases: number[] = [];
+  for (let j = at - 1; j >= 0 && bases.length < SLICE_BASES - 1; j--) bases.push(j);
+  if (!bases.includes(0)) bases.push(0);
+  for (const j of bases) {
+    // Episodes from the base entry up to this one. An unknown count means the numbering can't be worked out.
+    let before = 0;
+    let known = true;
+    for (const x of seasons.slice(j, at)) {
+      if (!x.episodes) known = false;
+      before += x.episodes ?? 0;
+    }
+    if (!known) continue;
+    const base = await fetchMedia(seasons[j].id).catch(() => null);
+    if (!base) continue;
+    const hit = await firstHit(
+      usable.map((o) => async () => {
         const hit = await matchOn(o.id, base);
         if (!hit) return null;
         const eps = await sourceEpisodes(o.id, hit.id, audio).catch(() => [] as ExtEpisode[]);
         const top = Math.max(0, ...eps.map((e) => e.number));
-        // The entry must carry on past the earlier seasons.
+        // The entry must carry on past the episodes before this one.
         if (top < before + 1) return null;
         return { ext: o, hit, itemId: sliceItemId(hit.id, before + 1, own ? before + own : 99999) };
       }),
-    6,
-  );
+      6,
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/**
+ * A source title that doesn't split a season the way AniList does. AniList lists "Season 3" (12 eps) and
+ * "Season 3 Part 2" (10 eps) apart, but a site may have one "Season 3" with all 22, or number Part 2 on (13–22).
+ * The linked entry is cut to just this part's episodes, numbered from 1, so each part shows only its own and
+ * AniList progress lines up. Returns the item id to use instead, or null when the link already fits.
+ */
+export async function fitToPart(media: Media, extId: string, itemId: string, audio: Audio): Promise<string | null> {
+  if (media.type === 'MANGA' || isSliced(itemId) || joinedIds(itemId).length) return null;
+  const seasons = await seasonsOf(media.id).catch(() => []);
+  const at = seasons.findIndex((x) => x.id === media.id);
+  const me = seasons[at];
+  if (!me?.part) return null;
+  // The other parts of this season, before and after it.
+  let offset = 0;
+  for (let j = at - 1; j >= 0 && seasons[j].group === me.group && seasons[j].part; j--) {
+    if (!seasons[j].episodes) return null; // can't tell where this part starts
+    offset += seasons[j].episodes!;
+  }
+  const isLast = !(seasons[at + 1]?.group === me.group && seasons[at + 1]?.part);
+  const own = media.episodes ?? me.episodes ?? 0;
+  if (!own && !isLast) return null;
+  const eps = await sourceEpisodes(extId, itemId, audio).catch(() => [] as ExtEpisode[]);
+  const nums = eps.map((e) => e.number).filter((n) => n > 0);
+  if (!nums.length) return null;
+  const top = Math.max(...nums);
+  const low = Math.min(...nums);
+  if (offset === 0) {
+    // Part 1 linked to an entry that runs on into the later parts.
+    return !isLast && top > own ? sliceItemId(itemId, 1, own) : null;
+  }
+  // A later part linked to the whole season (numbered from 1), or to its own entry numbered on (13–22).
+  if (top < offset + 1 || !(low <= 1 || Math.abs(low - (offset + 1)) < 0.01)) return null;
+  if (low <= 1 && own && top <= own) return null; // it's this part alone, already numbered from 1
+  return sliceItemId(itemId, offset + 1, own ? offset + own : 99999);
+}
+
+/**
+ * The other way round: AniList has one entry, the source splits it ("Spy x Family" and "Spy x Family Part 2",
+ * or a manhwa as "Season 1" and "Season 2"). When the linked entry stops short of AniList's count, the source is
+ * searched for the entry's next parts and they're joined on, numbered on. Only for finished titles (an airing
+ * one is short because it's still airing), at most once every few days per title and source.
+ */
+const JOIN_TRIED_KEY = 'lumina.joinTried';
+const JOIN_RETRY_MS = 3 * 24 * 3600_000;
+const MAX_JOIN = 8;
+async function joinParts(media: Media, extId: string, itemId: string, audio: Audio, kind: 'anime' | 'manga'): Promise<string | null> {
+  const total = kind === 'manga' ? media.chapters : media.episodes;
+  if (!total || media.status !== 'FINISHED' || isSliced(itemId)) return null;
+  const load = (id: string) => (kind === 'manga' ? sourceChapters(extId, id) : sourceEpisodes(extId, id, audio)).catch(() => [] as { number: number }[]);
+  const have = await load(itemId);
+  const top = Math.max(0, ...have.map((e) => e.number));
+  if (!have.length || top >= total) return null;
+  const tag = `${media.id}:${extId}:${kind === 'anime' ? audio : 'm'}`;
+  let tried: Record<string, number> = {};
+  try {
+    tried = JSON.parse(localStorage.getItem(JOIN_TRIED_KEY) ?? '{}');
+  } catch {
+    /* none */
+  }
+  if (Date.now() - (tried[tag] ?? 0) < JOIN_RETRY_MS) return null;
+  tried[tag] = Date.now();
+  for (const k of Object.keys(tried)) if (Date.now() - tried[k] > JOIN_RETRY_MS) delete tried[k];
+  try {
+    localStorage.setItem(JOIN_TRIED_KEY, JSON.stringify(tried));
+  } catch {
+    /* only saves a search */
+  }
+  // A later AniList season is its own entry: a source "Season 2" belongs there, not joined on here.
+  let seasonsAllowed = kind === 'manga';
+  if (kind === 'anime') {
+    const seasons = await seasonsOf(media.id).catch(() => []);
+    seasonsAllowed = seasons.length <= 1;
+  }
+  const names = [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter((t): t is string => !!t);
+  const pool = new Map<string, ExtSearchItem>();
+  for (const q of searchQueries(media).slice(0, 3)) {
+    for (const r of await searchSource(extId, q).catch(() => [] as ExtSearchItem[])) pool.set(r.id, r);
+  }
+  const base = baseItemId(itemId);
+  const used = new Set([base, ...joinedIds(itemId)]);
+  const dub = (t: string) => /\bdub(bed)?\b/i.test(t);
+  const more: string[] = [];
+  let count = top;
+  for (let n = 2; n <= MAX_JOIN && count < total; n++) {
+    const forms = [`Part ${n}`, `Cour ${n}`, ...(seasonsAllowed ? [`Season ${n}`] : [])];
+    let best: { item: ExtSearchItem; score: number } | null = null;
+    for (const r of pool.values()) {
+      if (used.has(r.id)) continue;
+      const score = Math.max(0, ...names.flatMap((name) => forms.map((f) => titleScore(`${name} ${f}`, r.title))));
+      const fit = score + (kind === 'anime' && dub(r.title) === (audio === 'dub') ? 0.02 : 0);
+      if (score >= 0.85 && (!best || fit > best.score)) best = { item: r, score: fit };
+    }
+    if (!best) break;
+    const list = await load(best.item.id);
+    if (!list.length) break;
+    used.add(best.item.id);
+    more.push(best.item.id);
+    count += list.length;
+  }
+  const already = joinedIds(itemId);
+  if (!more.length || (already.length && more.every((x) => already.includes(x)))) return null;
+  return joinItemId(base, [...already, ...more.filter((x) => !already.includes(x))]);
+}
+
+/**
+ * Makes a link line up with AniList, for any show, any source, episodes and chapters: a part cut out of a
+ * whole season, or a split entry joined into one. Runs whenever a title is opened, so links saved by older
+ * versions are brought up to date too. Returns the item id to use instead, or null when it already fits.
+ */
+export async function fitLink(media: Media, extId: string, itemId: string, audio: Audio, kind: 'anime' | 'manga'): Promise<string | null> {
+  if (kind === 'anime') {
+    const cut = await fitToPart(media, extId, itemId, audio).catch(() => null);
+    if (cut) return cut;
+  }
+  return joinParts(media, extId, itemId, audio, kind).catch(() => null);
 }
 
 // ───────────── Extensions from your repositories ─────────────

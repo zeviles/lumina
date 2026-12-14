@@ -40,10 +40,10 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\Lumina.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Start Lumina"
 
-; An update started from inside Lumina (/UPDATE) shows only the progress page, titled "Updating Lumina", and
-; closes itself when done. It is never fully silent, even when started with /S as Lumina 0.7.6 and older do:
-; a silent update gave no sign that anything was happening, so Lumina got opened again mid-install, that old
-; copy offered the update again and kept its files locked, and the install failed (the "update loop").
+; An update started from inside Lumina (/UPDATE /S) installs silently, with no window: Lumina closes and opens
+; again on the new version a few seconds later. (0.7.6 and older were silent too and hit an "update loop" when
+; Lumina was opened mid-install; Lumina now refuses to start while installing.lock is fresh, so that can't
+; happen.) A locked-files problem still shows its message box, so a stuck install never fails unseen.
 Var IsUpdate
 
 !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfUpdate
@@ -93,7 +93,6 @@ Function .onInit
   ${GetOptions} $R0 "/UPDATE" $R1
   IfErrors not_update
     StrCpy $IsUpdate 1
-    SetSilent normal
   not_update:
   ; Tell Lumina straight away that the installer is running (it waits for this before it closes).
   CreateDirectory "${LOCKDIR}"

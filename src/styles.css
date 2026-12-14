@@ -1315,6 +1315,9 @@ html.window-effect .grain { display: none; }
   border-color: hsl(var(--hue) var(--acc-sat) 70% / 0.7); cursor: default;
 }
 .season-tab.on small { color: rgba(255,255,255,0.8); }
+.season-parts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+.season-parts .pill { cursor: pointer; font-family: inherit; }
+.season-parts .pill.on { background: hsl(var(--hue) var(--acc-sat) 59% / 0.4); border-color: hsl(var(--hue) var(--acc-sat) 70% / 0.7); cursor: default; }
 @media (max-width: 560px) {
   .seasons { padding: 12px; margin-inline: 0; }
   .season-tab { min-width: 96px; padding: 8px 12px; }

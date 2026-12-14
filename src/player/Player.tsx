@@ -596,16 +596,28 @@ export function Player(props: PlayerProps) {
         let netRetries = 0;
         let mediaRetries = 0;
         let frags = 0;
+        /** When the quality was last capped for stalling (0: never), and when the cap was last eased. */
+        let cappedAt = 0;
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
           netRetries = 0;
+          // A cap from stalling isn't for the whole episode: after a few calm minutes, allow one step higher
+          // again (ABR still only climbs if the connection really carries it).
+          if (hls && cappedAt && hls.autoLevelCapping !== -1 && Date.now() - cappedAt > 180_000) {
+            const top = hls.levels.length - 1;
+            hls.autoLevelCapping = hls.autoLevelCapping + 1 >= top ? -1 : hls.autoLevelCapping + 1;
+            cappedAt = hls.autoLevelCapping === -1 ? 0 : Date.now();
+          }
           // Remember this connection's speed for the next episode's starting quality.
           if (++frags % 4 === 0 && hls && hls.bandwidthEstimate > 0) localStorage.setItem('lumina.bw', String(Math.round(hls.bandwidthEstimate)));
         });
         // Stalls that keep coming back: cap the automatic quality one step lower for this episode, so playback
         // stays smooth instead of switching up again and stalling again.
         const stalls: number[] = [];
+        // Buffering right after a jump (yours, or a watch party lining you up) is the jump, not a slow link.
+        let seekAt = 0;
+        const onSeeking = () => void (seekAt = Date.now());
         const onStall = () => {
-          if (!hls || !alive || v.seeking || swapRef.current) return;
+          if (!hls || !alive || v.seeking || v.paused || swapRef.current || Date.now() - seekAt < 6000) return;
           const now = Date.now();
           stalls.push(now);
           while (stalls.length && now - stalls[0] > 90_000) stalls.shift();
@@ -614,10 +626,15 @@ export function Player(props: PlayerProps) {
             hls.autoLevelCapping = cur - 1;
             hls.nextLoadLevel = cur - 1;
             stalls.length = 0;
+            cappedAt = now;
           }
         };
+        v.addEventListener('seeking', onSeeking);
         v.addEventListener('waiting', onStall);
-        stopStallWatch = () => v.removeEventListener('waiting', onStall);
+        stopStallWatch = () => {
+          v.removeEventListener('seeking', onSeeking);
+          v.removeEventListener('waiting', onStall);
+        };
         hls.on(Hls.Events.ERROR, (_e, data) => {
           if (!data.fatal || !alive) return;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
@@ -955,6 +972,12 @@ export function Player(props: PlayerProps) {
           if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= Math.min(el.duration, el.currentTime + 4)) return true;
         }
         return el.readyState >= 4;
+      },
+      stuck: () => {
+        const el = videoRef.current;
+        if (!el || el.paused || el.ended) return false;
+        // Mid-swap or mid-seek counts as stuck; otherwise only when there's nothing left to play.
+        return !!swapRef.current || el.seeking || el.readyState < 3;
       },
       apply: ({ pos, paused, rate }) => {
         const el = videoRef.current;
