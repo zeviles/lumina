@@ -535,11 +535,8 @@ async function firstBytes(url: string, signal: AbortSignal, range: boolean) {
   void reader?.cancel().catch(() => {});
   if (!got?.value?.length) throw new Error('no data');
 }
-/**
- * Checks that a stream answers. `deep` follows an HLS stream down to its first piece of video, so a playlist
- * whose video is gone doesn't pass.
- */
-export async function inspectStream(s: ExtStream, timeoutMs: number, deep = false): Promise<Probe> {
+/** Checks that a stream answers (see measureStream for whether it's fast enough). */
+export async function inspectStream(s: ExtStream, timeoutMs: number): Promise<Probe> {
   const started = performance.now();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
@@ -547,17 +544,9 @@ export async function inspectStream(s: ExtStream, timeoutMs: number, deep = fals
     const url = await playableUrl(s.url, s.headers);
     const out: Probe = { ms: 0, height: 0, langs: [] };
     if (s.type === 'hls') {
-      let text = await readText(url, ctl.signal);
+      const text = await readText(url, ctl.signal);
       out.height = Math.max(0, ...[...text.matchAll(/RESOLUTION=\d+x(\d+)/g)].map((m) => Number(m[1])));
       out.langs = [...text.matchAll(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*/g)].map((m) => (/LANGUAGE="([^"]+)"/.exec(m[0])?.[1] ?? /NAME="([^"]+)"/.exec(m[0])?.[1] ?? '').toLowerCase());
-      if (deep) {
-        let at = url;
-        if (text.includes('#EXT-X-STREAM-INF')) {
-          at = firstUri(text, url);
-          text = await readText(at, ctl.signal);
-        }
-        await firstBytes(firstUri(text, at), ctl.signal, false);
-      }
     } else await firstBytes(url, ctl.signal, true);
     out.ms = performance.now() - started;
     return out;
@@ -567,42 +556,132 @@ export async function inspectStream(s: ExtStream, timeoutMs: number, deep = fals
 }
 const probeStream = (s: ExtStream, timeoutMs: number) => inspectStream(s, timeoutMs).then((p) => p.ms);
 
+/** How fast a stream really delivers video. `speed` 1 = as fast as it plays (so it would keep buffering). */
+export interface Measured extends Probe {
+  speed: number;
+  /** Bytes per second, to tell a slow server from a slow connection. */
+  rate: number;
+}
+/** Enough of one piece of video to tell its speed, without using up a phone's data. */
+const SAMPLE = 900_000;
 /**
- * Puts a stream that answers quickly first. The best few (by audio and quality) are asked at once; the
- * highest-ranked one that answers within a moment of the fastest wins, and ones that don't answer at all move
- * to the back. Hosts that are down no longer cost a long wait before the next mirror is tried.
+ * Downloads part of a piece of the video and compares the speed with what watching it needs. A server that sends
+ * its first bytes and then crawls looks fine to a simple check, but never gets an episode going.
  */
-export async function preferResponsive(sorted: ExtStream[], budgetMs = 3500): Promise<ExtStream[]> {
-  if (sorted.length < 2) return sorted;
-  const head = sorted.slice(0, 4);
-  const results: (number | null | undefined)[] = head.map(() => undefined);
-  await new Promise<void>((resolve) => {
-    let firstAt = 0;
-    let left = head.length;
-    const done = () => resolve();
-    const hard = setTimeout(done, budgetMs);
-    head.forEach((s, i) =>
-      probeStream(s, budgetMs)
-        .then((ms) => {
-          results[i] = ms;
-          // The top choice answered: no need to wait for the others.
-          if (i === 0 || results.slice(0, i).every((r) => r === null)) return (clearTimeout(hard), done());
-          if (!firstAt) {
-            firstAt = performance.now();
-            setTimeout(() => (clearTimeout(hard), done()), 400); // a moment for a better-ranked one to answer too
-          }
-        })
-        .catch(() => (results[i] = null))
-        .finally(() => {
-          if (--left === 0) (clearTimeout(hard), done());
-        }),
-    );
-  });
-  const ok = head.filter((_, i) => typeof results[i] === 'number');
-  const dead = head.filter((_, i) => results[i] === null);
-  const unknown = head.filter((_, i) => results[i] === undefined);
-  if (!ok.length) return sorted; // nothing answered in time: keep the normal order and let the player try
-  return [...ok, ...unknown, ...sorted.slice(4), ...dead];
+export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Measured> {
+  const started = performance.now();
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  try {
+    let at = await playableUrl(s.url, s.headers);
+    let secs = 0;
+    let height = 0;
+    let langs: string[] = [];
+    let bits = 0;
+    if (s.type === 'hls') {
+      let text = await readText(at, ctl.signal);
+      height = Math.max(0, ...[...text.matchAll(/RESOLUTION=\d+x(\d+)/g)].map((m) => Number(m[1])));
+      langs = [...text.matchAll(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*/g)].map((m) => (/LANGUAGE="([^"]+)"/.exec(m[0])?.[1] ?? /NAME="([^"]+)"/.exec(m[0])?.[1] ?? '').toLowerCase());
+      if (text.includes('#EXT-X-STREAM-INF')) {
+        bits = Number(/[:,]BANDWIDTH=(\d+)/.exec(text)?.[1] ?? 0);
+        at = firstUri(text, at);
+        text = await readText(at, ctl.signal);
+      }
+      secs = Number(/#EXTINF:([\d.]+)/.exec(text)?.[1] ?? 0);
+      // Pieces that share one file say nothing about their own size.
+      if (text.includes('#EXT-X-BYTERANGE')) secs = 0;
+      at = firstUri(text, at);
+    }
+    const asked = performance.now();
+    // A range request goes around the read-ahead, so checking a mirror doesn't download the next pieces too.
+    let res = await fetch(at, { signal: ctl.signal, headers: { Range: `bytes=0-${SAMPLE - 1}` } });
+    if (!res.ok && res.status !== 206) res = await fetch(at, { signal: ctl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (/text\/html|application\/json/i.test(res.headers.get('content-type') ?? '')) throw new Error('not a video');
+    const total = Number(/\/(\d+)\s*$/.exec(res.headers.get('content-range') ?? '')?.[1] ?? 0) || (res.status === 200 ? Number(res.headers.get('content-length') ?? 0) : 0);
+    const reader = res.body?.getReader();
+    const first = performance.now();
+    let bytes = 0;
+    try {
+      while (reader && bytes < SAMPLE) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.length;
+      }
+    } catch (e) {
+      // Time's up: what arrived until now tells the speed.
+      if (!bytes) throw e;
+    }
+    void reader?.cancel().catch(() => {});
+    if (!bytes) throw new Error('no data');
+    const now = performance.now();
+    const rate = bytes / Math.max(0.02, (now - first) / 1000);
+    const size = total || bytes;
+    // What a second of video takes: from this piece, else the playlist's own figure, else a usual 1080p.
+    const perSec = secs > 0 && (total || bytes < SAMPLE) ? size / secs : bits ? bits / 8 : 500_000;
+    const whole = (first - asked) / 1000 + (perSec * (secs || 6)) / rate;
+    return { ms: now - started, height, langs, speed: (secs || 6) / Math.max(0.001, whole), rate };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Fast enough to watch without stopping (with some room for a dip). */
+const SMOOTH = 1.3;
+export interface Ranked {
+  /** Best first: smooth ones by quality, then the slow ones by speed, then those that failed. */
+  streams: ExtStream[];
+  /** Streams that gave video at all. */
+  played: number;
+  /** The first one is fast enough to watch. */
+  smooth: boolean;
+  quality: number;
+  ms: number;
+}
+/**
+ * Orders an episode's streams by how well they'll really play. The best few are measured at once; the top quality
+ * wins as long as its server keeps up, and a slow server goes behind a lower quality that plays without stopping.
+ */
+export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise<Ranked> {
+  const q = (s: ExtStream, m?: Measured | null) => qualityNum(s.quality) || m?.height || 0;
+  const got = new Map<ExtStream, Measured | null>();
+  const GROUP = 4;
+  for (let from = 0; from < Math.min(sorted.length, 12); from += GROUP) {
+    const group = sorted.slice(from, from + GROUP);
+    await new Promise<void>((resolve) => {
+      let left = group.length;
+      let grace: ReturnType<typeof setTimeout> | undefined;
+      for (const s of group) {
+        void measureStream(s, budgetMs)
+          .then((m) => {
+            got.set(s, m);
+            // A smooth one of the best quality here: a moment for an equal, quicker one, then go.
+            if (m.speed >= SMOOTH && q(s, m) >= Math.max(...group.map((x) => q(x)))) grace ??= setTimeout(resolve, 350);
+          })
+          .catch(() => got.set(s, null))
+          .finally(() => --left === 0 && resolve());
+      }
+    });
+    if ([...got.values()].some((m) => m && m.speed >= SMOOTH)) break;
+  }
+  const ok = sorted.filter((s) => got.get(s));
+  const m = (s: ExtStream) => got.get(s)!;
+  let smooth = ok.filter((s) => m(s).speed >= SMOOTH);
+  if (!smooth.length && ok.length > 1) {
+    // All slow at the same pace: they were sharing your connection, not slow themselves. Count it as theirs alone.
+    const rates = ok.map((s) => m(s).rate);
+    if (Math.max(...rates) < Math.min(...rates) * 3) smooth = ok.filter((s) => m(s).speed * ok.length * 0.8 >= SMOOTH);
+  }
+  // Equal quality: the clearly faster server first, else the order they came in.
+  const tier = (s: ExtStream) => (m(s).speed >= 4 ? 2 : m(s).speed >= 2 ? 1 : 0);
+  smooth.sort((a, b) => q(b, m(b)) - q(a, m(a)) || tier(b) - tier(a));
+  const slow = ok.filter((s) => !smooth.includes(s)).sort((a, b) => m(b).speed - m(a).speed);
+  const unknown = sorted.filter((s) => !got.has(s));
+  const dead = sorted.filter((s) => got.get(s) === null);
+  const streams = [...smooth, ...unknown, ...slow, ...dead];
+  const top = smooth[0] ?? slow[0];
+  if (!smooth.length && slow.length) streams.sort((a, b) => Number(b === top) - Number(a === top));
+  return { streams, played: ok.length, smooth: !!smooth.length, quality: top ? q(top, m(top)) : 0, ms: top ? m(top).ms : 0 };
 }
 
 // The mirror (video server) that last played for a show on a source, per device: tried first next time, so an

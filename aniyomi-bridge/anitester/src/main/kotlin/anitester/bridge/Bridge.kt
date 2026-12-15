@@ -507,7 +507,16 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
                 while (!all.isCompleted && missing()) kotlinx.coroutines.delay(100)
             }
         }
-        if (!all.isCompleted) kotlinx.coroutines.withTimeoutOrNull(3_000) { all.await() }
+        // Only one server so far: a little longer, so there's another to fall back on if it turns out slow.
+        if (!all.isCompleted) {
+            kotlinx.coroutines.withTimeoutOrNull(3_000) { all.await() }
+            fun servers() = (0 until hosters.size).count { i ->
+                got.get(i).orEmpty().any { v -> audioOf(v).let { a -> a == null || a == "dual" || want.isEmpty() || a == want } }
+            }
+            if (!all.isCompleted && servers() < 2) kotlinx.coroutines.withTimeoutOrNull(5_000) {
+                while (!all.isCompleted && servers() < 2) kotlinx.coroutines.delay(100)
+            }
+        }
         jobs.forEach { it.cancel() }
         all.cancel()
         soFar()

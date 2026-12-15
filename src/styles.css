@@ -1846,3 +1846,8 @@ html.window-effect .bg-shader { opacity: 0.35; }
   .app .sidebar.sidebar { background: color-mix(in srgb, #100d1a 88%, transparent) !important; }
   .inline-form.device-name { flex-direction: row; }
 }
+
+/* Accent buttons stay readable with a pale or grey accent, and over the video they don't depend on it at all. */
+.btn.primary { text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45); }
+.stall-hint .btn.primary, .stall-hint .btn.primary:not(:disabled):hover { background: #fff; color: #14121c; text-shadow: none; box-shadow: none; filter: none; }
+.stall-hint .btn.primary::after { display: none; }

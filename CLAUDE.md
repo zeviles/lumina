@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (0.9.7 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (0.9.8 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -27,6 +27,7 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 
 ## Playback
 - `src/lib/autoSource.ts` asks every installed source at once, checks that the video really plays and takes the best quality; Manual (`manualSource`) keeps the user's pick.
+- **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.
 - **Audio lock**: `src/lib/audio.ts` labels streams. When Dub is selected nothing may fall back to Sub on its own (or the other way round); the player says there is no Dub and offers the switch.
 - Extensions marked 18+ by their repository can be ordinary sites (AnimeKai): don't treat `nsfw` as "adult only".
 - Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick.

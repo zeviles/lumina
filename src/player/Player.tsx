@@ -3,10 +3,10 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, rankStreams, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
-import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
+import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
 import { splitAudio } from '../lib/audio';
 import { useActiveArt } from '../lib/backdrop';
 import { seasonsOf, type Season } from '../lib/seasons';
@@ -495,6 +495,7 @@ export function Player(props: PlayerProps) {
       skipLen.current = 0;
     }
     const id = ++searchId.current;
+    hopping.current = false;
     switchingRef.current = false;
     if (props.kind !== 'online') return;
     let alive = true;
@@ -517,10 +518,20 @@ export function Player(props: PlayerProps) {
         }
         const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(usable, audio)) : sortStreams(usable, audio);
         const checked = checkedStreams(props.extId, ep!.id, audio);
-        // Start on a mirror that actually answers (all of the best ones are asked at once).
-        if (!checked && sorted.length > 1) setPhase('mirror');
-        const ranked = checked ?? (await preferResponsive(sorted).catch(() => sorted));
+        // Start on a mirror that is fast enough to watch (the best ones are measured at once).
+        if (!checked) setPhase('mirror');
+        const rank = checked ? null : await rankStreams(sorted).catch(() => null);
         if (!alive) return;
+        const ranked = checked ?? rank?.streams ?? sorted;
+        const me = `${props.extId}|${ep!.id}`;
+        if (rank && !rank.smooth && refetched.current !== me && navigator.onLine) {
+          // Nothing here plays well. The list may be old, or missing servers that answered late: ask once more.
+          refetched.current = me;
+          forgetStreams(props.extId, ep!.id);
+          setFreshTry((n) => n + 1);
+          return;
+        }
+        if (rank && !rank.played && navigator.onLine) throw new Error("This source's video servers aren't answering.");
         setStreams(ranked);
         setStreamIdx(0);
       })
@@ -578,7 +589,11 @@ export function Player(props: PlayerProps) {
       }
       // None of your sources: the extensions in your repositories that you haven't installed.
       setPhase('repos');
-      const repo = await findInRepos(media, 'anime', current, 12, async (ext) => !!(await tryOn(media, ext, epNumber, audio))).catch(() => null);
+      // At most half a minute: after that it's better to say so than to keep you waiting.
+      let timeUp = false;
+      const search = findInRepos(media, 'anime', () => current() && !timeUp, 12, async (ext) => !!(await tryOn(media, ext, epNumber, audio))).catch(() => null);
+      const repo = await Promise.race([search, new Promise<null>((r) => setTimeout(() => ((timeUp = true), r(null)), 30_000))]);
+      if (timeUp) void search.then((late) => late && dropTrial(late.meta.id));
       if (!current()) {
         if (repo) void dropTrial(repo.meta.id);
         return true;
@@ -588,7 +603,9 @@ export function Player(props: PlayerProps) {
       setError(
         repo
           ? `None of your sources has the ${AUDIO} of this episode right now, but ${repo.meta.name}${repo.meta.repoName ? ` (from ${repo.meta.repoName})` : ''} does.`
-          : `${reason ? reason + ' ' : ''}No ${AUDIO} of this episode on any of your sources or repositories right now.`,
+          : noAudio
+            ? `${reason ? reason + ' ' : ''}No ${AUDIO} of this episode on any of your sources or repositories right now.`
+            : `${reason ? reason + ' ' : ''}No other source can play the ${AUDIO} of this episode right now. Try again in a moment.`,
       );
       setLoading(false);
       return false;
@@ -661,14 +678,33 @@ export function Player(props: PlayerProps) {
   const switchRef = useRef(switchSource);
   switchRef.current = switchSource;
 
+  const hopping = useRef(false);
+  const failoverRef = useRef<(reason: string) => void>(() => {});
   /** A stream failed: move on to the next one (keeping the position); after the last, try another source. */
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
     logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
     if (list && idx < list.length - 1) {
+      if (hopping.current) return;
+      hopping.current = true;
       beginSwap();
-      toast(`Stream ${idx + 1} didn't work, trying the next one…`);
-      setStreamIdx(idx + 1);
+      setLoading(true);
+      setPhase('mirror');
+      const id = searchId.current;
+      // The others are measured again, all at once: the next one tried is one that works right now.
+      void rankStreams(list.slice(idx + 1), 5000)
+        .catch(() => null)
+        .then((r) => {
+          hopping.current = false;
+          if (id !== searchId.current || streamsRef.current.list !== list || streamsRef.current.idx !== idx) return;
+          if (r && !r.played && navigator.onLine) {
+            streamsRef.current = { list, idx: list.length - 1 };
+            return failoverRef.current(reason);
+          }
+          toast('That server is too slow or down. Switched to another one, same spot.');
+          setStreams([...list.slice(0, idx + 1), ...(r?.streams ?? list.slice(idx + 1))]);
+          setStreamIdx(idx + 1);
+        });
     } else if (nowRef.current && refetched.current !== `${nowRef.current.extId}|${nowRef.current.epId}`) {
       // Every link failed: they may just have expired (lists are kept for a few hours). Ask the source once
       // more for fresh ones before looking on other sources.
@@ -688,6 +724,8 @@ export function Player(props: PlayerProps) {
       });
     }
   }, []);
+
+  failoverRef.current = failover;
 
   // 2) Attach the source to the <video>.
   const stream = streams?.[streamIdx];
@@ -1005,16 +1043,60 @@ export function Player(props: PlayerProps) {
       return;
     }
     const t = setTimeout(() => setStalled(true), 12_000);
-    // Nothing at all after 15 s: this stream won't start, so try the next one without waiting for a click.
-    const giveUp = duration
-      ? undefined
-      : window.setTimeout(() => {
-          const { list, idx } = streamsRef.current;
-          if (list && idx < list.length - 1) failover('');
-        }, 15_000);
-    return () => (clearTimeout(t), clearTimeout(giveUp));
+    return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, sourceKey]);
+
+  // Watches whether the video really moves. A mirror that doesn't start, or keeps stopping, is left for the next
+  // one at the same spot (the last one: fresh links, then your other sources), so nothing loads forever.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !sourceKey || !online) return;
+    let started = false;
+    let still = 0;
+    let counted = false;
+    let lastT = -1;
+    let lastBuf = -1;
+    let jumped = 0;
+    const stops: number[] = [];
+    const onSeek = () => void (jumped = Date.now());
+    v.addEventListener('seeking', onSeek);
+    const timer = setInterval(() => {
+      const t = v.currentTime;
+      const buf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
+      if (t !== lastT && v.readyState >= 3) started = true;
+      const idle = !navigator.onLine || (started && v.paused) || v.ended || v.readyState >= 3 || !!v.error;
+      if (idle || (t !== lastT && started)) {
+        still = 0;
+        counted = false;
+        lastT = t;
+        lastBuf = buf;
+        return;
+      }
+      // Data still coming in counts half: slow, but alive.
+      still += buf !== lastBuf ? 0.5 : 1;
+      lastT = t;
+      lastBuf = buf;
+      const { list, idx } = streamsRef.current;
+      const last = !list || idx >= list.length - 1;
+      const now = Date.now();
+      if (started && !counted && still >= 2 && now - jumped > 8000) {
+        counted = true;
+        stops.push(now);
+        while (now - stops[0] > 90_000) stops.shift();
+      }
+      const limit = !started ? (last ? 30 : 14) : last ? 30 : 10;
+      if (still >= limit || (!last && stops.length >= 3)) {
+        clearInterval(timer);
+        failover(started ? 'This stream kept stopping.' : 'This stream did not start.');
+      }
+    }, 1000);
+    return () => {
+      clearInterval(timer);
+      v.removeEventListener('seeking', onSeek);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey, freshTry]);
 
   // Sleep timer: pause when the time is up.
   useEffect(() => {
@@ -1152,7 +1234,7 @@ export function Player(props: PlayerProps) {
     // Resolve the next episode's streams ahead of time.
     if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {
       prefetched.current = true;
-      void sourceStreams(props.extId, props.episodes[nextIndex].id, audio).catch(() => {});
+      void prepareEpisode(props.extId, props.episodes[nextIndex], audio).catch(() => {});
     }
     if (!syncedRef.current && v.duration > 0 && v.currentTime / v.duration >= s.settings.syncThreshold) markWatched();
   };
@@ -1601,8 +1683,8 @@ export function Player(props: PlayerProps) {
         <div className="player-center">
           <div className="player-loading">
             <Spinner size={46} />
-            <div className="loading-phase" key={duration ? 'buf' : phase}>
-              {duration
+            <div className="loading-phase" key={duration && phase === 'connecting' ? 'buf' : phase}>
+              {duration && phase === 'connecting'
                 ? 'Buffering…'
                 : phase === 'switch'
                   ? 'Finding this episode on another source…'
@@ -1618,10 +1700,10 @@ export function Player(props: PlayerProps) {
                       ? `Connecting to mirror ${streamIdx + 1} of ${streams.length}…`
                       : 'Connecting…'}
             </div>
-            {stalled && (
+            {stalled && phase === 'connecting' && (
               <div className="stall-hint glass strong">
                 <span>{duration ? 'Still buffering: this source is slow right now.' : 'This source is taking a while to start.'}</span>
-                {streams && streamIdx < streams.length - 1 && (
+                {streams && (
                   <button className="btn sm primary" onClick={() => failover('')}>
                     Try another stream
                   </button>

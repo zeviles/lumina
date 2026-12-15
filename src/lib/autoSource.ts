@@ -1,7 +1,7 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions } from './extensions';
+import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { findSeasonSlice } from './sourceFinder';
 import { getState, setState } from '../state';
@@ -18,6 +18,8 @@ export interface FoundSource {
   /** Best checked height (0 = the source doesn't say). */
   quality: number;
   ms: number;
+  /** Fast enough to watch without stopping. */
+  smooth: boolean;
 }
 /** The checked order of an episode's streams, so the player starts on the one that was just seen playing. */
 const checkedOrder = new Map<string, { at: number; streams: ExtStream[] }>();
@@ -25,6 +27,18 @@ const checkedKey = (extId: string, epId: string, audio: Audio) => `${extId}|${ep
 export function checkedStreams(extId: string, epId: string, audio: Audio): ExtStream[] | null {
   const c = checkedOrder.get(checkedKey(extId, epId, audio));
   return c && Date.now() - c.at < 10 * 60_000 ? c.streams : null;
+}
+function keepChecked(extId: string, epId: string, audio: Audio, streams: ExtStream[]) {
+  checkedOrder.set(checkedKey(extId, epId, audio), { at: Date.now(), streams });
+  if (checkedOrder.size > 60) checkedOrder.delete(checkedOrder.keys().next().value!);
+}
+/** Gets the next episode ready: its links and the mirror that plays best, so it starts right away. */
+export async function prepareEpisode(extId: string, ep: ExtEpisode, audio: Audio) {
+  const list = await sourceStreams(extId, ep.id, audio);
+  const { ok } = splitAudio(list, audio, [ep.title], ep.audio);
+  if (!ok.length || checkedStreams(extId, ep.id, audio)) return;
+  const r = await rankStreams([...ok].sort(compareStreams(audio)));
+  if (r.smooth) keepChecked(extId, ep.id, audio, r.streams);
 }
 export const dropChecked = (extId: string, epId: string) => (['sub', 'dub'] as Audio[]).forEach((a) => checkedOrder.delete(checkedKey(extId, epId, a)));
 
@@ -61,21 +75,10 @@ export async function candidatesOn(extId: string, media: Media, audio: Audio): P
   return (audio === 'dub' ? [dubbed, plain] : [plain]).filter((x): x is ExtSearchItem => !!x);
 }
 
-const VERIFY_MS = 6000;
-/** Opens the best few streams at once and puts those that really play first. Null when none does. */
-async function verify(streams: ExtStream[], audio: Audio): Promise<{ streams: ExtStream[]; quality: number; ms: number } | null> {
-  const sorted = [...streams].sort(compareStreams(audio));
-  for (let from = 0; from < Math.min(sorted.length, 9); from += 3) {
-    const group = sorted.slice(from, from + 3);
-    const got = await Promise.all(group.map((s) => inspectStream(s, VERIFY_MS, true).then((p) => ({ s, p, q: qualityNum(s.quality) || p.height }), () => null)));
-    const ok = got.filter((x): x is NonNullable<typeof x> => !!x).sort((a, b) => b.q - a.q || a.p.ms - b.p.ms);
-    if (ok.length) {
-      const played = ok.map((x) => x.s);
-      const failed = sorted.slice(0, from + 3).filter((s) => !played.includes(s));
-      return { streams: [...played, ...sorted.slice(from + 3), ...failed], quality: ok[0].q, ms: ok[0].p.ms };
-    }
-  }
-  return null;
+/** Measures the best streams and puts those that play smoothly first. Null when none plays. */
+async function verify(streams: ExtStream[], audio: Audio): Promise<{ streams: ExtStream[]; quality: number; ms: number; smooth: boolean } | null> {
+  const r = await rankStreams([...streams].sort(compareStreams(audio)));
+  return r.played ? r : null;
 }
 
 /** This episode on one source, checked. `unlabelled` gets a version that doesn't say its audio (Dub only). */
@@ -107,10 +110,9 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
       if (!use.length) continue;
       const good = await verify(use, audio);
       if (!good) continue;
-      const found = { extId: ext.id, itemId, title, episodes, index: i, ...good };
+      const found = { extId: ext.id, itemId, title, episodes, index: i, streams: good.streams, quality: good.quality, ms: good.ms, smooth: good.smooth };
       if (ok.length) {
-        checkedOrder.set(checkedKey(ext.id, e.id, audio), { at: Date.now(), streams: good.streams });
-        if (checkedOrder.size > 60) checkedOrder.delete(checkedOrder.keys().next().value!);
+        keepChecked(ext.id, e.id, audio, good.streams);
         return found;
       }
       unlabelled?.(found);
@@ -142,25 +144,29 @@ const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<nu
 export async function findBestSource(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
   let spare: FoundSource | null = null;
   const alive = opt.alive ?? (() => true);
-  const wave = (list: ExtMeta[]) =>
+  const wave = (list: ExtMeta[], perSource: number) =>
     new Promise<FoundSource | null>((resolve) => {
       const found: FoundSource[] = [];
       let left = list.length;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let slowTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = () => {
         clearTimeout(timer);
-        resolve(found.sort((a, b) => b.quality - a.quality || a.ms - b.ms)[0] ?? null);
+        clearTimeout(slowTimer);
+        resolve(found.sort((a, b) => Number(b.smooth) - Number(a.smooth) || b.quality - a.quality || a.ms - b.ms)[0] ?? null);
       };
       if (!left) return finish();
       for (const ext of list) {
-        void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f)), PER_SOURCE_MS)
+        void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f)), perSource)
           .catch(() => null)
           .then((r) => {
             left--;
             if (r) {
               found.push(r);
-              if (r.quality >= 1080) return finish();
-              timer ??= setTimeout(finish, BETTER_MS);
+              if (r.quality >= 1080 && r.smooth) return finish();
+              // One that's too slow to watch leaves the others more time.
+              if (r.smooth) timer ??= setTimeout(finish, BETTER_MS);
+              else slowTimer ??= setTimeout(finish, BETTER_MS * 5);
             }
             if (!left || !alive()) finish();
           });
@@ -169,8 +175,8 @@ export async function findBestSource(media: Media, epNumber: number, audio: Audi
   const all = videoSources(media);
   const keep = (e: ExtMeta) => !opt.skip?.includes(e.id);
   const waves = opt.only ? [opt.only] : [all.first.filter(keep), all.rest.filter(keep)];
-  for (const w of waves) {
-    const best = await wave(w);
+  for (const [i, w] of waves.entries()) {
+    const best = await wave(w, i ? PER_SOURCE_MS / 2 : PER_SOURCE_MS);
     if (best || !alive()) return { best, unlabelled: spare };
   }
   return { best: null, unlabelled: spare };
