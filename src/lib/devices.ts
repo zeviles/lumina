@@ -19,10 +19,11 @@
 // devices. The group key itself is sent under an ECDH key agreement, so even someone who recorded the pairing
 // and later guessed the code could not read it.
 import { useSyncExternalStore } from 'react';
-import { DEVICE_SETTINGS, defaultSettings, getState, setState, subscribeState, withoutStamps, type AppState, type Settings } from '../state';
+import { asFlags, DEVICE_SETTINGS, defaultSettings, flatExtSettings, getState, isSecretSetting, setState, subscribeState, withoutStamps, type AppState, type Settings } from '../state';
 import type { ExtMeta } from '../types';
 import { Relay, wrap } from './relay';
 import { availableMap, refreshRepos } from './repos';
+import { beforeClose } from './closing';
 import { toast } from './toast';
 import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressMerge';
 
@@ -227,7 +228,7 @@ setInterval(() => {
 }, 10_000);
 
 // ───── what is synced ─────
-const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'watchLocal', 'mappings', 'preferredSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
+const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'watchLocal', 'mappings', 'preferredSource', 'manualSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
 type Full = Partial<Pick<AppState, (typeof FULL_KEYS)[number]>> & { settings?: Partial<Settings>; stamps?: Record<string, number> };
 /** Settings shared with your other devices (Sub / Dub, player, reader, look…). Device-only ones stay. */
 function sharedSettings(): Partial<Settings> {
@@ -247,13 +248,20 @@ function fullPayload(): Full {
   out.installed = Object.fromEntries(Object.entries(s.installed).map(([id, e]) => [id, { ...e, script: undefined }]));
   // Passwords and tokens in extension settings stay on the device.
   out.extSettings = Object.fromEntries(
-    Object.entries(s.extSettings).map(([id, v]) => [id, Object.fromEntries(Object.entries(v).filter(([k]) => !/pass|token|secret|cookie|key/i.test(k)))]),
+    Object.entries(s.extSettings).map(([id, v]) => [id, Object.fromEntries(Object.entries(v).filter(([k]) => !isSecretSetting(k)))]),
   );
   return out;
 }
+/** Only the switches and choices (small enough for one message), for devices that are on right now. */
+const SWITCH_KEYS = ['settings', 'manualSource', 'disabledExts', 'extSettings', 'readerSeries'] as const;
+function switchPayload(): Full {
+  const { settings, manualSource, disabledExts, extSettings, readerSeries, stamps } = fullPayload();
+  const only = Object.fromEntries(Object.entries(stamps ?? {}).filter(([k]) => /^[sardx]:/.test(k)));
+  return { settings, manualSource, disabledExts, extSettings, readerSeries, stamps: only };
+}
 const bigSig = () => {
   const s = getState();
-  const all = JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings, s.readerSeries, sharedSettings()]);
+  const all = JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.manualSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings, s.readerSeries, sharedSettings()]);
   return all.length + ':' + hashStr(all);
 };
 function hashStr(s: string) {
@@ -331,11 +339,43 @@ export async function absorbFull(f: Full) {
   withoutStamps(() => {
     if (f.mappings) set('mappings', take(s.mappings, f.mappings, 'm:'));
     if (f.preferredSource) set('preferredSource', take(s.preferredSource, f.preferredSource, 'p:'));
+    // Auto / Manual per title, reading modes, extensions turned off and their settings: the newest change wins,
+    // and so does undoing one (a key that is gone on the other device).
+    const follow = <T,>(cur: Record<string, T>, incoming: Record<string, T> | undefined, prefix: string) => {
+      if (!incoming || typeof incoming !== 'object') return cur;
+      const out: Record<string, T> = { ...cur };
+      for (const [k, v] of Object.entries(incoming)) if (!(k in cur) && !mine[prefix + k] && v !== undefined) out[k] = v;
+      for (const [sk, at] of Object.entries(theirs)) {
+        if (!sk.startsWith(prefix) || !newer(sk)) continue;
+        const k = sk.slice(prefix.length);
+        if (incoming[k] !== undefined) out[k] = incoming[k];
+        else delete out[k];
+        stamps[sk] = at;
+      }
+      return out;
+    };
+    if (f.manualSource) set('manualSource', follow(s.manualSource, f.manualSource, 'a:'));
+    if (f.readerSeries) set('readerSeries', follow(s.readerSeries, f.readerSeries, 'r:'));
+    if (Array.isArray(f.disabledExts)) set('disabledExts', Object.keys(follow(asFlags(s.disabledExts), asFlags(f.disabledExts), 'd:')));
+    if (f.extSettings && typeof f.extSettings === 'object') {
+      const flat = follow(flatExtSettings(s.extSettings), flatExtSettings(f.extSettings), 'x:');
+      // Passwords and tokens stay as they are here.
+      const es: AppState['extSettings'] = {};
+      for (const [id, v] of Object.entries(s.extSettings)) es[id] = Object.fromEntries(Object.entries(v).filter(([k]) => isSecretSetting(k)));
+      for (const [k, v] of Object.entries(flat)) {
+        const cut = k.indexOf('\n');
+        (es[k.slice(0, cut)] ??= {})[k.slice(cut + 1)] = v;
+      }
+      set('extSettings', es);
+    }
     if (f.settings) {
       const next = { ...s.settings };
+      // 18+ turned on elsewhere doesn't get around a PIN set here: that device has to know the same PIN.
+      const pinOk = !s.settings.pinHash || f.settings.pinHash === s.settings.pinHash || newer('s:pinHash');
       for (const [k, v] of Object.entries(f.settings)) {
         const d = (defaultSettings as any)[k];
         if ((DEVICE_SETTINGS as string[]).includes(k) || v === undefined || (d !== undefined && typeof v !== typeof d)) continue;
+        if (k === 'showAdult' && v && !pinOk) continue;
         if (newer('s:' + k)) {
           (next as any)[k] = v;
           stamps['s:' + k] = theirs['s:' + k];
@@ -343,15 +383,9 @@ export async function absorbFull(f: Full) {
       }
       set('settings', next);
     }
-    if (f.readerSeries && typeof f.readerSeries === 'object') set('readerSeries', { ...f.readerSeries, ...s.readerSeries });
     set('syncStamps', stamps);
   });
   if (f.repos) set('repos', union(s.repos, f.repos));
-  if (f.extSettings) {
-    const es = { ...s.extSettings };
-    for (const [id, v] of Object.entries(f.extSettings)) es[id] = { ...v, ...(es[id] ?? {}) };
-    set('extSettings', es);
-  }
   // Extensions this device is missing: install them from the repositories.
   const missing = Object.values(f.installed ?? {}).filter((e: any) => e?.id && !getState().installed[e.id]) as ExtMeta[];
   if (missing.length) {
@@ -510,6 +544,16 @@ async function handleGroup(raw: any) {
       if (typeof m.n === 'number') confirm({ n: m.n, sig: m.sig });
       setProblem('');
       return;
+    case 'set': {
+      // A switch was flipped on another device: follow at once.
+      const before = getState().settings.incognito;
+      await absorbFull(m.data ?? {});
+      const after = getState().settings.incognito;
+      if (before !== after) toast(after ? `Incognito is on (from ${m.name})` : `Incognito is off (from ${m.name})`);
+      markSynced(m.from);
+      setProblem('');
+      return;
+    }
     case 'up':
       absorbProgress(m.p ?? {});
       markSynced(m.from);
@@ -1116,16 +1160,27 @@ async function begin(announce: boolean, reuse: Relay | null = null) {
 const SYNCED = ['watch', 'readPos', 'readLocal', 'watchLocal', 'history', 'settings', ...FULL_KEYS] as const;
 let unwatch: (() => void) | null = null;
 let soon: number | undefined;
+let switchSoon: number | undefined;
 let firstChange = 0;
 /** Sends changes within a couple of seconds of them happening, instead of waiting for the next heartbeat. */
 function watchChanges() {
   unwatch?.();
   let last = SYNCED.map((k) => getState()[k]);
+  let lastSwitch: unknown[] = SWITCH_KEYS.map((k) => getState()[k]);
+  let stampedHere = getState().syncStamps;
   unwatch = subscribeState(() => {
     const now = SYNCED.map((k) => getState()[k]);
     if (now.every((v, i) => v === last[i])) return;
     last = now;
     if (!gKey || !st().on) return;
+    // A setting changed here: it goes out right away on its own, ahead of the full library.
+    const sw = SWITCH_KEYS.map((k) => getState()[k]);
+    if (stampedHere !== getState().syncStamps && sw.some((v, i) => v !== lastSwitch[i])) {
+      clearTimeout(switchSoon);
+      switchSoon = window.setTimeout(() => void sendGroup({ t: 'set', data: switchPayload() }), 120);
+    }
+    lastSwitch = sw;
+    stampedHere = getState().syncStamps;
     if (!firstChange) firstChange = Date.now();
     clearTimeout(soon);
     // Wait for a quiet moment (progress saves come in bursts), but never longer than 2 s after the first change.
@@ -1143,6 +1198,7 @@ function stop(keepRelay = false) {
   unwatch?.();
   unwatch = null;
   clearTimeout(soon);
+  clearTimeout(switchSoon);
   clearTimeout(snapTimer);
   snapDue = 0;
   if (keepRelay) relay?.unlistenAll();
@@ -1193,7 +1249,7 @@ export function startDevices(): () => void {
   // Closing the app: send the last changes.
   const onLeave = () => (void tickNow(), void pushSnapshot());
   // Desktop: the window waits a moment for this before it closes.
-  const offClosing = window.lumina.onClosing?.(async () => {
+  const offClosing = beforeClose(async () => {
     if (!gKey || !Object.keys(st().peers).length) return;
     await relay?.whenReady(2500, 4);
     await Promise.all([tickNow(), pushSnapshot()]);
@@ -1204,7 +1260,7 @@ export function startDevices(): () => void {
   window.addEventListener('pagehide', onLeave);
   return () => {
     running = false;
-    offClosing?.();
+    offClosing();
     document.removeEventListener('visibilitychange', onVis);
     window.removeEventListener('online', onOnline);
     window.removeEventListener('pagehide', onLeave);

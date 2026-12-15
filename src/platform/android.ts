@@ -407,8 +407,21 @@ async function setInstalled(next: Record<string, ExtMeta>) {
 }
 
 // ───────────── Install ─────────────
+/** At start-up an answer from Android can get lost (the page was replaced mid-call): ask again, don't wait forever. */
+function sure<T>(ask: () => Promise<T>): Promise<T> {
+  return new Promise((res, rej) => {
+    let left = 8;
+    const go = () => {
+      ask().then((v) => (clearInterval(t), res(v)), (e) => (clearInterval(t), rej(e)));
+      if (--left <= 0) clearInterval(t);
+    };
+    const t = setInterval(go, 2000);
+    go();
+  });
+}
+
 export async function installAndroidBridge() {
-  const { port } = await Native.startServer();
+  const { port } = await sure(() => Native.startServer());
   const base = `http://127.0.0.1:${port}`;
   document.documentElement.classList.add('touch-device');
 
@@ -428,7 +441,7 @@ export async function installAndroidBridge() {
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
     immersive: (on) => void Native.setImmersive({ on }).catch(() => {}),
     store: {
-      getAll,
+      getAll: () => sure(getAll),
       set: async (key, value) => {
         if (key === 'auth') {
           await Native.secureSet({ key: 'auth', value: value ? JSON.stringify(value) : '' });

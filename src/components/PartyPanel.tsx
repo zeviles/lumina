@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
+import { endParty, getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
 import { updateSettings, useAppState } from '../state';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
@@ -115,6 +115,11 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
 
       {p.status === 'live' && (
         <>
+          {p.lost && (
+            <div className="party-lost" role="status">
+              <Spinner size={15} /> {p.role === 'host' ? "You're offline. Waiting for your connection…" : 'Connection lost. Getting you back in…'}
+            </div>
+          )}
           {p.role === 'host' && (
             <div className="party-invite">
               <code className="party-code" title="Tell your friends this code">{p.code}</code>
@@ -125,12 +130,13 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
           )}
           <div className="party-members">
             {p.members.map((m) => (
-              <div key={m.id} className="party-member">
+              <div key={m.seat ?? m.id} className={cx('party-member', m.away && 'away')}>
                 {m.avatar ? <img src={m.avatar} alt="" referrerPolicy="no-referrer" /> : <span className="party-ava">{m.name.slice(0, 1).toUpperCase()}</span>}
                 <span className="party-name">
                   {m.name}
                   {m.id === p.myId ? ' (you)' : ''}
                 </span>
+                {m.away && <span className="muted small">reconnecting…</span>}
                 {m.host && <span className="tag">Host</span>}
                 {p.role === 'host' && !m.host && (
                   <button className="icon-btn" title={`Remove ${m.name}`} onClick={() => kickMember(m.id)}>
@@ -175,9 +181,16 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
               </button>
             )}
             <div className="spacer" />
-            <button className="btn sm ghost danger" onClick={() => leaveParty()}>
-              {p.role === 'host' ? 'End party' : 'Leave'}
-            </button>
+            {(p.role !== 'host' || p.members.some((m) => !m.host && !m.away)) && (
+              <button className="btn sm ghost" onClick={() => void leaveParty()} title={p.role === 'host' ? 'The next person leads the party' : undefined}>
+                Leave party
+              </button>
+            )}
+            {p.role === 'host' && (
+              <button className="btn sm ghost danger" onClick={() => void endParty()} title="Ends it for everyone">
+                End party
+              </button>
+            )}
           </div>
         </>
       )}

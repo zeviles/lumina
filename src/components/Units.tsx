@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
 import { cacheKeys, peekSaved, playableUrl, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
+import { prepareEpisode } from '../lib/autoSource';
 import { downloadChapter, downloadEpisode, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
@@ -138,7 +139,9 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
   useEffect(() => {
     if (!episodes?.length) return;
     const next = episodes.find((e) => e.number > t.progress) ?? episodes[0];
-    const timer = setTimeout(() => void sourceStreams(t.extId, next.id, audio).catch(() => {}), 100);
+    // Its links, and (not on mobile data) which of its servers plays best right now.
+    const thrifty = (navigator as any).connection?.saveData || (navigator as any).connection?.type === 'cellular';
+    const timer = setTimeout(() => void (thrifty ? sourceStreams(t.extId, next.id, audio) : prepareEpisode(t.extId, next, audio)).catch(() => {}), 100);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodes, t.extId, audio]);

@@ -19,6 +19,7 @@ final class MediaServer {
     private ServerSocket server;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Map<String, Map<String, String>> headerSets = new ConcurrentHashMap<>();
+    private final SegAhead ahead = new SegAhead(headerSets);
     int port;
 
     MediaServer(File dlRoot) {
@@ -165,6 +166,20 @@ final class MediaServer {
             return;
         }
         Map<String, String> headers = headerSets.get(key == null ? "0" : key);
+        boolean whole = !head && req.get("range") == null;
+        String ck = (key == null ? "0" : key) + " " + target;
+        if (whole) {
+            SegAhead.Seg seg = ahead.take(ck);
+            if (seg != null) {
+                ahead.after(ck);
+                Map<String, String> h = cors();
+                h.put("Content-Type", seg.type);
+                h.put("Content-Length", String.valueOf(seg.body.length));
+                writeHead(out, 200, h);
+                out.write(seg.body);
+                return;
+            }
+        }
         HttpURLConnection c;
         try {
             c = open(target, headers, req.get("range"));
@@ -180,6 +195,7 @@ final class MediaServer {
         if (playlist && code < 400 && body != null) {
             String text = readAll(body);
             final String k = key == null ? "0" : key;
+            ahead.note(text, c.getURL().toString(), k);
             String rewritten = Hls.rewrite(text, c.getURL().toString(), (abs, kind) -> proxyUrl(abs, k));
             byte[] b = rewritten.getBytes(StandardCharsets.UTF_8);
             h.put("Content-Type", "application/vnd.apple.mpegurl");
@@ -194,6 +210,7 @@ final class MediaServer {
         }
         writeHead(out, code, h);
         if (head || body == null) return;
+        if (whole && code == 200) ahead.after(ck);
         byte[] buf = new byte[64 * 1024];
         int n;
         try (InputStream is = body) {

@@ -6,6 +6,7 @@ import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
 import { Cover } from './Cover';
+import { useTrailers } from '../lib/trailers';
 import { playableUrl } from '../lib/extensions';
 import type { ExtSearchItem } from '../types';
 
@@ -15,25 +16,6 @@ const TRAILER_REVEAL = 450;
 /** A clean embed: no controls, captions, annotations, related videos or keyboard; plays muted in a loop. */
 const trailerSrc = (id: string, opts: { muted?: boolean; controls?: boolean; start?: number } = {}) =>
   `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=${opts.muted ? 1 : 0}&controls=${opts.controls ? 1 : 0}&modestbranding=1&playsinline=1&rel=0&iv_load_policy=3&cc_load_policy=0&disablekb=${opts.controls ? 0 : 1}&fs=${opts.controls ? 1 : 0}&loop=1&playlist=${id}${opts.start ? `&start=${opts.start}` : ''}`;
-
-/** The trailer on a title page: the art shows until YouTube is ready, then the video fades in. */
-export function TrailerFrame({ id, cover }: { id: string; cover?: string }) {
-  const [ready, setReady] = useState(false);
-  return (
-    <div className={ready ? 'trailer-stage ready' : 'trailer-stage'}>
-      {cover && <img className="trailer-poster" src={cover} alt="" />}
-      {!ready && <span className="trailer-spin" aria-hidden />}
-      <iframe
-        title="Trailer"
-        src={trailerSrc(id, { controls: true })}
-        allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
-        allowFullScreen
-        referrerPolicy="strict-origin-when-cross-origin"
-        onLoad={() => setTimeout(() => setReady(true), 250)}
-      />
-    </div>
-  );
-}
 
 // Warm up the connections to YouTube once, so the first trailer doesn't wait for DNS + TLS.
 let ytWarm = false;
@@ -66,7 +48,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const blur = useAppState((s) => s.settings.blurAdult) && media.isAdult;
 
   const enter = () => {
-    if (media.trailer?.site === 'youtube' && trailersOn()) warmYouTube();
+    if (trailersOn()) warmYouTube();
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());
@@ -154,13 +136,14 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
   const trailersOn = useAppState((s) => s.settings.trailerPreviews);
   const [showTrailer, setShowTrailer] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const yt = media.trailer?.site === 'youtube' ? media.trailer.id : null;
+  const yt = useTrailers(media, trailersOn, false)[0]?.id ?? null;
 
   useEffect(() => {
     if (!loaded) return;
     const t = setTimeout(() => setShowTrailer(true), TRAILER_REVEAL);
     return () => clearTimeout(t);
-  }, [loaded]);
+  }, [loaded, yt]);
+  useEffect(() => (setLoaded(false), setShowTrailer(false)), [yt]);
 
   const W = 360;
   const margin = 14;
@@ -184,6 +167,7 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
         <img src={media.bannerImage ?? media.coverImage.extraLarge ?? ''} alt="" />
         {trailersOn && yt && (
           <iframe
+            key={yt}
             title="Trailer"
             className={showTrailer ? 'on' : ''}
             src={trailerSrc(yt, { muted: true, start: 4 })}

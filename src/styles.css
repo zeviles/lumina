@@ -1851,3 +1851,17 @@ html.window-effect .bg-shader { opacity: 0.35; }
 .btn.primary { text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45); }
 .stall-hint .btn.primary, .stall-hint .btn.primary:not(:disabled):hover { background: #fff; color: #14121c; text-shadow: none; box-shadow: none; filter: none; }
 .stall-hint .btn.primary::after { display: none; }
+
+/* 0.9.9: the selected half of a switch is always readable. White on a solid accent, dark on a pale one. */
+.segmented-thumb { background: linear-gradient(135deg, var(--primary), var(--primary-3)); }
+.accent-light { --on-accent: #0d0b16; }
+.accent-light .segmented-thumb, .accent-light .btn.primary, .accent-light .list-opt.on, .accent-light .nav-badge { background: linear-gradient(135deg, var(--primary), hsl(var(--hue) var(--acc-sat) 66%)); }
+.accent-light .segmented button.on, .accent-light .btn.primary, .accent-light .list-opt.on, .accent-light .nav-badge { color: var(--on-accent); text-shadow: none; }
+@media (max-width: 560px) {
+  .segmented button.on { background: linear-gradient(135deg, var(--primary), var(--primary-3)); }
+  .accent-light .segmented button.on { background: linear-gradient(135deg, var(--primary), hsl(var(--hue) var(--acc-sat) 66%)); }
+}
+.party-member.away { opacity: 0.55; }
+.party-lost { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(255, 190, 90, 0.14); color: #ffd596; font-size: 12.5px; }
+.trailer-picks { display: flex; gap: 8px; margin-top: 12px; overflow-x: auto; scrollbar-width: none; }
+.trailer-picks .pill { flex: 0 1 auto; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

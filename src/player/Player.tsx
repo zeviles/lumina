@@ -3,7 +3,7 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, rankStreams, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
@@ -234,7 +234,11 @@ export function Player(props: PlayerProps) {
   const prefetched = useRef(false);
   /** Asked the source again after every stream failed (a kept list whose links expired): once per episode. */
   const [freshTry, setFreshTry] = useState(0);
-  const refetched = useRef('');
+  const refetched = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  /** Fresh links may be asked for once at the start, and again later in a long session (links expire). */
+  const mayRefetch = (key: string) => refetched.current.key !== key || Date.now() - refetched.current.at > 4 * 60_000;
+  /** Another source that has this episode and was seen playing well, kept ready for when this one fails. */
+  const standby = useRef<{ key: string; at: number; found: FoundSource } | null>(null);
   /** The episode on screen now, for callbacks made once (they'd otherwise see the first episode's values). */
   const nowRef = useRef<{ extId: string; epId: string } | null>(null);
   nowRef.current = props.kind === 'online' && ep ? { extId: props.extId, epId: ep.id } : null;
@@ -524,9 +528,9 @@ export function Player(props: PlayerProps) {
         if (!alive) return;
         const ranked = checked ?? rank?.streams ?? sorted;
         const me = `${props.extId}|${ep!.id}`;
-        if (rank && !rank.smooth && refetched.current !== me && navigator.onLine) {
+        if (rank && !rank.smooth && mayRefetch(me) && navigator.onLine) {
           // Nothing here plays well. The list may be old, or missing servers that answered late: ask once more.
-          refetched.current = me;
+          refetched.current = { key: me, at: Date.now() };
           forgetStreams(props.extId, ep!.id);
           setFreshTry((n) => n + 1);
           return;
@@ -679,8 +683,25 @@ export function Player(props: PlayerProps) {
   switchRef.current = switchSource;
 
   const hopping = useRef(false);
+  const mayRefetchRef = useRef(mayRefetch);
+  mayRefetchRef.current = mayRefetch;
   const failoverRef = useRef<(reason: string) => void>(() => {});
   /** A stream failed: move on to the next one (keeping the position); after the last, try another source. */
+  const standbyNow = () => {
+    const b = standby.current;
+    return b && b.key === `${mediaId}:${epNumber}:${audio}` && Date.now() - b.at < 25 * 60_000 && (props.kind !== 'online' || b.found.extId !== props.extId) ? b.found : null;
+  };
+  /** Moves to a source that is already known to play, at the same moment. */
+  const takeStandby = () => {
+    const found = standbyNow();
+    if (!found) return false;
+    standby.current = null;
+    toast(`Switched to ${getState().installed[found.extId]?.name ?? 'another source'}, same spot.`);
+    playFound(found, false);
+    return true;
+  };
+  const standbyRef = useRef(takeStandby);
+  standbyRef.current = takeStandby;
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
     logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
@@ -705,11 +726,13 @@ export function Player(props: PlayerProps) {
           setStreams([...list.slice(0, idx + 1), ...(r?.streams ?? list.slice(idx + 1))]);
           setStreamIdx(idx + 1);
         });
-    } else if (nowRef.current && refetched.current !== `${nowRef.current.extId}|${nowRef.current.epId}`) {
+    } else if (nowRef.current && standbyRef.current()) {
+      // Already there.
+    } else if (nowRef.current && mayRefetchRef.current(`${nowRef.current.extId}|${nowRef.current.epId}`)) {
       // Every link failed: they may just have expired (lists are kept for a few hours). Ask the source once
       // more for fresh ones before looking on other sources.
       const { extId: x, epId } = nowRef.current;
-      refetched.current = `${x}|${epId}`;
+      refetched.current = { key: `${x}|${epId}`, at: Date.now() };
       forgetStreams(x, epId);
       dropChecked(x, epId);
       beginSwap();
@@ -816,12 +839,15 @@ export function Player(props: PlayerProps) {
 
       srcInfo.current = { src, isHls };
       if (isHls && Hls.isSupported()) {
+        // A link that has expired or is gone won't come back by asking again: leave it at once.
+        const shouldRetry = (cfg: any, n: number, _timeout: boolean, res: any, again: boolean) => !!cfg && n < cfg.maxNumRetry && ([401, 403, 404, 410].includes(res?.code) ? n < 1 : again);
+        const phone = window.lumina.platform === 'android';
         const retry = (maxNumRetry: number, maxLoadTimeMs: number) => ({
           default: {
-            maxTimeToFirstByteMs: 12_000,
+            maxTimeToFirstByteMs: 10_000,
             maxLoadTimeMs,
             timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
-            errorRetry: { maxNumRetry, retryDelayMs: 600, maxRetryDelayMs: 6_000, backoff: 'exponential' as const },
+            errorRetry: { maxNumRetry, retryDelayMs: 600, maxRetryDelayMs: 6_000, backoff: 'exponential' as const, shouldRetry },
           },
         });
         // Start at a quality this connection can carry: the speed measured last time (or what the system
@@ -837,9 +863,10 @@ export function Player(props: PlayerProps) {
           startLevel: -1,
           // Buffer well ahead so slow hosts don't stall mid-episode; drop what's far behind.
           maxBufferLength: 90,
-          maxMaxBufferLength: 300,
-          maxBufferSize: 250 * 1000 * 1000,
-          backBufferLength: 45,
+          maxMaxBufferLength: phone ? 180 : 300,
+          maxBufferSize: (phone ? 100 : 250) * 1000 * 1000,
+          // What was watched is dropped, so hours of episodes don't fill the memory.
+          backBufferLength: phone ? 20 : 45,
           maxBufferHole: 0.5,
           // Jump small gaps instead of stalling on them.
           nudgeMaxRetry: 8,
@@ -856,7 +883,7 @@ export function Player(props: PlayerProps) {
           testBandwidth: true,
           capLevelToPlayerSize: false,
           // Retry flaky segment hosts instead of failing the episode.
-          fragLoadPolicy: retry(6, 40_000),
+          fragLoadPolicy: retry(5, 30_000),
           keyLoadPolicy: retry(4, 15_000),
           manifestLoadPolicy: retry(3, 15_000),
           playlistLoadPolicy: retry(4, 15_000),
@@ -909,7 +936,7 @@ export function Player(props: PlayerProps) {
             // First try a plain recovery, then with the audio codec swapped (a common cause of decode errors).
             if (mediaRetries++ === 1) hls?.swapAudioCodec();
             hls?.recoverMediaError();
-          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 4) {
+          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < ([401, 403, 404, 410].includes(data.response?.code ?? 0) ? 1 : 4)) {
             // A dropped connection: pick up again from where the video is, a little later each time.
             netRetries++;
             setTimeout(() => alive && hls?.startLoad(videoRef.current?.currentTime ?? -1), 1200 * netRetries);
@@ -964,8 +991,13 @@ export function Player(props: PlayerProps) {
     setCueText('');
     let raf = 0;
     let last = '';
+    let lastAt = -1;
+    let frame = 0;
     const tick = () => {
       raf = requestAnimationFrame(tick);
+      // Paused, or between frames of the video: nothing new to show (looked at now and then, tracks load late).
+      if (v.currentTime === lastAt && ++frame % 20) return;
+      lastAt = v.currentTime;
       // Lumina's own tracks are the <track> elements, in the order of `subs`. (The video's textTracks list also has
       // the stream's own tracks, so its positions don't match the menu.)
       const els = v.querySelectorAll('track');
@@ -1042,57 +1074,172 @@ export function Player(props: PlayerProps) {
       setStalled(false);
       return;
     }
-    const t = setTimeout(() => setStalled(true), 12_000);
+    const t = setTimeout(() => setStalled(true), 7000);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loading, error, sourceKey]);
 
-  // Watches whether the video really moves. A mirror that doesn't start, or keeps stopping, is left for the next
-  // one at the same spot (the last one: fresh links, then your other sources), so nothing loads forever.
+  /** One quality step down (the connection can't carry this one). False if there is no lower one. */
+  const ease = () => {
+    const h = hlsRef.current;
+    if (!h || h.levels.length < 2 || !h.autoLevelEnabled) return false;
+    const cur = h.currentLevel >= 0 ? h.currentLevel : h.loadLevel;
+    if (cur <= 0) return false;
+    h.autoLevelCapping = cur - 1;
+    h.nextLoadLevel = cur - 1;
+    return true;
+  };
+  /** Moves to a server of this source that was just measured, at the same moment. */
+  const switchTo = (next: ExtStream, order: ExtStream[]) => {
+    const { list, idx } = streamsRef.current;
+    if (!list) return;
+    beginSwap();
+    setLoading(true);
+    setPhase('mirror');
+    toast('That server got slow. Switched to another one, same spot.');
+    const at = list.indexOf(next);
+    if (at >= 0 && at < idx) return setStreamIdx(at); // one left earlier that works again
+    setStreams([...list.slice(0, idx + 1), next, ...order.filter((x) => x !== next && list.indexOf(x) > idx)]);
+    setStreamIdx(idx + 1);
+  };
+  /**
+   * Looks for another source while this one still plays, if this one has no second good server: when it fails, the
+   * other takes over at once instead of after a search.
+   */
+  const findStandby = () => {
+    if (props.kind !== 'online' || mediaId <= 0 || standbyNow()) return;
+    const key = `${mediaId}:${epNumber}:${audio}`;
+    const id = searchId.current;
+    const all = videoSources(null).first.filter((e) => e.id !== props.extId);
+    if (!all.length) return;
+    const from = props.extId;
+    void fetchMedia(mediaId)
+      .then((media) => findBestSource(media, epNumber, audio, { skip: [from], only: all.slice(0, 4), alive: () => id === searchId.current }))
+      .then(({ best }) => {
+        if (best?.smooth && id === searchId.current) standby.current = { key, at: Date.now(), found: best };
+      })
+      .catch(() => {});
+  };
+
+  // Watches whether the video really moves. After 1.5 s without video the other servers are measured, and at 5 s
+  // the best one takes over at the same spot (sooner if this one has been stopping). If every server is as slow as
+  // this one, it's the connection: switching wouldn't help, so the quality goes down a step instead.
   useEffect(() => {
     const v = videoRef.current;
     if (!v || !sourceKey || !online) return;
+    const MAX_WAIT = 5000;
+    let alive = true;
     let started = false;
-    let still = 0;
-    let counted = false;
+    let since = 0;
     let lastT = -1;
-    let lastBuf = -1;
     let jumped = 0;
+    let counted = false;
+    let goodSince = 0;
+    let lookedAround = false;
+    let kicked = false;
+    let check: { at: number; done: boolean; rank: Ranked | null } | null = null;
     const stops: number[] = [];
     const onSeek = () => void (jumped = Date.now());
     v.addEventListener('seeking', onSeek);
+    const ahead = () => {
+      for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) return v.buffered.end(i) - v.currentTime;
+      return 0;
+    };
+    /** Measures this server and the next ones, at the same time. */
+    const measure = () => {
+      const { list, idx } = streamsRef.current;
+      if (!list) return;
+      const c: NonNullable<typeof check> = (check = { at: Date.now(), done: false, rank: null });
+      void rankStreams([...list.slice(idx, idx + 4), ...list.slice(0, idx)].slice(0, 4), 3000)
+        .catch(() => null)
+        .then((x) => ((c.rank = x), (c.done = true)));
+    };
+    const stop = () => {
+      alive = false;
+      clearInterval(timer);
+    };
     const timer = setInterval(() => {
+      if (!alive) return;
+      const now = Date.now();
       const t = v.currentTime;
-      const buf = v.buffered.length ? v.buffered.end(v.buffered.length - 1) : 0;
-      if (t !== lastT && v.readyState >= 3) started = true;
-      const idle = !navigator.onLine || (started && v.paused) || v.ended || v.readyState >= 3 || !!v.error;
-      if (idle || (t !== lastT && started)) {
-        still = 0;
+      const moved = t !== lastT;
+      if (moved && v.readyState >= 3) started = true;
+      lastT = t;
+      const idle = navigator.onLine === false || (started && v.paused) || v.ended || v.readyState >= 3 || !!v.error || hopping.current;
+      if (idle || (moved && started && !v.seeking)) {
+        since = 0;
         counted = false;
-        lastT = t;
-        lastBuf = buf;
+        kicked = false;
+        if (check && now - check.at > 15_000) check = null;
+        const b = ahead();
+        const left = (v.duration || 0) - t;
+        if (started && !v.paused && left > 30) {
+          // Running low: know where to go before it stops.
+          if (b < 8 && now - jumped > 5000 && !check && goodSince && now - goodSince > 1200) measure();
+          if (b >= 8) goodSince = now;
+          // Playing well, with video to spare: find a second source if this one has no other good server.
+          if (!lookedAround && b > 25 && t > 5) {
+            lookedAround = true;
+            const { list, idx } = streamsRef.current;
+            const con = (navigator as any).connection;
+            if (list && list.length - idx - 1 < 2 && !con?.saveData && con?.type !== 'cellular') setTimeout(() => alive && findStandby(), 15_000);
+          }
+        }
         return;
       }
-      // Data still coming in counts half: slow, but alive.
-      still += buf !== lastBuf ? 0.5 : 1;
-      lastT = t;
-      lastBuf = buf;
+      if (!since) since = now;
+      const still = now - since;
       const { list, idx } = streamsRef.current;
-      const last = !list || idx >= list.length - 1;
-      const now = Date.now();
-      if (started && !counted && still >= 2 && now - jumped > 8000) {
+      if (started && !counted && still >= 1500 && now - jumped > 8000) {
         counted = true;
         stops.push(now);
-        while (now - stops[0] > 90_000) stops.shift();
+        while (now - stops[0] > 120_000) stops.shift();
       }
-      const limit = !started ? (last ? 30 : 14) : last ? 30 : 10;
-      if (still >= limit || (!last && stops.length >= 3)) {
-        clearInterval(timer);
+      if (still >= (started ? 900 : 2000) && !check) measure();
+      // It has been stopping again and again: don't wait the full five seconds this time.
+      const cur = list?.[idx];
+      const rank = check?.done ? check.rank : null;
+      // Already known that this server gives nothing (or far too little) while another is fast: go right away.
+      const dead = !!rank && !!cur && (rank.speeds.get(cur) ?? 0) < 0.6 && rank.streams.some((x) => x !== cur && (rank.speeds.get(x) ?? 0) >= 1.3);
+      const limit = dead ? 600 : started && stops.length >= 2 ? 2200 : MAX_WAIT;
+      if (still < limit) return;
+      if (check && !check.done && now - check.at < 3400) return; // the answer is a moment away
+      if (rank && cur) {
+        const speed = (x: ExtStream) => rank.speeds.get(x) ?? 0;
+        const next = rank.streams.find((x) => x !== cur && speed(x) > 0);
+        const better = next && (speed(next) >= 1.3 ? speed(cur) < 1.3 || still > 8000 : speed(next) > speed(cur) * 1.5);
+        if (next && better) {
+          stop();
+          return switchTo(next, rank.streams);
+        }
+        if (speed(cur) === 0) {
+          // This server is gone, and so are the others here.
+          stop();
+          return failover(started ? 'This stream stopped.' : 'This stream did not start.');
+        }
+        if (standbyNow() && speed(cur) < 1.3) {
+          stop();
+          return void takeStandby();
+        }
+      } else if (check?.done) {
+        stop();
+        return failover('This stream stopped.');
+      }
+      if (!kicked) {
+        // The server is fine, or as good as any: ask again from here, a quality step lower if it's too much.
+        kicked = true;
+        if (!rank || !cur || (rank.speeds.get(cur) ?? 0) < 1.3) ease();
+        hlsRef.current?.startLoad(v.currentTime || -1);
+        if (started) findStandby();
+      }
+      // Still nothing: whatever the measurements say, this isn't working.
+      if (still >= (started ? 12_000 : 15_000)) {
+        stop();
         failover(started ? 'This stream kept stopping.' : 'This stream did not start.');
       }
-    }, 1000);
+    }, 400);
     return () => {
-      clearInterval(timer);
+      stop();
       v.removeEventListener('seeking', onSeek);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1310,15 +1457,15 @@ export function Player(props: PlayerProps) {
         if (swapRef.current) return { pos: swapTarget(el.playbackRate), paused: swapRef.current.paused, rate: el.playbackRate };
         return { pos: el.currentTime, paused: el.paused, rate: el.playbackRate };
       },
-      ready: () => {
+      ready: (seconds = 4) => {
         const el = videoRef.current;
         if (!el || swapRef.current || !(el.duration > 0)) return false;
         // HAVE_FUTURE_DATA, plus a few seconds buffered ahead of the playhead.
         if (el.readyState < 3) return false;
         for (let i = 0; i < el.buffered.length; i++) {
-          if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= Math.min(el.duration, el.currentTime + 4)) return true;
+          if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) >= Math.min(el.duration, el.currentTime + seconds) - 0.2) return true;
         }
-        return el.readyState >= 4;
+        return seconds <= 4 && el.readyState >= 4;
       },
       stuck: () => {
         const el = videoRef.current;
@@ -1326,6 +1473,7 @@ export function Player(props: PlayerProps) {
         // Mid-swap or mid-seek counts as stuck; otherwise only when there's nothing left to play.
         return !!swapRef.current || el.seeking || el.readyState < 3;
       },
+      ease: () => void ease(),
       apply: ({ pos, paused, rate }) => {
         const el = videoRef.current;
         if (!el) return;

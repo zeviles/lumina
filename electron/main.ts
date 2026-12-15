@@ -1189,6 +1189,8 @@ function startSeg(next: string) {
   const target = next.slice(sp + 1);
   const ctl = new AbortController();
   const entry: SegEntry = { ctl, at: Date.now(), size: 0, p: Promise.resolve(null) };
+  // A connection that hangs would hold up the player, which waits for this: give up and let it ask afresh.
+  const hang = setTimeout(() => ctl.abort(), 12_000);
   entry.p = fetchRetry(target, { ...(headerSets.get(key) ?? {}) }, ctl.signal)
     .then(async (r) => {
       if (!r.ok) return null;
@@ -1200,7 +1202,8 @@ function startSeg(next: string) {
       }
       return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', body };
     })
-    .catch(() => null);
+    .catch(() => null)
+    .finally(() => clearTimeout(hang));
   segCache.set(next, entry);
 }
 

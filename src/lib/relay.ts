@@ -543,5 +543,5 @@ export class RelayConn {
 export async function relayTopics(room: string) {
   const d = await crypto.subtle.digest('SHA-256', enc.encode('lumina-relay:' + room));
   const h = [...new Uint8Array(d)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
-  return { host: `lumina/r1/${h}/h`, guest: (id: string) => `lumina/r1/${h}/g/${id}` };
+  return { host: `lumina/r1/${h}/h`, all: `lumina/r1/${h}/a`, end: `lumina/r1/${h}/e`, guest: (id: string) => `lumina/r1/${h}/g/${id}` };
 }

@@ -341,7 +341,8 @@ export interface AppState {
   lastAniUser: AniUser | null;
   /**
    * When each synced setting / source match was last changed on this device or the one it came from
-   * ("s:<setting>", "m:<mappingKey>", "p:<mediaId>"). Device sync keeps the newest change.
+   * ("s:<setting>", "m:<mappingKey>", "p:<mediaId>", "a:<mediaId>" Auto / Manual, "r:<mediaId>" reading mode,
+   * "d:<extension>" turned off, "x:<extension>\n<setting>"). Device sync keeps the newest change.
    */
   syncStamps: Record<string, number>;
 }
@@ -396,6 +397,11 @@ export async function initState() {
     s.syncStamps = stamps;
     void window.lumina.store.set('syncStamps', stamps);
   }
+  // 0.9.9: the PIN syncs too. Devices without one get it, so a switch it guards is guarded everywhere.
+  if (s.settings.pinHash && !s.syncStamps['s:pinHash']) {
+    s.syncStamps = { ...s.syncStamps, 's:pinHash': 1 };
+    void window.lumina.store.set('syncStamps', s.syncStamps);
+  }
   // Remember who's logged in, for one-click "Continue as …" if the login is ever lost.
   if (s.auth?.user && !s.lastAniUser) {
     s.lastAniUser = s.auth.user;
@@ -406,8 +412,11 @@ export async function initState() {
 
 export const getState = () => state;
 
-/** Settings that belong to one device and are never synced to the others. */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['windowEffect', 'railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'appUpdateCheck', 'incognito', 'pinHash', 'showAdult', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'closeToTray'];
+/**
+ * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
+ * differ), your own background's file (it stays on the device), and what the app itself keeps track of.
+ */
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {
@@ -420,11 +429,13 @@ export function withoutStamps(fn: () => void) {
 }
 function stampChanges(prefix: string, before: Record<string, unknown>, after: Record<string, unknown>, skip: string[] = []) {
   const now = Date.now();
+  // Always later than the change it replaces, even when that one came from a device whose clock runs ahead.
+  const at = (k: string) => Math.max(now, (state.syncStamps[k] ?? 0) + 1);
   let stamps: Record<string, number> | null = null;
   for (const k of new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})])) {
     if (skip.includes(k) || before?.[k] === after?.[k]) continue;
     if (JSON.stringify(before?.[k]) === JSON.stringify(after?.[k])) continue;
-    (stamps ??= { ...state.syncStamps })[prefix + k] = now;
+    (stamps ??= { ...state.syncStamps })[prefix + k] = at(prefix + k);
   }
   if (stamps) {
     state = { ...state, syncStamps: stamps };
@@ -432,11 +443,26 @@ function stampChanges(prefix: string, before: Record<string, unknown>, after: Re
   }
 }
 
+/** A list as { item: true }, so adding and removing one are both changes with a time. */
+export const asFlags = (list: string[] = []): Record<string, true> => Object.fromEntries(list.map((x) => [x, true as const]));
+/** Passwords and tokens in extension settings never leave the device. */
+export const isSecretSetting = (k: string) => /pass|token|secret|cookie|key/i.test(k);
+/** Extension settings as { "<extension>\n<setting>": value }. */
+export function flatExtSettings(all: AppState['extSettings'] = {}): Record<string, string | boolean> {
+  const out: Record<string, string | boolean> = {};
+  for (const [id, v] of Object.entries(all)) for (const [k, x] of Object.entries(v ?? {})) if (!isSecretSetting(k)) out[`${id}\n${k}`] = x;
+  return out;
+}
+
 export function setState<K extends keyof AppState>(key: K, value: AppState[K], persist = true) {
   if (stamping && state) {
     if (key === 'settings') stampChanges('s:', state.settings as any, value as any, DEVICE_SETTINGS);
     else if (key === 'mappings') stampChanges('m:', state.mappings, value as any);
     else if (key === 'preferredSource') stampChanges('p:', state.preferredSource, value as any);
+    else if (key === 'manualSource') stampChanges('a:', state.manualSource, value as any);
+    else if (key === 'readerSeries') stampChanges('r:', state.readerSeries, value as any);
+    else if (key === 'disabledExts') stampChanges('d:', asFlags(state.disabledExts), asFlags(value as string[]));
+    else if (key === 'extSettings') stampChanges('x:', flatExtSettings(state.extSettings), flatExtSettings(value as any));
   }
   state = { ...state, [key]: value };
   listeners.forEach((l) => l());

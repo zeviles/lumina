@@ -72,3 +72,15 @@ export function hueOf(hex: string): number {
 export function themePreview(c: string[], base: string) {
   return `radial-gradient(60% 70% at 15% 20%, ${c[0]}, transparent 70%), radial-gradient(55% 65% at 85% 30%, ${c[1]}, transparent 70%), radial-gradient(70% 70% at 50% 100%, ${c[2]}, transparent 70%), ${base}`;
 }
+
+/** The accent (at the 59% lightness the interface uses) is too pale for white text: under 3.2:1. */
+export function accentIsLight(hue: number, sat: number) {
+  const l = 0.59;
+  const a = (sat / 100) * Math.min(l, 1 - l);
+  const lum = [0, 8, 4].map((n) => {
+    const k = (n + hue / 30) % 12;
+    const c = l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 1.05 / (0.2126 * lum[0] + 0.7152 * lum[1] + 0.0722 * lum[2] + 0.05) < 3.2;
+}

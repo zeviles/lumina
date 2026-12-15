@@ -637,6 +637,8 @@ export interface Ranked {
   smooth: boolean;
   quality: number;
   ms: number;
+  /** Measured speeds (1 = exactly as fast as it plays); 0 for one that gave nothing. */
+  speeds: Map<ExtStream, number>;
 }
 /**
  * Orders an episode's streams by how well they'll really play. The best few are measured at once; the top quality
@@ -656,7 +658,10 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
           .then((m) => {
             got.set(s, m);
             // A smooth one of the best quality here: a moment for an equal, quicker one, then go.
-            if (m.speed >= SMOOTH && q(s, m) >= Math.max(...group.map((x) => q(x)))) grace ??= setTimeout(resolve, 350);
+            if (m.speed >= SMOOTH && q(s, m) >= Math.max(...group.map((x) => q(x)))) {
+              clearTimeout(grace);
+              grace = setTimeout(resolve, 350);
+            } else if (m.speed >= SMOOTH) grace ??= setTimeout(resolve, 2000); // a good one is there: better ones get 2 s
           })
           .catch(() => got.set(s, null))
           .finally(() => --left === 0 && resolve());
@@ -681,7 +686,8 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
   const streams = [...smooth, ...unknown, ...slow, ...dead];
   const top = smooth[0] ?? slow[0];
   if (!smooth.length && slow.length) streams.sort((a, b) => Number(b === top) - Number(a === top));
-  return { streams, played: ok.length, smooth: !!smooth.length, quality: top ? q(top, m(top)) : 0, ms: top ? m(top).ms : 0 };
+  const speeds = new Map(sorted.map((s) => [s, got.get(s)?.speed ?? 0] as const));
+  return { streams, played: ok.length, smooth: !!smooth.length, quality: top ? q(top, m(top)) : 0, ms: top ? m(top).ms : 0, speeds };
 }
 
 // The mirror (video server) that last played for a show on a source, per device: tried first next time, so an

@@ -14,6 +14,8 @@ Your progress syncs between devices through your AniList account.
 - **Sync between your devices.** Type one code once (Settings → Your devices) and library, history, progress, categories, extensions and settings stay the same everywhere. Only one device needs to be on: each leaves its latest end-to-end encrypted copy on the sync relays for the others. Works in the background on Android, and minimised or in the tray on Windows.
 - **Auto source.** Lumina checks your sources at once and plays the best quality that really works, or you pick the server yourself. Your place carries over. With Dub selected it never switches to Sub on its own.
 - **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
+- **Watch parties** for up to 10 people, in sync. Lost connections are picked up again, and when the leader leaves the next person leads.
+- **Trailers** for anime and manga, found automatically when AniList has none.
 - **Auto-sort.** Puts titles into the categories you made, going by their names (Manhwa, Isekai, Movies, 2024…).
 - **Appearance.** Animated backgrounds, frosted glass, your own picture or looping video, colors taken from the show you're on, card glow, pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
 - **Update prompts.** When a new version is published, Lumina asks whether to update now, later, or skip that version. Updates are checksum-verified before they install.

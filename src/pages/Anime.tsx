@@ -33,6 +33,7 @@ import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '..
 import type { ExtSearchItem } from '../types';
 import { AnimeCard } from '../components/AnimeCard';
 import { TrailerPlayer } from '../components/TrailerPlayer';
+import { dropTrailer, useTrailers } from '../lib/trailers';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
@@ -51,6 +52,9 @@ export function AnimePage({ id }: { id: number }) {
   const [expanded, setExpanded] = useState(false);
   const [catOpen, setCatOpen] = useState(false);
   const [libOpen, setLibOpen] = useState(false);
+  const trailers = useTrailers(media);
+  const [trailerAt, setTrailerAt] = useState(0);
+  useEffect(() => (setShowTrailer(false), setTrailerAt(0)), [id]);
   const auth = useAppState((s) => s.auth);
   // Your other devices send their latest progress for this title right away.
   useEffect(() => askDevices(id), [id]);
@@ -112,7 +116,7 @@ export function AnimePage({ id }: { id: number }) {
   const desc = cleanDescription(media.description);
   const relations = media.relations.edges.filter((e) => visible(e.node));
   const recs = media.recommendations.nodes.map((n) => n.mediaRecommendation).filter((m): m is NonNullable<typeof m> => !!m && visible(m));
-  const yt = media.trailer?.site === 'youtube' ? media.trailer.id : null;
+  const trailer = trailers[trailerAt] ?? trailers[0];
   const key = alKey(media.id);
   const inLib = !!lib[key];
   const authors = (media.staff?.edges ?? []).filter((e) => /story|art|original/i.test(e.role)).map((e) => e.node.name.full);
@@ -163,9 +167,9 @@ export function AnimePage({ id }: { id: number }) {
             {desc || 'No description available.'}
           </p>
           <div className="anime-actions">
-            {yt && (
+            {trailer && (
               <button className="btn glass" onClick={() => setShowTrailer(true)}>
-                <IFilm size={16} /> Trailer
+                <IFilm size={16} /> {trailer.anime ? 'Anime trailer' : 'Trailer'}
               </button>
             )}
             <button className={cx('btn glass', (inLib || entry) && 'on')} onClick={() => setLibOpen(true)}>
@@ -200,11 +204,33 @@ export function AnimePage({ id }: { id: number }) {
         </Row>
       )}
 
-      {showTrailer && yt && (
-        <Modal title="Trailer" onClose={() => setShowTrailer(false)} wide>
+      {showTrailer && trailer && (
+        <Modal title={trailer.anime ? 'Trailer of the anime' : 'Trailer'} onClose={() => setShowTrailer(false)} wide>
           <div className="trailer-frame">
-            <TrailerPlayer id={yt} cover={media.bannerImage ?? media.coverImage.extraLarge ?? undefined} />
+            <TrailerPlayer
+              key={trailer.id}
+              id={trailer.id}
+              cover={media.bannerImage ?? media.coverImage.extraLarge ?? undefined}
+              onFail={() => {
+                // This one doesn't play here: on to the next, and it isn't offered again.
+                dropTrailer(media.id, trailer.id);
+                if (trailerAt < trailers.length - 1) setTrailerAt(trailerAt + 1);
+                else {
+                  setShowTrailer(false);
+                  toast("That trailer can't be played outside YouTube", 'error');
+                }
+              }}
+            />
           </div>
+          {trailers.length > 1 && (
+            <div className="trailer-picks">
+              {trailers.map((t, i) => (
+                <button key={t.id} className={cx('pill', t.id === trailer.id && 'on')} title={t.name} onClick={() => setTrailerAt(i)}>
+                  {t.name}
+                </button>
+              ))}
+            </div>
+          )}
         </Modal>
       )}
       {libOpen && (

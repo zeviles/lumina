@@ -26,7 +26,7 @@ const checkedOrder = new Map<string, { at: number; streams: ExtStream[] }>();
 const checkedKey = (extId: string, epId: string, audio: Audio) => `${extId}|${epId}|${audio}`;
 export function checkedStreams(extId: string, epId: string, audio: Audio): ExtStream[] | null {
   const c = checkedOrder.get(checkedKey(extId, epId, audio));
-  return c && Date.now() - c.at < 10 * 60_000 ? c.streams : null;
+  return c && Date.now() - c.at < 20 * 60_000 ? c.streams : null;
 }
 function keepChecked(extId: string, epId: string, audio: Audio, streams: ExtStream[]) {
   checkedOrder.set(checkedKey(extId, epId, audio), { at: Date.now(), streams });

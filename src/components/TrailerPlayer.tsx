@@ -9,7 +9,10 @@ const fmt = (s: number) => {
   return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 };
 
-export function TrailerPlayer({ id, cover }: { id: string; cover?: string }) {
+/** `onFail`: the video is gone or may not be shown outside YouTube. */
+export function TrailerPlayer({ id, cover, onFail }: { id: string; cover?: string; onFail?: () => void }) {
+  const failRef = useRef(onFail);
+  failRef.current = onFail;
   const frame = useRef<HTMLIFrameElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const [ready, setReady] = useState(false);
@@ -40,6 +43,7 @@ export function TrailerPlayer({ id, cover }: { id: string; cover?: string }) {
         return;
       }
       if (d?.event === 'onReady') setReady(true);
+      if (d?.event === 'onError') failRef.current?.();
       if (d?.event === 'onStateChange') setState(Number(d.info));
       if (d?.event === 'infoDelivery' && d.info) {
         const i = d.info;

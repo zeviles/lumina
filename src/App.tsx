@@ -2,7 +2,7 @@ import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
-import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
+import { accentIsLight, ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { artPalette, useArt, type Palette } from './lib/backdrop';
 import { Backdrop } from './components/Backdrop';
 import { UI_FONTS } from './lib/uiFonts';
@@ -24,7 +24,8 @@ import { startAppUpdateChecks } from './lib/appUpdate';
 import { startRelayList } from './lib/relay';
 import { UpdatePrompt } from './components/UpdatePrompt';
 import { PartyPanel } from './components/PartyPanel';
-import { usePartyState } from './lib/party';
+import { joinParty, lastParty, partyClosing, usePartyState } from './lib/party';
+import { beforeClose } from './lib/closing';
 import { Home } from './pages/Home';
 import { useDownloadTasks } from './lib/downloads';
 // Only Home is in the start-up bundle; every other page loads the first time it opens (and all of them are
@@ -120,6 +121,8 @@ function useAppearance(): string[] {
     const r = document.documentElement.style;
     r.setProperty('--hue', String(adaptive && found ? found.hue : s.accentHue));
     r.setProperty('--acc-sat', `${adaptive && found ? found.sat : s.accentSat}%`);
+    // White text on a pale accent (cyan, yellow, pink…) can't be read: those get dark text.
+    document.documentElement.classList.toggle('accent-light', accentIsLight(adaptive && found ? found.hue : s.accentHue, adaptive && found ? found.sat : s.accentSat));
     r.setProperty('--glow', String(s.cardGlow ?? 0));
     document.documentElement.classList.toggle('card-glow', (s.cardGlow ?? 0) > 0);
     r.setProperty('--glass-a', String(s.glassOpacity));
@@ -198,7 +201,12 @@ function useBackgroundJobs() {
     // The relay list on GitHub (device sync and parties): read now, then hourly and when back in front.
     startRelayList();
     warmExtensions();
+    const offParty = beforeClose(partyClosing);
+    // Lumina closed in the middle of a watch party (a crash, the phone clearing memory): offer the way back.
+    const back = lastParty();
+    if (back) toast('You were in a watch party', 'info', { label: 'Rejoin', run: () => void joinParty(back, true).catch(() => {}) }, 30_000);
     return () => {
+      offParty();
       stopAppUpdates();
       stopCloud();
       stopLive();
