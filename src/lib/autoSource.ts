@@ -1,0 +1,226 @@
+// The best source for an episode: every installed source is asked at the same time, each one's video is opened
+// to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
+import type { Media } from './anilist';
+import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions } from './extensions';
+import { isDubTitle, qualityNum, splitAudio } from './audio';
+import { findSeasonSlice } from './sourceFinder';
+import { getState, setState } from '../state';
+import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
+
+export interface FoundSource {
+  extId: string;
+  itemId: string;
+  title: string;
+  episodes: ExtEpisode[];
+  index: number;
+  /** In the audio asked for, checked ones first, best quality first. */
+  streams: ExtStream[];
+  /** Best checked height (0 = the source doesn't say). */
+  quality: number;
+  ms: number;
+}
+/** The checked order of an episode's streams, so the player starts on the one that was just seen playing. */
+const checkedOrder = new Map<string, { at: number; streams: ExtStream[] }>();
+const checkedKey = (extId: string, epId: string, audio: Audio) => `${extId}|${epId}|${audio}`;
+export function checkedStreams(extId: string, epId: string, audio: Audio): ExtStream[] | null {
+  const c = checkedOrder.get(checkedKey(extId, epId, audio));
+  return c && Date.now() - c.at < 10 * 60_000 ? c.streams : null;
+}
+export const dropChecked = (extId: string, epId: string) => (['sub', 'dub'] as Audio[]).forEach((a) => checkedOrder.delete(checkedKey(extId, epId, a)));
+
+export interface SourceSearch {
+  best: FoundSource | null;
+  /** Dub only: a source that has the episode but doesn't say which audio it is. Only played if you choose it. */
+  unlabelled: FoundSource | null;
+}
+
+/** Installed video sources, the likely ones first: working, not 18+ (unless the title is), not catalog-only. */
+export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: ExtMeta[]; rest: ExtMeta[] } {
+  const st = getState();
+  const all = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => !callIsMetadataOnly(e.id));
+  // Repositories mark ordinary sites 18+ too when they carry some adult titles (AnimeKai, say): only the ones
+  // that are all adult, going by their name, wait until the others have been asked.
+  const adultOnly = (e: ExtMeta) => e.nsfw && /hentai|porn|xxx|sex|xvideo|doujin|rule ?34|\bjav|nsfw|18\+|uncensored|erotic/i.test(`${e.name} ${e.id}`);
+  const likely = (e: ExtMeta) => (media?.isAdult || !adultOnly(e)) && healthOf(e.id) !== 'down' && !sourceDown(e.id);
+  return { first: all.filter(likely), rest: all.filter((e) => !likely(e)) };
+}
+
+/**
+ * The entries on a source that could be this title in this audio, best first. For Dub: the "(Dub)" entry, then
+ * the plain one (many sites keep both audios there).
+ */
+export async function candidatesOn(extId: string, media: Media, audio: Audio): Promise<ExtSearchItem[]> {
+  const queries = searchQueries(media).slice(0, 4);
+  if (audio === 'dub' && queries[0]) queries.push(`${queries[0]} Dub`);
+  const lists = await Promise.all(queries.map((q) => searchSource(extId, q).catch(() => [] as ExtSearchItem[])));
+  const pool = new Map<string, ExtSearchItem>();
+  for (const l of lists) for (const r of l) pool.set(r.id, r);
+  const good = rankMatches([...pool.values()], media, audio).filter((x) => x.fit >= 0.85).map((x) => x.item);
+  const dubbed = good.find((x) => isDubTitle(x.title));
+  const plain = good.find((x) => !isDubTitle(x.title));
+  return (audio === 'dub' ? [dubbed, plain] : [plain]).filter((x): x is ExtSearchItem => !!x);
+}
+
+const VERIFY_MS = 6000;
+/** Opens the best few streams at once and puts those that really play first. Null when none does. */
+async function verify(streams: ExtStream[], audio: Audio): Promise<{ streams: ExtStream[]; quality: number; ms: number } | null> {
+  const sorted = [...streams].sort(compareStreams(audio));
+  for (let from = 0; from < Math.min(sorted.length, 9); from += 3) {
+    const group = sorted.slice(from, from + 3);
+    const got = await Promise.all(group.map((s) => inspectStream(s, VERIFY_MS, true).then((p) => ({ s, p, q: qualityNum(s.quality) || p.height }), () => null)));
+    const ok = got.filter((x): x is NonNullable<typeof x> => !!x).sort((a, b) => b.q - a.q || a.p.ms - b.p.ms);
+    if (ok.length) {
+      const played = ok.map((x) => x.s);
+      const failed = sorted.slice(0, from + 3).filter((s) => !played.includes(s));
+      return { streams: [...played, ...sorted.slice(from + 3), ...failed], quality: ok[0].q, ms: ok[0].p.ms };
+    }
+  }
+  return null;
+}
+
+/** This episode on one source, checked. `unlabelled` gets a version that doesn't say its audio (Dub only). */
+export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio: Audio, unlabelled?: (f: FoundSource) => void): Promise<FoundSource | null> {
+  const seen = new Set<string>();
+  const attempt = async (itemId: string, title: string): Promise<FoundSource | null> => {
+    if (seen.has(itemId)) return null;
+    seen.add(itemId);
+    const episodes = await sourceEpisodes(ext.id, itemId, audio).catch(() => [] as ExtEpisode[]);
+    // Same name, no year: the number of episodes tells a remake from the original (148 against 62).
+    if (media.episodes && media.status === 'FINISHED' && fitsWithoutYear(media, title)) {
+      const n = new Set(episodes.map((e) => Math.floor(e.number))).size;
+      if (n > media.episodes * 1.15 + 1 || n < media.episodes * 0.6) return null;
+    }
+    // Some sources list the sub and the dub of an episode as two entries of one list.
+    const same = episodes.map((e, i) => ({ e, i })).filter(({ e }) => e.number === epNumber || Math.floor(e.number) === Math.floor(epNumber));
+    const fits = same.filter(({ e }) => !e.audio?.length || e.audio.includes(audio)).sort((a, b) => Number(isDubTitle(b.e.title) === (audio === 'dub')) - Number(isDubTitle(a.e.title) === (audio === 'dub')));
+    for (const { e, i } of fits.slice(0, 2)) {
+      const list = await sourceStreams(ext.id, e.id, audio).catch(() => [] as ExtStream[]);
+      const { ok, unknown } = splitAudio(list, audio, [title, e.title], e.audio);
+      // No label, but a playlist can list its audio tracks: an English one is the dub.
+      if (!ok.length && unknown.length) {
+        for (const s of unknown.filter((x) => x.type === 'hls').slice(0, 2)) {
+          const p = await inspectStream(s, 4000).catch(() => null);
+          if (p?.langs.some((l) => /^en/.test(l))) ok.push({ ...s, audio: p.langs.length > 1 ? 'dual' : 'dub' });
+        }
+      }
+      const use = ok.length ? ok : unlabelled ? unknown : [];
+      if (!use.length) continue;
+      const good = await verify(use, audio);
+      if (!good) continue;
+      const found = { extId: ext.id, itemId, title, episodes, index: i, ...good };
+      if (ok.length) {
+        checkedOrder.set(checkedKey(ext.id, e.id, audio), { at: Date.now(), streams: good.streams });
+        if (checkedOrder.size > 60) checkedOrder.delete(checkedOrder.keys().next().value!);
+        return found;
+      }
+      unlabelled?.(found);
+    }
+    return null;
+  };
+  const saved = findMapping(getState().mappings, media.id, ext.id, audio, 'anime');
+  const viaSaved = saved ? await attempt(saved.itemId, saved.title) : null;
+  if (viaSaved) return viaSaved;
+  const cands = await candidatesOn(ext.id, media, audio);
+  for (const c of cands) {
+    const r = await attempt(c.id, c.title);
+    if (r) return r;
+  }
+  if (cands.length) return null;
+  const slice = await findSeasonSlice(media, [ext]).catch(() => null);
+  return slice ? attempt(slice.itemId, slice.hit.title) : null;
+}
+
+const PER_SOURCE_MS = 30_000;
+/** After the first source that plays: how long a better quality may still come in. */
+const BETTER_MS = 1800;
+const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
+
+/**
+ * Asks every source at once. A 1080p (or better) one is taken as soon as it has been checked; a lower one waits
+ * a moment for something better. Less likely sources (18+, recently failing) are only asked if the rest has nothing.
+ */
+export async function findBestSource(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
+  let spare: FoundSource | null = null;
+  const alive = opt.alive ?? (() => true);
+  const wave = (list: ExtMeta[]) =>
+    new Promise<FoundSource | null>((resolve) => {
+      const found: FoundSource[] = [];
+      let left = list.length;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = () => {
+        clearTimeout(timer);
+        resolve(found.sort((a, b) => b.quality - a.quality || a.ms - b.ms)[0] ?? null);
+      };
+      if (!left) return finish();
+      for (const ext of list) {
+        void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f)), PER_SOURCE_MS)
+          .catch(() => null)
+          .then((r) => {
+            left--;
+            if (r) {
+              found.push(r);
+              if (r.quality >= 1080) return finish();
+              timer ??= setTimeout(finish, BETTER_MS);
+            }
+            if (!left || !alive()) finish();
+          });
+      }
+    });
+  const all = videoSources(media);
+  const keep = (e: ExtMeta) => !opt.skip?.includes(e.id);
+  const waves = opt.only ? [opt.only] : [all.first.filter(keep), all.rest.filter(keep)];
+  for (const w of waves) {
+    const best = await wave(w);
+    if (best || !alive()) return { best, unlabelled: spare };
+  }
+  return { best: null, unlabelled: spare };
+}
+
+/** Remembers where a title was found, for this audio. `prefer`: also open it on this source from now on. */
+export function linkSource(mediaId: number, f: Pick<FoundSource, 'extId' | 'itemId' | 'title'>, audio: Audio, prefer = true) {
+  const s = getState();
+  const key = mappingKey(mediaId, f.extId, audio, 'anime');
+  const cur = s.mappings[key];
+  if (cur?.itemId !== f.itemId) setState('mappings', { ...s.mappings, [key]: { extId: f.extId, itemId: f.itemId, title: f.title } });
+  if (prefer && s.preferredSource[mediaId] !== f.extId) setState('preferredSource', { ...getState().preferredSource, [mediaId]: f.extId });
+}
+
+/** Auto picks the source; Manual keeps the one you chose for this title. */
+export const isManualSource = (mediaId: number) => !!getState().manualSource[mediaId];
+export function setManualSource(mediaId: number, manual: boolean) {
+  const all = { ...getState().manualSource };
+  if (manual) all[mediaId] = true;
+  else delete all[mediaId];
+  setState('manualSource', all);
+}
+
+// What Auto last chose, so opening a title again doesn't ask every source again.
+const PICK_KEY = 'lumina.autoPick.v1';
+const PICK_MS = 12 * 3600_000;
+type Pick_ = { at: number; extId: string; quality: number };
+const picks = (): Record<string, Pick_> => {
+  try {
+    return JSON.parse(localStorage.getItem(PICK_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+};
+export function lastPick(mediaId: number, audio: Audio): Pick_ | null {
+  const p = picks()[`${mediaId}:${audio}`];
+  return p && Date.now() - p.at < PICK_MS && getState().installed[p.extId] && !sourceDown(p.extId) ? p : null;
+}
+export function rememberPick(mediaId: number, audio: Audio, f: Pick<FoundSource, 'extId' | 'quality'>) {
+  const all = picks();
+  all[`${mediaId}:${audio}`] = { at: Date.now(), extId: f.extId, quality: f.quality };
+  for (const k of Object.keys(all)) if (Date.now() - all[k].at > PICK_MS) delete all[k];
+  try {
+    localStorage.setItem(PICK_KEY, JSON.stringify(all));
+  } catch {
+    /* only saves a search */
+  }
+}
+export function forgetPick(mediaId: number, audio: Audio) {
+  const all = picks();
+  delete all[`${mediaId}:${audio}`];
+  localStorage.setItem(PICK_KEY, JSON.stringify(all));
+}

@@ -1,0 +1,23 @@
+{
+  "plugins": ["react", "typescript"],
+  "categories": { "correctness": "off" },
+  "rules": {
+    "react/rules-of-hooks": "error",
+    "react/jsx-key": "error",
+    "react/no-direct-mutation-state": "error",
+    "no-dupe-keys": "error",
+    "no-dupe-else-if": "error",
+    "no-duplicate-case": "error",
+    "no-unreachable": "error",
+    "no-self-assign": "error",
+    "no-self-compare": "error",
+    "no-const-assign": "error",
+    "no-unsafe-finally": "error",
+    "no-unsafe-negation": "error",
+    "use-isnan": "error",
+    "valid-typeof": "error",
+    "no-loss-of-precision": "error",
+    "no-sparse-arrays": "error",
+    "no-async-promise-executor": "error"
+  }
+}

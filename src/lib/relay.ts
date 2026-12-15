@@ -138,6 +138,7 @@ class Broker {
   private ping: number | undefined;
   private closed = false;
   private retry = 0;
+  private noted = false;
   /** When anything last arrived from the broker (its ping answers included). */
   private lastRx = 0;
   constructor(
@@ -168,7 +169,11 @@ class Broker {
     };
     ws.onclose = ws.onerror = () => {
       if (this.ws !== ws) return;
-      if (!this.ready) logNote('warn', `Relay unreachable: ${this.url}`);
+      // Said once per outage, and not when it's this device that is offline.
+      if (!this.ready && !this.noted && navigator.onLine !== false) {
+        this.noted = true;
+        logNote('warn', `Relay unreachable: ${this.url}`);
+      }
       this.ready = false;
       this.ws = null;
       clearInterval(this.ping);
@@ -178,6 +183,8 @@ class Broker {
   private later() {
     if (this.closed) return;
     const ws = this.ws;
+    // Offline: no use knocking. The 'online' event (see Relay) reconnects at once.
+    if (navigator.onLine === false) return;
     setTimeout(() => this.ws === ws && !this.ws && this.connect(), Math.min(this.retry > 6 ? 60_000 : 15_000, 1000 * 2 ** this.retry++));
   }
   private feed(chunk: Uint8Array) {
@@ -211,6 +218,7 @@ class Broker {
       // CONNACK
       if (body[1] !== 0) return this.ws?.close();
       this.ready = true;
+      this.noted = false;
       this.retry = 0;
       for (const t of this.topics()) this.subscribe(t);
       this.lastRx = Date.now();
@@ -264,9 +272,10 @@ class Broker {
     const id = this.pid++ & 0xffff || 1;
     this.ws.send(packet(0x82, [...u16(id), ...mstr(topic), 0]));
   }
-  publish(topic: string, payload: Uint8Array) {
+  /** `keep`: the relay holds on to it (one per topic) and gives it to whoever subscribes later. */
+  publish(topic: string, payload: Uint8Array, keep = false) {
     if (!this.ready || this.ws?.readyState !== 1 || this.stale()) return false;
-    this.ws.send(packet(0x30, [...mstr(topic), ...payload]));
+    this.ws.send(packet(keep ? 0x31 : 0x30, [...mstr(topic), ...payload]));
     return true;
   }
   close() {
@@ -285,6 +294,8 @@ class Broker {
 export class Relay {
   private brokers: Broker[] = [];
   private handlers = new Map<string, Handler>();
+  /** The latest of each message to keep, for relays that connect later. */
+  private kept = new Map<string, Uint8Array>();
   private seen = new Map<string, number>();
   /** Messages sent through each broker on a topic we listen to, waiting for it to bring them back. */
   private waiting = new Map<Broker, Map<string, number>>();
@@ -296,20 +307,34 @@ export class Relay {
     live.add(this);
     // A broker that takes messages but doesn't pass them on (it happens: overloaded, half-broken) is caught by
     // its own copy not coming back, and reconnected; the others carried the message meanwhile.
+    let lastLook = Date.now();
     this.watchdog = setInterval(() => {
       const now = Date.now();
+      const gap = now - lastLook;
+      lastLook = now;
+      // The device slept (or froze the app): every answer looks late, and it isn't the relays' fault.
+      if (gap > 12_000 || navigator.onLine === false) {
+        for (const ids of this.waiting.values()) ids.clear();
+        if (gap > 12_000) this.check();
+        return;
+      }
+      const slow: Broker[] = [];
       for (const [b, ids] of this.waiting) {
         let late = false;
         for (const [id, at] of ids) {
           if (now - at > 8000) (late = true), ids.delete(id);
         }
         if (late && b.ready) {
-          logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
+          slow.push(b);
           b.reconnect();
         }
       }
+      // All of them at once is this device's connection, not the relays.
+      if (slow.length && slow.length < Math.max(2, this.brokers.length)) for (const b of slow) logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
     }, 4000);
+    window.addEventListener('online', this.onOnline);
   }
+  private onOnline = () => this.check();
   /** Uses this list of relays from now on: new ones connect, ones no longer listed are closed. Live, no restart. */
   useBrokers(urls: string[]) {
     const keep = this.brokers.filter((b) => urls.includes(b.url));
@@ -322,7 +347,11 @@ export class Relay {
           u,
           () => [...this.handlers.keys()],
           (t, p) => this.deliver(t, p, b),
-          () => setTimeout(() => this.onUp?.(), 300),
+          () => {
+            // It connected after these were left on the others: it gets them too.
+            for (const [topic, bytes] of this.kept) b.publish(topic, bytes, true);
+            setTimeout(() => this.onUp?.(), 300);
+          },
         );
         return b;
       });
@@ -336,13 +365,14 @@ export class Relay {
   upCount() {
     return this.brokers.filter((b) => b.ready && !b.stale()).length;
   }
-  /** Resolves once at least one broker is connected (or after `ms`). */
-  whenReady(ms = 8000) {
+  /** Resolves once at least one broker is connected (or after `ms`). `min`: how many to hope for; true if any is up. */
+  whenReady(ms = 8000, min = 1) {
     return new Promise<boolean>((res) => {
       const t0 = Date.now();
       const tick = () => {
-        if (this.brokers.some((b) => b.ready)) return res(true);
-        if (Date.now() - t0 > ms) return res(false);
+        const up = this.brokers.filter((b) => b.ready).length;
+        if (up >= Math.min(min, this.brokers.length)) return res(true);
+        if (Date.now() - t0 > ms) return res(up > 0);
         setTimeout(tick, 100);
       };
       tick();
@@ -385,6 +415,28 @@ export class Relay {
     }
     return any;
   }
+  /** Leaves a ready-made message (see `wrap`) on every relay, for devices that come online later. */
+  keep(topic: string, text: string): boolean {
+    const bytes = enc.encode(text);
+    if (bytes.length > 60_000) return false;
+    this.kept.set(topic, bytes);
+    let any = false;
+    for (const b of this.brokers) any = b.publish(topic, bytes, true) || any;
+    return any;
+  }
+  /** Takes a kept message off the relays. */
+  clear(topic: string) {
+    const none = new Uint8Array(0);
+    this.kept.set(topic, none);
+    for (const b of this.brokers) b.publish(topic, none, true);
+  }
+  /** Hands in a message that came another way (Android fetches them while the app is closed). */
+  feed(topic: string, text: string) {
+    this.deliver(topic, enc.encode(text));
+  }
+  urls() {
+    return this.brokers.map((b) => b.url);
+  }
   private deliver(topic: string, payload: Uint8Array, from?: Broker) {
     const h = this.handlers.get(topic);
     if (!h) return;
@@ -408,9 +460,13 @@ export class Relay {
     for (const b of this.brokers) b.close();
     this.handlers.clear();
     clearInterval(this.watchdog);
+    window.removeEventListener('online', this.onOnline);
     live.delete(this);
   }
 }
+
+/** A payload in the envelope every relay message uses. */
+export const wrap = (payload: unknown) => JSON.stringify({ i: Math.random().toString(36).slice(2, 12), p: payload });
 
 type Ev = 'open' | 'data' | 'close' | 'error';
 

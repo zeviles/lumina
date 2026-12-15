@@ -23,7 +23,9 @@ export interface Media {
   averageScore?: number | null;
   popularity?: number | null;
   genres: string[];
-  tags?: { name: string; isAdult: boolean }[];
+  /** rank: how many people agree the tag fits, 0 – 100. */
+  tags?: { name: string; isAdult: boolean; rank?: number }[];
+  startDate?: { year?: number | null };
   isAdult: boolean;
   synonyms?: string[];
   /** ISO country code: JP, KR, CN, TW. */
@@ -72,7 +74,8 @@ export const MEDIA_FIELDS = `
   bannerImage
   description(asHtml: false)
   type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
-  tags { name isAdult }
+  tags { name isAdult rank }
+  startDate { year }
   nextAiringEpisode { episode airingAt }
   trailer { id site }
   studios(isMain: true) { nodes { name } }

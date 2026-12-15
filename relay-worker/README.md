@@ -1,7 +1,8 @@
 # Lumina relay
 
 Lumina's own sync relay for device sync and watch parties: a small MQTT-over-WebSocket broker that runs on
-Cloudflare Workers' free plan. Everything Lumina sends through it is already end-to-end encrypted, and nothing is stored.
+Cloudflare Workers' free plan. Everything Lumina sends through it is already end-to-end encrypted. It keeps only
+each device's latest encrypted copy (so a device that was off can catch up), for 30 days; everything else is passed on and gone.
 
 ## Put it online (once)
 
@@ -14,5 +15,7 @@ Cloudflare Workers' free plan. Everything Lumina sends through it is already end
 3. Wrangler prints the address, like `https://lumina-relay.<your-name>.workers.dev`.
 4. In Lumina: Settings → Sync with another device → Own relay, enter `wss://lumina-relay.<your-name>.workers.dev`
    on every device (or have it built into the next release as the default).
+
+Already running an older version? Run `npx wrangler deploy` again: copies for offline devices need this one.
 
 The public relays stay in use alongside it, so sync still works if this one is ever down.

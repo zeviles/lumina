@@ -3,6 +3,12 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 const invoke = (channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args);
 
 contextBridge.exposeInMainWorld('lumina', {
+  // The window is about to close: what `fn` returns is waited for (briefly) first.
+  onClosing: (fn: () => Promise<unknown>) => {
+    const l = () => void Promise.resolve(fn()).catch(() => {}).then(() => ipcRenderer.send('app:closing-done'));
+    ipcRenderer.on('app:closing', l);
+    return () => ipcRenderer.removeListener('app:closing', l);
+  },
   platform: process.platform,
   proxyBase: 'lumina-media://proxy/',
   dlBase: 'lumina-media://dl/',

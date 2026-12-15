@@ -487,6 +487,24 @@ public class LuminaNativePlugin extends Plugin {
         call.resolve();
     }
 
+    /** Device sync in the background: sealed snapshots to leave on the relays, and what to fetch (see SyncWorker). */
+    @PluginMethod
+    public void setSyncJob(PluginCall call) {
+        try {
+            SyncWorker.setJob(getContext().getApplicationContext(), call.getString("job", "{}"));
+            call.resolve();
+        } catch (Exception e) {
+            call.reject("Couldn't schedule background sync: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void takeSynced(PluginCall call) {
+        JSObject r = new JSObject();
+        r.put("list", SyncWorker.take(getContext().getApplicationContext()));
+        call.resolve(r);
+    }
+
     /** A page a notification asked to open, once. */
     @PluginMethod
     public void takeOpen(PluginCall call) {

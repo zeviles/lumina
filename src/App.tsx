@@ -2,7 +2,9 @@ import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
-import { BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
+import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
+import { artPalette, useArt, type Palette } from './lib/backdrop';
+import { Backdrop } from './components/Backdrop';
 import { UI_FONTS } from './lib/uiFonts';
 import { createPortal } from 'react-dom';
 
@@ -99,18 +101,32 @@ const NAV: NavItem[] = [
 const SECTION: Partial<Record<Route['name'], Route['name']>> = { source: 'browse', sourceItem: 'browse', anime: 'search' };
 
 /** Applies the appearance settings as CSS variables. */
-function useAppearance() {
+function useAppearance(): string[] {
   const s = useAppState((st) => st.settings);
+  // Adaptive: the colours of the title on screen, kept until the next one's are known.
+  const art = useArt();
+  const adaptive = s.theme === ADAPTIVE;
+  const [found, setFound] = useState<Palette | null>(null);
+  useEffect(() => {
+    if (!adaptive || !art) return;
+    let alive = true;
+    void artPalette(art).then((p) => alive && p && setFound(p));
+    return () => {
+      alive = false;
+    };
+  }, [adaptive, art]);
+  const t = adaptive && found ? found : s.theme === 'custom' ? { ...DEFAULT_CUSTOM, ...s.customTheme } : themeById(s.theme);
   useEffect(() => {
     const r = document.documentElement.style;
-    r.setProperty('--hue', String(s.accentHue));
-    r.setProperty('--acc-sat', `${s.accentSat}%`);
+    r.setProperty('--hue', String(adaptive && found ? found.hue : s.accentHue));
+    r.setProperty('--acc-sat', `${adaptive && found ? found.sat : s.accentSat}%`);
+    r.setProperty('--glow', String(s.cardGlow ?? 0));
+    document.documentElement.classList.toggle('card-glow', (s.cardGlow ?? 0) > 0);
     r.setProperty('--glass-a', String(s.glassOpacity));
     r.setProperty('--blur-px', `${s.blurRadius}px`);
     document.documentElement.classList.toggle('oled', s.oled);
     document.documentElement.classList.toggle('window-effect', !s.oled && (window.lumina.windowEffect ?? 'none') !== 'none');
     // Theme backdrop colours and style.
-    const t = s.theme === 'custom' ? { ...DEFAULT_CUSTOM, ...s.customTheme } : themeById(s.theme);
     t.c.forEach((c, i) => r.setProperty(`--t${i + 1}`, c));
     r.setProperty('--bg', s.oled ? '#000' : t.base);
     r.setProperty('--bg-2', s.oled ? '#000' : t.base);
@@ -121,7 +137,8 @@ function useAppearance() {
     r.setProperty('--ui-scale', String(s.uiScale ?? 1));
     const font = UI_FONTS.find((x) => x.id === s.uiFont) ?? UI_FONTS[0];
     r.setProperty('--ui-font', font.css);
-  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, s.uiFont]);
+  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, s.uiFont, s.cardGlow, adaptive, found]);
+  return [...t.c, t.base];
 }
 
 /** Background jobs: send queued AniList changes, check repos and library for updates. */
@@ -223,7 +240,7 @@ export function App() {
   const tasks = useDownloadTasks();
   const activeDownloads = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued').length;
   const extUpd = extUpdates(installed, repoData).length;
-  useAppearance();
+  const bgColors = useAppearance();
   useBackgroundJobs();
 
   useEffect(() => {
@@ -314,7 +331,7 @@ export function App() {
 
   return (
     <div className={cx('app', `os-${window.lumina.platform}`, collapsed && 'rail-collapsed', (player || reader) && 'overlay-open')}>
-      <Backdrop />
+      <Backdrop colors={bgColors} />
       <aside className="sidebar glass strong">
         <div className="logo">
           <button className="icon-btn rail-toggle no-drag" onClick={() => updateSettings({ railCollapsed: !collapsed })} title="Collapse sidebar (Ctrl+B)">
@@ -465,19 +482,6 @@ export function App() {
       <UpdatePrompt />
       <Toasts />
       <CloudflareCheck />
-    </div>
-  );
-}
-
-function Backdrop() {
-  return (
-    <div className="backdrop" aria-hidden>
-      <span className="blob b1" />
-      <span className="blob b2" />
-      <span className="blob b3" />
-      <span className="blob b4" />
-      <span className="waves" />
-      <span className="grain" />
     </div>
   );
 }

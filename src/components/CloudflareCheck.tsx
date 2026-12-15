@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 /**
  * A site's Cloudflare check, inside Lumina. When Lumina needs a site's check, this panel opens and the check
- * page itself is laid exactly over the panel's frame, so you tick the real box (Cloudflare doesn't accept clicks
- * passed on by software). The panel closes by itself once you're through.
+ * page itself (part of Lumina's own window, no other browser) is laid over the panel's frame for you to tick the box.
+ * The panel closes by itself once you're through.
  */
 export function CloudflareCheck() {
   const [host, setHost] = useState('');
@@ -55,7 +55,7 @@ export function CloudflareCheck() {
             Cancel
           </button>
         </div>
-        {/* The check page itself opens right over this frame. */}
+        {/* The check page opens right over this frame, inside Lumina's window. */}
         <div ref={slot} className="cf-check-slot" onClick={() => window.dispatchEvent(new Event('resize'))}>
           <div className="cf-check-wait">Opening the check…</div>
         </div>

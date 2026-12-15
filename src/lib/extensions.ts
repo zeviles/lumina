@@ -15,6 +15,7 @@ import type {
 } from '../types';
 import type { Media } from './anilist';
 import { detectLang } from './subtitles';
+import { isDubTitle as isDub, labelStreams, matchesAudio, qualityNum } from './audio';
 
 // ───────────── Error log (per extension, newest first) ─────────────
 export interface ExtLogEntry {
@@ -65,6 +66,7 @@ let outcomes: Record<string, boolean[]> = (() => {
   }
 })();
 const healthListeners = new Set<() => void>();
+const NOT_AN_OUTAGE = /has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required/i;
 function recordOutcome(id: string, ok: boolean) {
   const prev = outcomes[id] ?? [];
   // Avoid re-rendering on every successful call of a healthy source.
@@ -101,7 +103,8 @@ export async function callExt<T>(id: string, method: string, args: unknown[], au
   } catch (e: any) {
     const msg = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
     logError(id, method, args, msg);
-    if (tracked) recordOutcome(id, false);
+    // Being offline, a feature the source doesn't have, or a setting you haven't filled in isn't an outage.
+    if (tracked && navigator.onLine !== false && !NOT_AN_OUTAGE.test(msg)) recordOutcome(id, false);
     throw new Error(msg);
   }
 }
@@ -148,7 +151,7 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
   const p = withTimeout(callExt(id, 'search', [query, page, filters]), SEARCH_TIMEOUT_MS, 'The search')
     .then(toPage)
     .catch((e: Error) => {
-      if (DOWN_ERROR.test(e.message)) downUntil.set(id, { until: Date.now() + DOWN_MS, why: e.message.slice(0, 90) });
+      if (navigator.onLine && DOWN_ERROR.test(e.message)) downUntil.set(id, { until: Date.now() + DOWN_MS, why: e.message.slice(0, 90) });
       throw e;
     });
   if (plain) {
@@ -346,6 +349,31 @@ export function extMethods(meta: ExtMeta): Promise<string[]> {
   return methodCache.get(key)!;
 }
 
+/**
+ * Catalog extensions (AniList and the like) list titles but have no videos of their own. Known by name, or
+ * learned: every request for video failed, several times, and none ever worked.
+ */
+const NO_VIDEO_KEY = 'lumina.noVideo.v1';
+let noVideo: Record<string, number> = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(NO_VIDEO_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+})();
+export const callIsMetadataOnly = (id: string) => /(^|\.)(anilist|myanimelist|kitsu|simkl)$/i.test(id) || (noVideo[id] ?? 0) >= 4;
+function noteVideo(id: string, had: boolean) {
+  // -1: it has given videos before, so later failures are just failures.
+  const next = had ? -1 : noVideo[id] === -1 ? -1 : (noVideo[id] ?? 0) + 1;
+  if (next === noVideo[id]) return;
+  noVideo = { ...noVideo, [id]: next };
+  try {
+    localStorage.setItem(NO_VIDEO_KEY, JSON.stringify(noVideo));
+  } catch {
+    /* only a hint */
+  }
+}
+
 // Streams are cached so "next episode" can be resolved ahead of time. Working them out is the slow part of
 // starting an episode (some extensions take 5–10 s), while the links themselves usually stay good for hours.
 // So the lists are also kept on this device for a few hours: opening or resuming an episode again starts at once
@@ -390,12 +418,23 @@ export function forgetStreams(id: string, episodeId: string) {
   }
 }
 function askStreams(id: string, episodeId: string, a: Audio, key: string): Promise<ExtStream[]> {
-  const p = callExt<ExtStream[]>(id, 'getStreams', [episodeId], a).then((list) => {
-    keepStreams(key, list ?? []);
+  return callExt<ExtStream[]>(id, 'getStreams', [episodeId], a).then((raw) => {
+    const list = labelStreams(raw);
+    if (list.length) noteVideo(id, true);
+    if (hasWanted(list, a)) keepStreams(key, list);
+    else {
+      // Your audio isn't in it: it may be a server that was slow this once. Not kept, and asked again soon.
+      const c = streamCache.get(key);
+      if (c) c.at = Date.now() - STREAM_MEM_MS + 60_000;
+    }
     return list;
+  }, (e) => {
+    if (navigator.onLine) noteVideo(id, false);
+    throw e;
   });
-  return p;
 }
+/** A list that has the audio asked for, or that doesn't label audio at all. */
+const hasWanted = (list: ExtStream[], a: Audio) => list.length > 0 && (list.some((x) => matchesAudio(x, a)) || list.every((x) => !x.audio));
 export function sourceStreams(id: string, episodeId: string, audio?: Audio): Promise<ExtStream[]> {
   const a = audio ?? getState().settings.audio;
   const key = `${id}\u0000${episodeId}\u0000${a}`;
@@ -404,18 +443,25 @@ export function sourceStreams(id: string, episodeId: string, audio?: Audio): Pro
   // Many sources return sub and dub together: reuse the other audio's answer when it already has ours.
   const otherKey = `${id}\u0000${episodeId}\u0000${a === 'dub' ? 'sub' : 'dub'}`;
   const other = streamCache.get(otherKey);
-  const kept = readKept()[key] ?? readKept()[otherKey];
+  const all = readKept();
+  const usable = (k: { at: number; list: ExtStream[] } | undefined, ok: (l: ExtStream[]) => boolean) => {
+    if (!k || Date.now() - k.at >= STREAM_KEEP_MS) return null;
+    const list = labelStreams(k.list);
+    return ok(list) ? list : null;
+  };
+  // The other audio's answer only counts when it clearly has ours too: extensions are told which one you want.
+  const kept = usable(all[key], (l) => hasWanted(l, a)) ?? usable(all[otherKey], (l) => l.some((x) => matchesAudio(x, a)));
   let p: Promise<ExtStream[]>;
   if (other && Date.now() - other.at < STREAM_MEM_MS) {
     p = other.p.then(
-      (list) => (list.some((x) => x.audio === a) ? list : askStreams(id, episodeId, a, key)),
+      (list) => (list.some((x) => matchesAudio(x, a)) ? list : askStreams(id, episodeId, a, key)),
       () => askStreams(id, episodeId, a, key),
     );
-  } else if (kept && Date.now() - kept.at < STREAM_KEEP_MS && kept.list.some((x) => !x.audio || x.audio === a)) {
+  } else if (kept) {
     // Kept from earlier: used if its best link still answers (a fraction of a second), else asked afresh.
-    const best = sortStreams(kept.list, a)[0];
+    const best = sortStreams(kept, a)[0];
     p = probeStream(best, 2500).then(
-      () => kept.list,
+      () => kept,
       () => askStreams(id, episodeId, a, key),
     );
   } else p = askStreams(id, episodeId, a, key);
@@ -459,28 +505,67 @@ export async function playableUrl(url: string, headers?: Record<string, string>)
   return `${window.lumina.proxyBase}?k=${key}&u=${encodeURIComponent(url)}`;
 }
 
-const qualityNum = (q?: string) => parseInt(q ?? '', 10) || 0;
-
-/** Asks a stream's host for its first bytes; resolves with how long it took, or rejects if it doesn't answer. */
-async function probeStream(s: ExtStream, timeoutMs: number): Promise<number> {
+export interface Probe {
+  ms: number;
+  /** The best height found in the playlist (0 = it doesn't say). */
+  height: number;
+  /** Languages of separate audio tracks in the playlist. */
+  langs: string[];
+}
+const readText = async (url: string, signal: AbortSignal) => {
+  const res = await fetch(url, { signal });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  if (!text.includes('#EXT')) throw new Error('not a playlist');
+  return text;
+};
+/** The first address listed in a playlist, resolved against it. */
+const firstUri = (text: string, base: string) => {
+  const line = text.split(/\r?\n/).find((l) => l.trim() && !l.startsWith('#'));
+  if (!line) throw new Error('empty playlist');
+  return new URL(line.trim(), base).href;
+};
+/** Opens an address just far enough to see that real data comes back, then drops the connection. */
+async function firstBytes(url: string, signal: AbortSignal, range: boolean) {
+  const res = await fetch(url, { signal, headers: range ? { Range: 'bytes=0-1023' } : {} });
+  if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
+  if (/text\/html|application\/json/i.test(res.headers.get('content-type') ?? '')) throw new Error('not a video');
+  const reader = res.body?.getReader();
+  const got = await reader?.read();
+  void reader?.cancel().catch(() => {});
+  if (!got?.value?.length) throw new Error('no data');
+}
+/**
+ * Checks that a stream answers. `deep` follows an HLS stream down to its first piece of video, so a playlist
+ * whose video is gone doesn't pass.
+ */
+export async function inspectStream(s: ExtStream, timeoutMs: number, deep = false): Promise<Probe> {
   const started = performance.now();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
     const url = await playableUrl(s.url, s.headers);
-    const res = await fetch(url, { signal: ctl.signal, headers: s.type === 'hls' ? {} : { Range: 'bytes=0-1023' } });
-    if (!res.ok && res.status !== 206) throw new Error(`HTTP ${res.status}`);
+    const out: Probe = { ms: 0, height: 0, langs: [] };
     if (s.type === 'hls') {
-      const text = await res.text();
-      if (!text.includes('#EXT')) throw new Error('not a playlist');
-    } else {
-      void res.body?.cancel().catch(() => {});
-    }
-    return performance.now() - started;
+      let text = await readText(url, ctl.signal);
+      out.height = Math.max(0, ...[...text.matchAll(/RESOLUTION=\d+x(\d+)/g)].map((m) => Number(m[1])));
+      out.langs = [...text.matchAll(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*/g)].map((m) => (/LANGUAGE="([^"]+)"/.exec(m[0])?.[1] ?? /NAME="([^"]+)"/.exec(m[0])?.[1] ?? '').toLowerCase());
+      if (deep) {
+        let at = url;
+        if (text.includes('#EXT-X-STREAM-INF')) {
+          at = firstUri(text, url);
+          text = await readText(at, ctl.signal);
+        }
+        await firstBytes(firstUri(text, at), ctl.signal, false);
+      }
+    } else await firstBytes(url, ctl.signal, true);
+    out.ms = performance.now() - started;
+    return out;
   } finally {
     clearTimeout(timer);
   }
 }
+const probeStream = (s: ExtStream, timeoutMs: number) => inspectStream(s, timeoutMs).then((p) => p.ms);
 
 /**
  * Puts a stream that answers quickly first. The best few (by audio and quality) are asked at once; the
@@ -558,19 +643,21 @@ export function preferMirror(mediaId: number, extId: string, streams: ExtStream[
   if (!exact.length && !sameHost.length) return streams;
   // Only within the right audio: a dub mirror never jumps ahead of the sub you asked for.
   const first = streams[0]?.audio;
-  const ok = (x: ExtStream) => !first || !x.audio || x.audio === first;
+  const top = qualityNum(streams[0]?.quality);
+  // …and never a lower quality ahead of a higher one.
+  const ok = (x: ExtStream) => (!first || !x.audio || x.audio === first) && qualityNum(x.quality) >= top;
   const front = [...exact, ...sameHost].filter(ok);
   return [...front, ...streams.filter((x) => !front.includes(x))];
 }
 
-export function sortStreams(streams: ExtStream[], audio: Audio): ExtStream[] {
-  return [...streams].sort((a, b) => {
-    const am = !a.audio || a.audio === audio ? 1 : 0;
-    const bm = !b.audio || b.audio === audio ? 1 : 0;
-    if (am !== bm) return bm - am;
-    return qualityNum(b.quality) - qualityNum(a.quality);
-  });
-}
+/** Your audio first, then the highest quality. */
+export const compareStreams = (audio: Audio) => (a: ExtStream, b: ExtStream) => {
+  const am = matchesAudio(a, audio) ? 2 : !a.audio ? 1 : 0;
+  const bm = matchesAudio(b, audio) ? 2 : !b.audio ? 1 : 0;
+  if (am !== bm) return bm - am;
+  return qualityNum(b.quality) - qualityNum(a.quality);
+};
+export const sortStreams = (streams: ExtStream[], audio: Audio): ExtStream[] => [...streams].sort(compareStreams(audio));
 
 const ORD: Record<string, string> = { first: '1', second: '2', third: '3', fourth: '4', fifth: '5', sixth: '6', seventh: '7', eighth: '8', ninth: '9', tenth: '10' };
 const ROMAN: Record<string, string> = { ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
@@ -616,7 +703,6 @@ export function findMapping(
   return base ?? (dub && !isDub(dub.title) ? dub : undefined);
 }
 
-const isDub = (t: string) => /[([]\s*(eng(lish)?\s*)?dub(bed)?\s*[)\]]|\bdub(bed)?\b/i.test(t);
 const stripAudio = (t: string) => t.replace(/[([]\s*(eng(lish)?\s*)?(dub(bed)?|sub(bed)?)\s*[)\]]/gi, ' ').replace(/\b(english )?(dub(bed)?|sub(bed)?)\b/gi, ' ');
 
 /** Tokens that only restate the default ("Season 1", "Part 1") and say nothing about which entry it is. */
@@ -671,32 +757,41 @@ export function langRank(e: Pick<ExtMeta, 'lang'>, mode: 'original' | 'english',
   return own.includes(l) ? 0 : multi ? 1 : l === 'en' ? 3 : 2;
 }
 
+/** "Hunter x Hunter (2011)" → "Hunter x Hunter": AniList adds a year to tell remakes apart, many sites don't. */
+const stripYear = (t: string) => t.replace(/\s*\((?:19|20)\d\d\)\s*$/, '');
+const namesOf = (media: Media) => [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter((t): t is string => !!t);
+/** True when a site's title only fits once the year is left out, so it could be the other version: check further. */
+export function fitsWithoutYear(media: Media, title: string) {
+  const names = namesOf(media);
+  return !names.some((n) => similarity(n, title) >= 0.95) && names.some((n) => stripYear(n) !== n && similarity(stripYear(n), title) === 1);
+}
+
 /** Every result scored against the show (0..1+), best first. */
-export function rankMatches(results: ExtSearchItem[], media: Media, audio?: Audio): { item: ExtSearchItem; score: number }[] {
-  const names = [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter(
-    (t): t is string => !!t,
-  );
+export function rankMatches(results: ExtSearchItem[], media: Media, audio?: Audio): { item: ExtSearchItem; score: number; fit: number }[] {
+  const names = namesOf(media);
   const native = media.title.native ? nativeKey(media.title.native) : '';
   const year = media.seasonYear ?? undefined;
-  const out: { item: ExtSearchItem; score: number }[] = [];
+  const out: { item: ExtSearchItem; score: number; fit: number }[] = [];
   for (const r of results) {
     let s = Math.max(0, ...names.map((n) => similarity(n, r.title)));
     // Raw (original-language) sources list titles in Japanese/Korean/Chinese script.
     if (native && nativeKey(r.title) === native) s = Math.max(s, 1);
+    if (s < 0.9 && !(year && r.year && r.year !== year) && fitsWithoutYear(media, r.title)) s = 0.9;
     if (s <= 0) continue;
     // Prefer the version matching the audio setting (sub by default) when a site lists sub and dub separately.
-    if (isDub(r.title) === (audio === 'dub')) s += 0.02;
+    const rightAudio = isDub(r.title) === (audio === 'dub');
+    if (rightAudio) s += 0.02;
     // Same year as AniList: a small nudge between remakes / same-name shows.
     if (year && r.year) s += r.year === year ? 0.03 : -0.03;
-    out.push({ item: r, score: s });
+    // `fit` says how sure the match is; the order puts the entry in your audio first among equally good ones.
+    out.push({ item: r, score: s + (rightAudio && audio && media.type !== 'MANGA' ? 0.06 : 0), fit: s });
   }
   return out.sort((x, y) => y.score - x.score);
 }
 
 /** Best result for this show, or undefined if nothing is close enough to pick without asking. */
 export function autoMatch(results: ExtSearchItem[], media: Media, audio?: Audio): ExtSearchItem | undefined {
-  const top = rankMatches(results, media, audio)[0];
-  return top && top.score >= 0.85 ? top.item : undefined;
+  return rankMatches(results, media, audio).find((x) => x.fit >= 0.85)?.item;
 }
 
 /** Search queries to try in turn for a show: English, romaji, then a couple of synonyms. */
@@ -704,7 +799,7 @@ export function searchQueries(media: Media): string[] {
   const out: string[] = [];
   for (const t of [media.title.english, media.title.romaji, ...(media.synonyms ?? []).slice(0, 2)]) {
     const q = t?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (q && !out.some((o) => o.toLowerCase() === q.toLowerCase())) out.push(q);
+    for (const x of q ? [q, stripYear(q)] : []) if (!out.some((o) => o.toLowerCase() === x.toLowerCase())) out.push(x);
   }
   // Then the main title without its subtitle ("Re:Zero − Starting Life in Another World" → "Re Zero"): sites
   // whose search is strict about extra words find it that way.

@@ -3,9 +3,12 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, preferResponsive, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
-import { findEpisodeElsewhere } from '../lib/sourceFinder';
+import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
+import { splitAudio } from '../lib/audio';
+import { useActiveArt } from '../lib/backdrop';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
@@ -125,6 +128,9 @@ export function pickSkips(results: any[], length: number): SkipRange[] {
   return out;
 }
 
+/** Shows you chose to play from a source that doesn't say its audio (until Lumina closes). */
+const allowUnlabelled = new Set<string>();
+
 export function Player(props: PlayerProps) {
   const audio = useAppState((s) => s.settings.audio);
   const online = props.kind === 'online';
@@ -139,6 +145,7 @@ export function Player(props: PlayerProps) {
   const epTitle = online ? ep!.title : props.task.episodeTitle;
   const malId = online ? props.malId : null;
   const cover = online ? props.cover : props.task.cover;
+  useActiveArt(cover);
   const queueIdx = online ? -1 : props.queue.findIndex((t) => t.id === props.task.id);
   const hasPrev = online ? props.index > 0 : queueIdx > 0;
   // The next episode is the next *number*: sources that list an episode twice (two cuts, a re-upload) used to
@@ -210,7 +217,7 @@ export function Player(props: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSub, streamSubs]);
   const [showControls, setShowControls] = useState(true);
-  const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed' | 'sleep'>('none');
+  const [menu, setMenu] = useState<'none' | 'subs' | 'quality' | 'speed' | 'sleep' | 'source'>('none');
   const [fit, setFit] = useState<Fit>(() => {
     const f = localStorage.getItem('lumina.fit') as Fit | null;
     return f && f in FIT_LABEL ? f : 'contain';
@@ -314,10 +321,21 @@ export function Player(props: PlayerProps) {
       : null;
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
-  const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch'>('streams');
+  const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch' | 'audio' | 'repos'>('streams');
   /** Set while moving to another source after this one failed: carry the exact moment over. */
   const carryRef = useRef(false);
   const switchingRef = useRef(false);
+  /** Goes up with every new episode, source or Sub/Dub choice: a search started before that is ignored. */
+  const searchId = useRef(0);
+  /** Nothing plays in your audio: what can be offered instead (never started by itself). */
+  const [missing, setMissing] = useState<{ unlabelled: FoundSource | null; repo: RepoFind | null; noAudio: boolean } | null>(null);
+  const missingRef = useRef(missing);
+  missingRef.current = missing;
+  const clearMissing = () => {
+    if (missingRef.current?.repo) void dropTrial(missingRef.current.repo.meta.id);
+    setMissing(null);
+  };
+  useEffect(() => () => void (missingRef.current?.repo && dropTrial(missingRef.current.repo.meta.id)), []);
   /** Sleep timer: pause at the end of this episode ('end'), at a time (ms), or never (null). */
   const [sleep, setSleep] = useState<'end' | number | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -476,8 +494,11 @@ export function Player(props: PlayerProps) {
       setSkips([]);
       skipLen.current = 0;
     }
+    const id = ++searchId.current;
+    switchingRef.current = false;
     if (props.kind !== 'online') return;
     let alive = true;
+    clearMissing();
     setStreams(null);
     setError('');
     setLoading(true);
@@ -485,31 +506,20 @@ export function Player(props: PlayerProps) {
     sourceStreams(props.extId, ep!.id, audio)
       .then(async (list) => {
         if (!alive) return;
-        const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(list ?? [], audio)) : sortStreams(list ?? [], audio);
-        if (!sorted.length) throw new Error('No playable streams found for this episode.');
-        if (sorted[0].audio && sorted[0].audio !== audio) {
-          // This source hasn't got your Sub/Dub for this episode: play what it has, and look on your other
-          // sources meanwhile. One that has it takes over from the same moment.
-          const from = props;
-          const other = sorted[0].audio.toUpperCase();
-          const t = toast(`No ${audio.toUpperCase()} here, playing ${other} while looking on your other sources…`, 'info', undefined, 20_000);
-          void fetchMedia(mediaId)
-            .then((media) => findEpisodeElsewhere(media, epNumber, audio, from.extId, true))
-            .then((win) => {
-              dismissToast(t);
-              if (!alive || !win) return void (alive && toast(`No ${audio.toUpperCase()} version on any of your sources, playing ${other}.`));
-              const st2 = getState();
-              const key = mappingKey(mediaId, win.extId, audio, 'anime');
-              if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title: win.title } });
-              toast(`${audio.toUpperCase()} found on ${st2.installed[win.extId]?.name ?? 'another source'}, switching…`, 'success');
-              carryRef.current = true;
-              openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
-            })
-            .catch(() => dismissToast(t));
+        if (!list?.length) throw new Error('No playable streams found for this episode.');
+        const link = findMapping(getState().mappings, mediaId, props.extId, audio);
+        const { ok, unknown } = splitAudio(list, audio, [link?.itemId === props.itemId ? link?.title : '', ep!.title], ep!.audio);
+        const usable = ok.length ? ok : allowUnlabelled.has(`${mediaId}:${props.extId}`) || mediaId <= 0 ? unknown : [];
+        if (!usable.length) {
+          // Sub and Dub are never swapped for each other: your other sources are asked for your choice instead.
+          void switchRef.current('', true);
+          return;
         }
+        const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(usable, audio)) : sortStreams(usable, audio);
+        const checked = checkedStreams(props.extId, ep!.id, audio);
         // Start on a mirror that actually answers (all of the best ones are asked at once).
-        if (sorted.length > 1) setPhase('mirror');
-        const ranked = await preferResponsive(sorted).catch(() => sorted);
+        if (!checked && sorted.length > 1) setPhase('mirror');
+        const ranked = checked ?? (await preferResponsive(sorted).catch(() => sorted));
         if (!alive) return;
         setStreams(ranked);
         setStreamIdx(0);
@@ -517,7 +527,7 @@ export function Player(props: PlayerProps) {
       .catch((e) => {
         if (!alive) return;
         // This source has nothing for the episode (or is down): look on the others before giving up.
-        void switchRef.current(e.message).then((ok) => !ok && !switchingRef.current && (setError((x) => x || e.message), setLoading(false)));
+        void switchRef.current(e.message).then((ok) => !ok && !switchingRef.current && id === searchId.current && (setError((x) => x || e.message), setLoading(false)));
       });
     return () => {
       alive = false;
@@ -525,44 +535,128 @@ export function Player(props: PlayerProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio, freshTry]);
 
+  /** Carries on from the same moment on another source (or another entry of this one). */
+  const playFound = (win: FoundSource, prefer: boolean) => {
+    if (props.kind !== 'online') return;
+    linkSource(mediaId, win, audio, prefer);
+    const sameVideo = win.extId === props.extId && win.episodes[win.index].id === ep!.id;
+    beginSwap();
+    savePosition();
+    carryRef.current = true;
+    openPlayer({ ...props, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
+    if (sameVideo) setFreshTry((n) => n + 1);
+  };
+
   /**
-   * Every stream of this source failed: find the same episode on another installed source and carry on from the
-   * same moment. All other sources are searched at once; the first one with a playable stream wins.
+   * This source can't play the episode (`noAudio`: it has it, but not in your Sub/Dub): every other source is
+   * asked at once, each one's video is checked, and the best that has your audio takes over from the same moment.
+   * After that the extensions in your repositories are tried. Never settles for the other audio.
    */
-  const switchSource = async (reason: string) => {
+  const switchSource = async (reason: string, noAudio = false): Promise<boolean> => {
     if (props.kind !== 'online' || mediaId <= 0 || switchingRef.current) return false;
     switchingRef.current = true;
+    const id = searchId.current;
+    const current = () => id === searchId.current;
     const from = props;
     beginSwap();
     savePosition();
     setError('');
     setLoading(true);
-    setPhase('switch');
+    setPhase(noAudio ? 'audio' : 'switch');
+    const AUDIO = audio.toUpperCase();
     try {
-      const st = getState();
       const media = await fetchMedia(mediaId);
-      // Every other source at once: your saved links first (cut and joined ones too), then by name, then cut out
-      // of an earlier season. One with your Sub/Dub choice wins over one without.
-      const win = await findEpisodeElsewhere(media, epNumber, audio, from.extId);
-      if (!win) throw new Error('not found');
-      const name = st.installed[win.extId]?.name ?? 'another source';
-      toast(`That source stopped working. Switched to ${name}, same spot.`, 'success');
-      // Next time this show starts on the source that worked.
-      const st2 = getState();
-      const key = mappingKey(mediaId, win.extId, audio, 'anime');
-      if (!st2.mappings[key]) setState('mappings', { ...st2.mappings, [key]: { extId: win.extId, itemId: win.itemId, title: win.title } });
-      setState('preferredSource', { ...st2.preferredSource, [mediaId]: win.extId });
-      carryRef.current = true;
-      openPlayer({ ...from, extId: win.extId, itemId: win.itemId, episodes: win.episodes, index: win.index });
-      return true;
-    } catch {
-      logNote('error', `No source could play ${title} ep ${epNumber}:`, reason);
-      setError(`${reason ? reason + ' ' : ''}No other installed source has this episode right now.`);
+      const { best, unlabelled } = await findBestSource(media, epNumber, audio, { skip: noAudio ? [] : [from.extId], alive: current });
+      if (!current()) return true;
+      if (best) {
+        const name = getState().installed[best.extId]?.name ?? 'another source';
+        toast(noAudio ? `${AUDIO} found on ${name}` : `That source stopped working. Switched to ${name}, same spot.`, 'success');
+        const manual = isManualSource(mediaId);
+        if (!manual) rememberPick(mediaId, audio, best);
+        playFound(best, !manual);
+        return true;
+      }
+      // None of your sources: the extensions in your repositories that you haven't installed.
+      setPhase('repos');
+      const repo = await findInRepos(media, 'anime', current, 12, async (ext) => !!(await tryOn(media, ext, epNumber, audio))).catch(() => null);
+      if (!current()) {
+        if (repo) void dropTrial(repo.meta.id);
+        return true;
+      }
+      setMissing({ unlabelled, repo, noAudio });
+      logNote('error', `No source could play ${title} ep ${epNumber} (${audio}):`, reason);
+      setError(
+        repo
+          ? `None of your sources has the ${AUDIO} of this episode right now, but ${repo.meta.name}${repo.meta.repoName ? ` (from ${repo.meta.repoName})` : ''} does.`
+          : `${reason ? reason + ' ' : ''}No ${AUDIO} of this episode on any of your sources or repositories right now.`,
+      );
+      setLoading(false);
+      return false;
+    } catch (e: any) {
+      if (!current()) return true;
+      setError(reason || e?.message || 'This episode could not be played.');
       setLoading(false);
       return false;
     } finally {
-      switchingRef.current = false;
+      if (current()) switchingRef.current = false;
     }
+  };
+  /** You picked a source in the player: play this episode there, from the same moment. */
+  const pickSource = async (extId: string | 'auto') => {
+    setMenu('none');
+    if (props.kind !== 'online' || mediaId <= 0) return;
+    const id = searchId.current;
+    const current = () => id === searchId.current;
+    const name = extId === 'auto' ? '' : (getState().installed[extId]?.name ?? 'that source');
+    const note = toast(extId === 'auto' ? 'Checking every source for the best video…' : `Looking on ${name}…`, 'info', undefined, 30_000);
+    try {
+      const media = await fetchMedia(mediaId);
+      let found: FoundSource | null = null;
+      if (extId === 'auto') {
+        setManualSource(mediaId, false);
+        forgetPick(mediaId, audio);
+        found = (await findBestSource(media, epNumber, audio, { alive: current })).best;
+      } else {
+        const ext = getState().installed[extId];
+        found = ext ? await tryOn(media, ext, epNumber, audio) : null;
+      }
+      if (!current()) return;
+      if (!found) return void toast(extId === 'auto' ? `No other source has the ${audio.toUpperCase()} right now` : `${name} has no working ${audio.toUpperCase()} of this episode`, 'error');
+      if (extId === 'auto') rememberPick(mediaId, audio, found);
+      else setManualSource(mediaId, true);
+      if (found.extId === props.extId && found.episodes[found.index].id === ep!.id) return void toast('Already on the best one', 'success');
+      playFound(found, true);
+    } catch (e: any) {
+      if (current()) toast(e?.message ?? 'Could not switch', 'error');
+    } finally {
+      dismissToast(note);
+    }
+  };
+  const installFound = () => {
+    const repo = missing?.repo;
+    if (!repo || props.kind !== 'online') return;
+    keepTrial(repo.meta.id);
+    const st = getState();
+    setState('installed', { ...st.installed, [repo.meta.id]: repo.installed });
+    setMissing(null);
+    missingRef.current = null;
+    setError('');
+    setLoading(true);
+    setPhase('switch');
+    toast(`${repo.meta.name} installed`, 'success');
+    void fetchMedia(mediaId)
+      .then((media) => tryOn(media, repo.installed, epNumber, audio))
+      .then((found) => {
+        if (!found) throw new Error(`${repo.meta.name} stopped answering. Try again in a moment.`);
+        playFound(found, true);
+      })
+      .catch((e) => (setError(e.message), setLoading(false)));
+  };
+  const playUnlabelled = () => {
+    const found = missing?.unlabelled;
+    if (!found) return;
+    allowUnlabelled.add(`${mediaId}:${found.extId}`);
+    playFound(found, false);
   };
   const switchRef = useRef(switchSource);
   switchRef.current = switchSource;
@@ -581,11 +675,13 @@ export function Player(props: PlayerProps) {
       const { extId: x, epId } = nowRef.current;
       refetched.current = `${x}|${epId}`;
       forgetStreams(x, epId);
+      dropChecked(x, epId);
       beginSwap();
       setFreshTry((n) => n + 1);
     } else {
+      const id = searchId.current;
       void switchRef.current(reason).then((ok) => {
-        if (!ok && !switchingRef.current) {
+        if (!ok && !switchingRef.current && id === searchId.current) {
           setError((e) => e || reason || 'This episode could not be played.');
           setLoading(false);
         }
@@ -790,6 +886,13 @@ export function Player(props: PlayerProps) {
           if (!alive) return;
           const named = nameTracks(h.subtitleTracks.map((t) => ({ label: t.name, lang: t.lang, hlsId: t.id, src: '' })));
           setStreamSubs(named.map((t) => ({ ...t, label: `${t.label} · Built-in` })));
+        });
+        // Both audios in one stream: play the one you chose.
+        h.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+          if (!alive || h.audioTracks.length < 2) return;
+          const want = getState().settings.audio === 'dub' ? /^en|english|dub/i : /^ja|^jp|japanese|original/i;
+          const at = h.audioTracks.findIndex((t) => want.test(t.lang ?? '') || want.test(t.name ?? ''));
+          if (at >= 0 && at !== h.audioTrack) h.audioTrack = at;
         });
         hls.loadSource(src);
         hls.attachMedia(v);
@@ -1049,7 +1152,7 @@ export function Player(props: PlayerProps) {
     // Resolve the next episode's streams ahead of time.
     if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {
       prefetched.current = true;
-      void sourceStreams(props.extId, props.episodes[props.index + 1].id, audio).catch(() => {});
+      void sourceStreams(props.extId, props.episodes[nextIndex].id, audio).catch(() => {});
     }
     if (!syncedRef.current && v.duration > 0 && v.currentTime / v.duration >= s.settings.syncThreshold) markWatched();
   };
@@ -1182,7 +1285,8 @@ export function Player(props: PlayerProps) {
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) void v.play();
+    // Interrupted by a pause or a new stream: nothing went wrong.
+    if (v.paused) void v.play().catch(() => {});
     else v.pause();
     setFlash({ play: !v.paused, at: Date.now() });
   };
@@ -1502,6 +1606,10 @@ export function Player(props: PlayerProps) {
                 ? 'Buffering…'
                 : phase === 'switch'
                   ? 'Finding this episode on another source…'
+                  : phase === 'audio'
+                  ? `Finding the ${audio.toUpperCase()} on your sources…`
+                  : phase === 'repos'
+                  ? 'Not on your sources: checking your repositories…'
                   : phase === 'streams'
                   ? 'Finding streams…'
                   : phase === 'mirror'
@@ -1649,6 +1757,26 @@ export function Player(props: PlayerProps) {
               {streams && streamIdx < streams.length - 1 && (
                 <button className="btn primary" onClick={() => setStreamIdx(streamIdx + 1)}>
                   Try next stream
+                </button>
+              )}
+              {missing?.repo && (
+                <button className="btn primary" onClick={installFound}>
+                  Install {missing.repo.meta.name} and play
+                </button>
+              )}
+              {missing && !missing.repo && (
+                <button className="btn primary" onClick={() => (clearMissing(), setFreshTry((n) => n + 1))}>
+                  Try again
+                </button>
+              )}
+              {missing?.unlabelled && (
+                <button className="btn glass" title="This source doesn't say whether it is dubbed" onClick={playUnlabelled}>
+                  Play {getState().installed[missing.unlabelled.extId]?.name ?? 'another source'} (audio not stated)
+                </button>
+              )}
+              {missing && (
+                <button className="btn glass" onClick={() => updateSettings({ audio: audio === 'dub' ? 'sub' : 'dub' })}>
+                  Switch to {audio === 'dub' ? 'SUB' : 'DUB'}
                 </button>
               )}
               <button className="btn glass" onClick={close}>Close</button>
@@ -1843,6 +1971,26 @@ export function Player(props: PlayerProps) {
               </div>
             )}
           </div>
+          {props.kind === 'online' && mediaId > 0 && (
+            <div className="menu-wrap">
+              <button className="btn sm glass player-source" onClick={() => setMenu(menu === 'source' ? 'none' : 'source')} title="Source">
+                {getState().installed[props.extId]?.name ?? 'Source'}
+              </button>
+              {menu === 'source' && (
+                <div className="menu glass strong">
+                  <div className="menu-title">Source</div>
+                  <button className={cx(!isManualSource(mediaId) && 'on')} onClick={() => void pickSource('auto')}>
+                    Auto · best that plays
+                  </button>
+                  {[...videoSources(null).first, ...videoSources(null).rest].map((e) => (
+                    <button key={e.id} className={cx(e.id === props.extId && 'on')} onClick={() => void pickSource(e.id)}>
+                      {e.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {streams && streams.length > 1 && (
             <div className="menu-wrap">
               <button className="btn sm glass" onClick={() => setMenu(menu === 'quality' ? 'none' : 'quality')}>

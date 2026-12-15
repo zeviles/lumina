@@ -49,7 +49,7 @@ function warmYouTube() {
   }
 }
 
-const useTrailers = () => getState().settings.trailerPreviews;
+const trailersOn = () => getState().settings.trailerPreviews;
 
 /** Phones show cards about 110 px wide: AniList's "large" cover (230 px) is plenty there and a fraction of the
  * data of the full-size one, so lists scroll smoother and use less mobile data. */
@@ -66,7 +66,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const blur = useAppState((s) => s.settings.blurAdult) && media.isAdult;
 
   const enter = () => {
-    if (media.trailer?.site === 'youtube' && useTrailers()) warmYouTube();
+    if (media.trailer?.site === 'youtube' && trailersOn()) warmYouTube();
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());

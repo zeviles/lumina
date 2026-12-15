@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { cx } from '../lib/util';
-import { BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
+import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
+import { artPalette, BG_FILE_TYPES, clearOwnMedia, hexHsl, hslHex, ownMedia, setOwnMedia, useArt, type Palette } from '../lib/backdrop';
 import { UI_FONTS } from '../lib/uiFonts';
 import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
@@ -568,13 +569,19 @@ function Appearance() {
       </SettingRow>
       {!s.oled && (
         <>
-          <SettingRow title="Glass opacity">
+          <SettingRow title="Surface opacity" desc="How solid cards and menus are over the background.">
             <div className="range-wrap">
               <input type="range" min={0.2} max={0.95} step={0.05} value={s.glassOpacity} onChange={(e) => updateSettings({ glassOpacity: Number(e.target.value) })} />
               <span>{Math.round(s.glassOpacity * 100)}%</span>
             </div>
           </SettingRow>
-          <SettingRow title="Blur strength">
+          <SettingRow title="Card border glow" desc="A soft light in your accent colour around cards.">
+            <div className="range-wrap">
+              <input type="range" min={0} max={1} step={0.05} value={s.cardGlow ?? 0} onChange={(e) => updateSettings({ cardGlow: Number(e.target.value) })} />
+              <span>{Math.round((s.cardGlow ?? 0) * 100)}%</span>
+            </div>
+          </SettingRow>
+          <SettingRow title="Blur intensity">
             <div className="range-wrap">
               <input type="range" min={0} max={40} step={1} value={s.blurRadius} onChange={(e) => updateSettings({ blurRadius: Number(e.target.value) })} />
               <span>{s.blurRadius}px</span>
@@ -582,16 +589,26 @@ function Appearance() {
           </SettingRow>
         </>
       )}
-      <SettingRow title="Accent color">
+      <SettingRow title="Accent color" desc={s.theme === ADAPTIVE ? 'The Adaptive theme picks this from the artwork. Choosing a colour here switches to your own theme colours.' : undefined}>
         <div className="range-wrap hue">
-          <input type="range" min={0} max={360} step={1} value={s.accentHue} onChange={(e) => updateSettings({ accentHue: Number(e.target.value) })} />
+          <input
+            className="accent-pick"
+            type="color"
+            aria-label="Custom accent colour"
+            value={hslHex(s.accentHue, s.accentSat / 100, 0.59)}
+            onChange={(e) => {
+              const c = hexHsl(e.target.value);
+              updateSettings({ accentHue: c.h, accentSat: Math.round(Math.min(100, Math.max(0, c.s * 100))), ...(s.theme === ADAPTIVE ? { theme: 'lumina' } : {}) });
+            }}
+          />
+          <input type="range" min={0} max={360} step={1} value={s.accentHue} onChange={(e) => updateSettings({ accentHue: Number(e.target.value), ...(s.theme === ADAPTIVE ? { theme: 'lumina' } : {}) })} />
           <span className="swatch" />
           <button className="btn sm glass" onClick={() => updateSettings({ accentHue: 277, accentSat: 70 })}>Reset</button>
         </div>
       </SettingRow>
       <SettingRow title="Accent intensity">
         <div className="range-wrap">
-          <input type="range" min={30} max={100} step={1} value={s.accentSat} onChange={(e) => updateSettings({ accentSat: Number(e.target.value) })} />
+          <input type="range" min={0} max={100} step={1} value={s.accentSat} onChange={(e) => updateSettings({ accentSat: Number(e.target.value) })} />
           <span>{s.accentSat}%</span>
         </div>
       </SettingRow>
@@ -928,7 +945,13 @@ function ThemePicker() {
   const s = useAppState((st) => st.settings);
   const cur = s.theme ?? 'lumina';
   const custom = { ...DEFAULT_CUSTOM, ...s.customTheme };
+  const art = useArt();
+  const [artColors, setArtColors] = useState<Palette | null>(null);
+  useEffect(() => {
+    if (art) void artPalette(art).then(setArtColors);
+  }, [art]);
   const pick = (id: string) => {
+    if (id === ADAPTIVE) return updateSettings({ theme: ADAPTIVE });
     if (id === 'custom') return updateSettings({ theme: 'custom', accentHue: hueOf(custom.c[0]) });
     const t = themeById(id);
     updateSettings({ theme: id, accentHue: t.hue, accentSat: t.sat });
@@ -945,6 +968,14 @@ function ThemePicker() {
         <div className="setting-title">Theme</div>
         <div className="muted small">Sets the accent colour and the background gradient together. Fine-tune the accent below.</div>
         <div className="theme-grid">
+          <button
+            className={cx('theme-swatch', cur === ADAPTIVE && 'on')}
+            style={{ background: artColors ? themePreview(artColors.c, artColors.base) : 'conic-gradient(from 210deg at 50% 60%, #6a1b9a, #0e7490, #14532d, #a16207, #b91c1c, #6a1b9a)' }}
+            onClick={() => pick(ADAPTIVE)}
+            title="Colours from the cover of the title you're on, or the last one you watched"
+          >
+            Adaptive
+          </button>
           {THEMES.map((t) => (
             <button key={t.id} className={cx('theme-swatch', cur === t.id && 'on')} style={{ background: themePreview(t.c, t.base) }} onClick={() => pick(t.id)}>
               <span className="dot" style={{ background: `hsl(${t.hue} ${t.sat}% 60%)` }} />
@@ -970,9 +1001,7 @@ function ThemePicker() {
           </div>
         )}
       </div>
-      <SettingRow title="Background style">
-        <Segmented size="sm" value={s.bgStyle ?? 'mesh'} options={BG_STYLES.map((b) => ({ value: b.id, label: b.name }))} onChange={(v) => updateSettings({ bgStyle: v })} />
-      </SettingRow>
+      <BackgroundPicker colors={cur === ADAPTIVE && artColors ? [...artColors.c, artColors.base] : cur === 'custom' ? [...custom.c, custom.base] : [...themeById(cur).c, themeById(cur).base]} />
       {(s.bgStyle ?? 'mesh') !== 'plain' && (s.bgStyle ?? 'mesh') !== 'still' && (
         <SettingRow title="Animate the background" desc="Turn off to save battery.">
           <Toggle checked={s.bgMotion !== false} onChange={(v) => updateSettings({ bgMotion: v })} />
@@ -993,6 +1022,112 @@ function ThemePicker() {
           ))}
         </div>
       </SettingRow>
+    </>
+  );
+}
+
+const styleArt = (id: string, c: string[]) =>
+  ({
+    flow: `radial-gradient(60% 80% at 10% 15%, ${c[0]}, transparent 70%), radial-gradient(60% 80% at 95% 35%, ${c[1]}, transparent 70%), radial-gradient(70% 70% at 50% 110%, ${c[2]}, transparent 70%), ${c[4]}`,
+    borealis: `linear-gradient(172deg, transparent 12%, ${c[0]} 34%, transparent 52%), linear-gradient(186deg, transparent 22%, ${c[1]} 46%, transparent 66%), linear-gradient(0deg, ${c[3]}, ${c[4]})`,
+    frost: `linear-gradient(140deg, rgba(255,255,255,0.22), rgba(255,255,255,0.05) 55%), radial-gradient(80% 90% at 0% 0%, ${c[0]}, transparent 75%), radial-gradient(80% 90% at 100% 80%, ${c[1]}, transparent 75%), ${c[3]}`,
+    mesh: themePreview(c, c[4]),
+    aurora: `linear-gradient(165deg, ${c[0]} 8%, transparent 40%), linear-gradient(195deg, ${c[1]} 14%, transparent 55%), ${c[4]}`,
+    waves: `repeating-linear-gradient(115deg, transparent 0 14px, ${c[0]} 26px, transparent 40px), linear-gradient(0deg, ${c[2]}, ${c[4]})`,
+    still: `radial-gradient(90% 90% at 20% 10%, ${c[0]}, transparent 75%), ${c[4]}`,
+    plain: c[4],
+  })[id] ?? c[4];
+
+/** Background style, and your own picture or video. Every change shows behind this page as you make it. */
+function BackgroundPicker({ colors }: { colors: string[] }) {
+  const s = useAppState((st) => st.settings);
+  const cur = s.bgStyle ?? 'mesh';
+  const file = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const [own, setOwn] = useState<{ url: string; video: boolean } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void ownMedia().then((m) => alive && setOwn(m));
+    return () => {
+      alive = false;
+    };
+  }, [s.bgMedia?.at]);
+  const load = async (f?: File) => {
+    if (!f) return;
+    setBusy(true);
+    try {
+      await setOwnMedia(f);
+      toast('Background set', 'success');
+    } catch (e: any) {
+      toast(e.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <div className="setting-row col">
+        <div className="setting-title">Background</div>
+        <div className="muted small">Changes show right away behind this page.</div>
+        <div className="bg-grid">
+          {BG_STYLES.map((b) => (
+            <button
+              key={b.id}
+              className={cx('bg-swatch', cur === b.id && 'on')}
+              style={b.id === 'media' ? (own && !own.video ? { backgroundImage: `linear-gradient(0deg, rgba(0,0,0,0.55), transparent), url(${own.url})` } : { background: 'rgba(255,255,255,0.06)' }) : { background: styleArt(b.id, colors) }}
+              onClick={() => (b.id === 'media' && !own ? file.current?.click() : updateSettings({ bgStyle: b.id }))}
+            >
+              {b.name}
+              <small>{b.id === 'media' && s.bgMedia && own ? (own.video ? 'Video' : 'Picture') : b.note}</small>
+            </button>
+          ))}
+        </div>
+        <input
+          ref={file}
+          type="file"
+          hidden
+          accept={BG_FILE_TYPES}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            void load(f);
+          }}
+        />
+        {(cur === 'media' || own) && (
+          <div className="bg-own">
+            <button className="btn sm glass" disabled={busy} onClick={() => file.current?.click()}>
+              {busy ? 'Opening…' : own ? 'Choose another file…' : 'Choose a picture or video…'}
+            </button>
+            {own && (
+              <button className="btn sm ghost" onClick={() => void clearOwnMedia()}>
+                Remove
+              </button>
+            )}
+            <span className="muted small">{own && s.bgMedia ? s.bgMedia.name : 'PNG, JPG, WebP, GIF, MP4 or WebM.'} Stays on this device.</span>
+          </div>
+        )}
+      </div>
+      {cur === 'media' && own && !s.oled && (
+        <>
+          <SettingRow title="Background blur">
+            <div className="range-wrap">
+              <input type="range" min={0} max={40} step={1} value={s.bgBlur ?? 0} onChange={(e) => updateSettings({ bgBlur: Number(e.target.value) })} />
+              <span>{s.bgBlur ?? 0}px</span>
+            </div>
+          </SettingRow>
+          <SettingRow title="Dim automatically" desc="Darkens a bright picture or video, more at the edges, so text stays easy to read.">
+            <Toggle checked={s.bgAutoDim ?? true} onChange={(v) => updateSettings({ bgAutoDim: v })} />
+          </SettingRow>
+          {!(s.bgAutoDim ?? true) && (
+            <SettingRow title="Dimming">
+              <div className="range-wrap">
+                <input type="range" min={0} max={0.9} step={0.05} value={s.bgDim ?? 0.45} onChange={(e) => updateSettings({ bgDim: Number(e.target.value) })} />
+                <span>{Math.round((s.bgDim ?? 0.45) * 100)}%</span>
+              </div>
+            </SettingRow>
+          )}
+        </>
+      )}
     </>
   );
 }

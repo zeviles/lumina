@@ -246,7 +246,7 @@ private suspend fun load(apkPath: String): Loaded {
  * files and the APK's signature files (which would make the JVM reject the unsigned jar) stay out.
  */
 internal fun copyAssets(apk: File, jar: File) {
-    val skip = Regex("""^(classesd*.dex|AndroidManifest.xml|resources.arsc|res/.*|lib/.*|kotlin/.*.kotlin_builtins|META-INF/(MANIFEST.MF|.*.(SF|RSA|DSA|EC))|.*.class)$""", RegexOption.IGNORE_CASE)
+    val skip = Regex("""^(classes\d*\.dex|AndroidManifest\.xml|resources\.arsc|res/.*|lib/.*|kotlin/.*\.kotlin_builtins|META-INF/(MANIFEST\.MF|.*\.(SF|RSA|DSA|EC))|.*\.class)$""", RegexOption.IGNORE_CASE)
     runCatching {
         FileSystems.newFileSystem(URI("jar:${apk.toURI()}!/"), emptyMap<String, String>()).use { apkFs ->
             FileSystems.newFileSystem(URI("jar:${jar.toURI()}!/"), emptyMap<String, String>()).use { jarFs ->
@@ -323,7 +323,7 @@ private suspend fun call(apk: String, lang: String?, method: String, args: JsonA
         "getFilters" -> describeFilters(src.getFilterList())
         "getDetails" -> details(argStr(0), src.getAnimeDetails(anime(argStr(0))))
         "getEpisodes" -> episodes(episodeList(src, argStr(0)))
-        "getStreams" -> streams(src, argStr(0))
+        "getStreams" -> streams(src, argStr(0), argStr(1))
         else -> error("Aniyomi extensions don't implement $method()")
     }
 }
@@ -431,7 +431,25 @@ private fun overrides(src: AnimeHttpSource, vararg names: String): Boolean {
     return false
 }
 
-private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
+/** "dub", "sub", "dual" (both in one video) or null when the server's label doesn't say. */
+private val DUB_LABEL = Regex("""(?<![a-z])(?:eng(?:lish)?[ ._-]?)?dub(?:s|bed)?(?![a-z])|(?<![a-z])english audio(?![a-z])""")
+private val SUB_LABEL = Regex("""(?<![a-z])(?:hard|soft|h|s|v)?[ ._-]?sub(?:s|bed|title[sd]?)?(?![a-z])|(?<![a-z])(?:raw|japanese audio)(?![a-z])""")
+private val DUAL_LABEL = Regex("""(?<![a-z])(?:dual|multi)[ ._-]?audio(?![a-z])|(?<![a-z])sub(?:bed)? ?[&+/] ?dub(?:bed)?(?![a-z])|(?<![a-z])dub(?:bed)? ?[&+/] ?sub(?:bed)?(?![a-z])""")
+private fun audioOf(label: String): String? {
+    val q = label.lowercase()
+    return when {
+        DUAL_LABEL.containsMatchIn(q) -> "dual"
+        DUB_LABEL.containsMatchIn(q) -> "dub"
+        SUB_LABEL.containsMatchIn(q) -> "sub"
+        else -> null
+    }
+}
+
+/** The audio each video's server name gave, for videos whose own label doesn't say. */
+private val hosterAudio = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Video, String>())
+private fun audioOf(v: Video): String? = audioOf(v.quality) ?: hosterAudio[v]
+
+private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): List<Video> {
     // Only extensions that implement the hoster API use it; the rest resolve videos per episode.
     if (!overrides(src, "getHosterList", "hosterListParse", "hosterListRequest")) return src.getVideoList(ep)
     val hosters = try {
@@ -442,11 +460,14 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
     }
     // All servers at once, each with its own time limit. Once one server has given videos, the others get a
     // short grace period and whatever has answered by then is used: the episode starts in a few seconds
-    // instead of waiting on the slowest server (up to 25 s). Order is kept.
+    // instead of waiting on the slowest server (up to 25 s). Order is kept. While nothing has come in the audio
+    // asked for (dub servers often answer after the sub ones), the others get longer: up to 15 s.
     val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
     val videos = kotlinx.coroutines.coroutineScope {
         val firstOk = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val got = arrayOfNulls<List<Video>>(hosters.size)
+        val got = java.util.concurrent.atomic.AtomicReferenceArray<List<Video>?>(hosters.size)
+        fun soFar() = (0 until hosters.size).mapNotNull { got.get(it) }.flatten()
+        val names = hosters.map { h -> runCatching { audioOf(h.hosterName) }.getOrNull() }
         val jobs = hosters.mapIndexed { i, h ->
             async(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -458,7 +479,11 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
                                 }
                             }.awaitAll().filterNotNull()
                         }
-                    } ?: emptyList()).also { got[i] = it; if (it.isNotEmpty()) firstOk.complete(Unit) }
+                    } ?: emptyList()).also { list ->
+                        names[i]?.let { a -> list.forEach { v -> hosterAudio[v] = a } }
+                        got.set(i, list)
+                        if (list.isNotEmpty()) firstOk.complete(Unit)
+                    }
                 } catch (t: Throwable) {
                     if (t is kotlinx.coroutines.CancellationException) throw t
                     errors += t
@@ -471,10 +496,21 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode): List<Video> {
             all.onAwait { }
             firstOk.onAwait { }
         }
+        if (!all.isCompleted && want.isNotEmpty()) {
+            // Labels in use, but not the one asked for yet (or a server named after it still working): wait on.
+            fun missing(): Boolean {
+                val have = soFar().map { audioOf(it) }
+                if (have.any { it == want || it == "dual" }) return false
+                return have.any { it != null } || names.any { it == want }
+            }
+            kotlinx.coroutines.withTimeoutOrNull(15_000) {
+                while (!all.isCompleted && missing()) kotlinx.coroutines.delay(100)
+            }
+        }
         if (!all.isCompleted) kotlinx.coroutines.withTimeoutOrNull(3_000) { all.await() }
         jobs.forEach { it.cancel() }
         all.cancel()
-        got.filterNotNull().flatten()
+        soFar()
     }
     if (videos.isEmpty() && errors.isNotEmpty()) throw errors.first()
     return videos
@@ -498,12 +534,12 @@ private fun streamType(src: AnimeHttpSource, url: String, headers: okhttp3.Heade
     }.getOrDefault("mp4")
 }
 
-private suspend fun streams(src: AnimeHttpSource, episodeUrl: String): JsonArray {
+private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: String): JsonArray {
     val ep = SEpisode.create().apply {
         url = episodeUrl
         name = episodeNames[episodeUrl] ?: ""
     }
-    val resolved = videosOf(src, ep).mapNotNull { v ->
+    val resolved = videosOf(src, ep, want).mapNotNull { v ->
         val url = v.videoUrl?.takeIf { it.isNotBlank() }
             ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
         url?.let { v to it }
@@ -520,11 +556,7 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String): JsonArray
                     put("url", url)
                     put("type", types[i])
                     put("quality", v.quality)
-                    val q = v.quality.lowercase()
-                    when {
-                        Regex("""\bdub""").containsMatchIn(q) -> put("audio", "dub")
-                        Regex("""\bsub""").containsMatchIn(q) -> put("audio", "sub")
-                    }
+                    audioOf(v)?.let { put("audio", it) }
                     put("headers", buildJsonObject { headers.forEach { (k, value) -> put(k, value) } })
                     // Opening / ending times the source knows for this exact video (they line up with it,
                     // unlike crowd-sourced times taken from another cut of the episode).

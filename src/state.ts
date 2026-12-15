@@ -82,9 +82,23 @@ export interface Settings {
   subBg?: number;
   /** Theme id from lib/themes, or 'custom'. */
   theme?: string;
-  bgStyle?: 'mesh' | 'aurora' | 'waves' | 'still' | 'plain';
+  bgStyle?: import('./lib/themes').BgStyle;
+  /** Your own background (the file itself is kept on this device only). */
+  bgMedia?: { name: string; video: boolean; at: number } | null;
+  /** Blur of your own background, px. */
+  bgBlur?: number;
+  /** Darken your own background by its brightness; off: by bgDim (0 – 0.9). */
+  bgAutoDim?: boolean;
+  bgDim?: number;
+  /** Glow around cards, 0 – 1. */
+  cardGlow?: number;
+
   bgMotion?: boolean;
   customTheme?: { c: [string, string, string, string]; base: string };
+  /** Desktop: closing the window keeps Lumina (and device sync) running in the tray. */
+  closeToTray?: boolean;
+  /** Put new library titles into the categories their names fit (see autoSort.ts). */
+  autoCategories?: boolean;
   /** Interface text size, 0.85 – 1.2. */
   uiScale?: number;
   uiFont?: string;
@@ -297,6 +311,8 @@ export interface AppState {
   mappings: Record<string, SourceMapping>;
   /** Preferred extension per title, key = mediaId */
   preferredSource: Record<string, string>;
+  /** Titles whose source you chose yourself (Auto leaves them alone), key = mediaId */
+  manualSource: Record<string, boolean>;
   /** Resume positions, key = `${mediaId}:${episode}` */
   watch: Record<string, WatchPos>;
   /** Reader positions, key = `${mediaId}:${chapterId}` */
@@ -337,6 +353,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   extSettings: {},
   mappings: {},
   preferredSource: {},
+  manualSource: {},
   watch: {},
   readPos: {},
   readLocal: {},
@@ -390,7 +407,7 @@ export async function initState() {
 export const getState = () => state;
 
 /** Settings that belong to one device and are never synced to the others. */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['windowEffect', 'railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'appUpdateCheck', 'incognito', 'pinHash', 'showAdult', 'blurAdultV2', 'readerAutoNextV2'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['windowEffect', 'railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'appUpdateCheck', 'incognito', 'pinHash', 'showAdult', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'closeToTray'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

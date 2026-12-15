@@ -116,11 +116,13 @@ export interface ExtSubtitle {
   label?: string;
 }
 
+/** 'dual': both audios in one video. */
+export type StreamAudio = Audio | 'dual';
 export interface ExtStream {
   url: string;
   type: 'hls' | 'mp4';
   quality?: string;
-  audio?: Audio;
+  audio?: StreamAudio;
   /** Extra request headers (e.g. Referer) needed to load the stream. */
   headers?: Record<string, string>;
   subtitles?: ExtSubtitle[];

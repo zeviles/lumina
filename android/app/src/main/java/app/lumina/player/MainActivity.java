@@ -42,6 +42,17 @@ public class MainActivity extends BridgeActivity {
         inFront = true;
     }
 
+    /** Left the app or locked the screen: the system finishes syncing on its own. */
+    @Override
+    public void onStop() {
+        super.onStop();
+        try {
+            SyncWorker.now(getApplicationContext());
+        } catch (Exception ignored) {
+            /* the regular check still runs */
+        }
+    }
+
     @Override
     public void onPause() {
         inFront = false;

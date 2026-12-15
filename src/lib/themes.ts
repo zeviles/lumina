@@ -28,13 +28,17 @@ export const THEMES: Theme[] = [
   { id: 'mono', name: 'Graphite', hue: 240, sat: 8, base: '#0a0a0c', c: ['#27272a', '#3f3f46', '#18181b', '#09090b'] },
 ];
 
-export type BgStyle = 'mesh' | 'aurora' | 'waves' | 'still' | 'plain';
-export const BG_STYLES: { id: BgStyle; name: string }[] = [
-  { id: 'mesh', name: 'Mesh' },
-  { id: 'aurora', name: 'Aurora' },
-  { id: 'waves', name: 'Waves' },
-  { id: 'still', name: 'Still' },
-  { id: 'plain', name: 'Plain' },
+export type BgStyle = 'flow' | 'borealis' | 'frost' | 'mesh' | 'aurora' | 'waves' | 'still' | 'plain' | 'media';
+export const BG_STYLES: { id: BgStyle; name: string; note: string }[] = [
+  { id: 'flow', name: 'Living mesh', note: 'Flowing gradients' },
+  { id: 'borealis', name: 'Northern lights', note: 'Smooth aurora' },
+  { id: 'frost', name: 'Frosted glass', note: 'Acrylic, fine texture' },
+  { id: 'mesh', name: 'Soft mesh', note: 'Slow colour fields' },
+  { id: 'aurora', name: 'Ribbons', note: 'Drifting bands' },
+  { id: 'waves', name: 'Waves', note: 'Diagonal flow' },
+  { id: 'still', name: 'Still', note: 'No movement' },
+  { id: 'plain', name: 'Plain', note: 'One colour' },
+  { id: 'media', name: 'Your own', note: 'Picture or video' },
 ];
 
 export interface CustomTheme {
@@ -42,6 +46,9 @@ export interface CustomTheme {
   base: string;
 }
 export const DEFAULT_CUSTOM: CustomTheme = { c: ['#6a1b9a', '#0e7490', '#c2417d', '#1a0b2e'], base: '#08070d' };
+
+/** Takes its colours from the artwork of the title you're on. */
+export const ADAPTIVE = 'adaptive';
 
 export function themeById(id: string | undefined): Theme {
   return THEMES.find((t) => t.id === id) ?? THEMES[0];

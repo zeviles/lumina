@@ -18,6 +18,8 @@ interface NativePlugin {
   saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
   setWatchList(o: { list: string; enabled: boolean; ask: boolean }): Promise<void>;
   takeOpen(): Promise<{ open: string }>;
+  setSyncJob(o: { job: string }): Promise<void>;
+  takeSynced(): Promise<{ list: string }>;
   openVideo(o: { url: string; headers: Record<string, string>; title: string; hls: boolean }): Promise<void>;
   secureGet(o: { key: string }): Promise<{ value?: string }>;
   secureSet(o: { key: string; value: string }): Promise<void>;
@@ -345,17 +347,19 @@ function withApkInfo(meta: ExtMeta, info: any): ExtMeta {
   return meta;
 }
 
-async function callApkExtension(meta: ExtMeta, method: string, args: unknown[]) {
+async function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '') {
   const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
   if (method === '__methods') return methods;
   if (method === '__settings') return [];
   if (!methods.includes(method)) throw new Error(`${meta.apk} extensions don't implement ${method}()`);
-  return apkOp({ op: 'call', id: meta.id, lang: meta.lang, method, args: args ?? [] });
+  // The bridge waits for the servers of the audio you chose instead of stopping at the first ones to answer.
+  const full = method === 'getStreams' ? [args?.[0], audio] : (args ?? []);
+  return apkOp({ op: 'call', id: meta.id, lang: meta.lang, method, args: full });
 }
 
 async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>): Promise<unknown> {
   const apkMeta = getState().installed[id];
-  if (apkMeta?.apk) return callApkExtension(apkMeta, method, args);
+  if (apkMeta?.apk) return callApkExtension(apkMeta, method, args, String(ctx?.audio ?? ''));
   try {
     return await callExtensionOnce(id, method, args, ctx);
   } catch (e: any) {
@@ -441,6 +445,8 @@ export async function installAndroidBridge() {
         : (await Native.anilistBrowserLogin({ clientId: clientId.trim() })).token,
     saveFile: async (name, text) => (await Native.saveFile({ name, text })).path,
     watchList: (list, enabled, ask) => Native.setWatchList({ list: JSON.stringify(list), enabled, ask }),
+    syncJob: (job) => Native.setSyncJob({ job: JSON.stringify(job) }),
+    syncTake: async () => JSON.parse((await Native.takeSynced()).list || '[]'),
     takeOpen: async () => (await Native.takeOpen()).open,
     castVideo: (url, headers, title, hls) => Native.openVideo({ url, headers: headers ?? {}, title, hls }),
     anilistLogout: () => Native.clearCookies(),

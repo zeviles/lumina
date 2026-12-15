@@ -2,7 +2,9 @@
 // links the new device with all of them.
 import { useEffect, useState } from 'react';
 import {
+  cancelInvite,
   clearPairStatus,
+  createInvite,
   formatCode,
   leaveGroup,
   newPairingCode,
@@ -92,6 +94,7 @@ function OwnRelay() {
 
 export function DeviceSync() {
   const d = useDevices();
+  const tray = useAppState((s) => s.settings.closeToTray);
   const [code, setCode] = useState('');
   const [name, setName] = useState(d.name);
   useEffect(() => setName(d.name), [d.name]);
@@ -103,9 +106,19 @@ export function DeviceSync() {
     renameThisDevice(n);
     toast(`This device is now called “${n.slice(0, 30)}”`, 'success');
   };
-  const copy = async () => {
+  const [inviting, setInviting] = useState(false);
+  const invite = async () => {
+    setInviting(true);
     try {
-      await navigator.clipboard.writeText(formatCode(d.code));
+      await createInvite();
+    } catch (e: any) {
+      toast(e.message, 'error');
+    }
+    setInviting(false);
+  };
+  const copy = async (c = d.code) => {
+    try {
+      await navigator.clipboard.writeText(formatCode(c));
       toast('Code copied', 'success');
     } catch {
       toast('Select the code and copy it', 'error');
@@ -121,9 +134,9 @@ export function DeviceSync() {
         <Toggle checked={d.on} onChange={setDeviceSyncOn} />
       </div>
       <p className="muted small">
-        Link your PC, laptop, tablet and phone once and they keep your library, history and where you are in every
-        episode and chapter the same, every 30 seconds while they're open. Add a new device by typing any linked device's
-        code on it: it joins all of them. End-to-end encrypted; no account, nothing stored online.
+        Type one code, once, and your PC, laptop, tablet and phone keep the same library, history and place in every
+        episode and chapter. Only one needs to be on: each leaves its latest copy on the sync relays, encrypted so only
+        your devices can read it, and the others pick it up when they come back. No account.
       </p>
 
       {d.on && (
@@ -175,19 +188,35 @@ export function DeviceSync() {
               <div className="device-code">
                 <code className="pair-code big">{formatCode(d.code)}</code>
                 <div className="row-actions">
-                  <button className="btn sm glass" onClick={copy}>Copy</button>
+                  <button className="btn sm glass" onClick={() => void copy()}>Copy</button>
                   <button className="btn sm ghost" onClick={newPairingCode} title="The old code stops working. Devices already linked stay linked.">
                     New code
                   </button>
                 </div>
               </div>
-              <span className="muted small">Type this on a new device to link it.</span>
+              <span className="muted small">Type this on a new device to link it, while Lumina is open here.</span>
+              {d.invite ? (
+                <div className="device-invite">
+                  <span className="muted small">
+                    Invite for today, works even when this device is off (until {new Date(d.invite.exp).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })}):
+                  </span>
+                  <code className="pair-code">{formatCode(d.invite.token)}</code>
+                  <div className="row-actions">
+                    <button className="btn sm glass" onClick={() => void copy(d.invite!.token)}>Copy invite</button>
+                    <button className="btn sm ghost" onClick={() => void cancelInvite()}>Cancel invite</button>
+                  </div>
+                </div>
+              ) : (
+                <button className="btn sm ghost" disabled={inviting} onClick={() => void invite()}>
+                  {inviting ? <Spinner size={14} /> : null} Can't have both open? Make an invite…
+                </button>
+              )}
             </div>
           </div>
 
           <div className="device-add">
             <b>Add a device</b>
-            <span className="muted small">On the new device, type the code of any device you've already linked (or the other way round).</span>
+            <span className="muted small">Type the code (or invite) shown on any of your other devices. One side is enough.</span>
             <form
               className="inline-form"
               onSubmit={(e) => {
@@ -206,7 +235,7 @@ export function DeviceSync() {
                 autoCapitalize="characters"
                 autoCorrect="off"
                 spellCheck={false}
-                maxLength={16}
+                maxLength={30}
               />
               <button className="btn primary" disabled={!code.trim() || busy}>
                 {busy ? <Spinner size={14} /> : null} Link
@@ -231,6 +260,7 @@ export function DeviceSync() {
               )}
             </div>
             {!d.peers.length && <p className="muted small">None yet.</p>}
+            {d.peers.length > 0 && d.kept > 0 && <p className="muted small">This device's latest copy was left for the others {ago(d.kept)}.</p>}
             {d.peers.map((p) => (
               <div key={p.id} className="device-row">
                 <span className="device-icon" aria-hidden>{deviceIcon(nicks[p.id] || p.name)}</span>
@@ -268,6 +298,18 @@ export function DeviceSync() {
               <p className="small muted">Connecting to the sync relay…</p>
             ) : (
               <p className="small muted">Sync relay: {d.links} of {d.linksOf} links up.</p>
+            )}
+            {window.lumina.onClosing && (
+              <label className="device-tray">
+                <span>
+                  <b>Keep syncing after closing the window</b>
+                  <span className="muted small">Lumina stays in the tray by the clock. Minimised, it always keeps syncing.</span>
+                </span>
+                <Toggle checked={!!tray} onChange={(v) => updateSettings({ closeToTray: v })} />
+              </label>
+            )}
+            {window.lumina.syncJob && (
+              <p className="small muted">Closed or locked, this device still syncs about every 15 minutes, when Android allows it.</p>
             )}
             <OwnRelay />
             {d.problem && <p className="small" style={{ color: 'var(--warn, #ffcf7a)' }}>{d.problem}</p>}

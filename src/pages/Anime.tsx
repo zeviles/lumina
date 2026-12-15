@@ -20,11 +20,13 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
 import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { useActiveArt } from '../lib/backdrop';
+import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '../state';
@@ -33,7 +35,7 @@ import { AnimeCard } from '../components/AnimeCard';
 import { TrailerPlayer } from '../components/TrailerPlayer';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
-import { AudioToggle, ErrorBox, LangToggle, Modal, Spinner, usePageKind } from '../components/ui';
+import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
 import { Cover } from '../components/Cover';
 import { askDevices } from '../lib/devices';
 import { ICheck, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
@@ -42,6 +44,7 @@ const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'D
 
 export function AnimePage({ id }: { id: number }) {
   const [media, setMedia] = useState<MediaDetail | null>(null);
+  useActiveArt(media?.coverImage.large);
   const [error, setError] = useState('');
   const [entry, setEntry] = useState<ListEntry | null>(null);
   const [showTrailer, setShowTrailer] = useState(false);
@@ -705,7 +708,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   useAppState((s) => s.disabledExts);
   const mangaLang = useAppState((s) => s.settings.mangaLang);
   const sources = useMemo(() => {
-    const list = usableExtensions(installed, showAdult, kind);
+    const list = usableExtensions(installed, showAdult, kind).filter((e) => kind === 'manga' || !callIsMetadataOnly(e.id)); // a catalog has nothing to play
     if (kind !== 'manga') return list;
     // Manga: sources in the chosen language (English or the original) come first.
     return list
@@ -741,6 +744,38 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const audio = useAppState((s) => s.settings.audio);
   const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
+  // Auto: every source is asked for the episode you're at, its video is checked, and the best one is used.
+  const manual = useAppState((s) => !!s.manualSource[media.id]);
+  const [auto, setAuto] = useState<{ state: 'checking' | 'done' | 'none'; extId?: string; quality?: number } | null>(null);
+  const [autoRound, setAutoRound] = useState(0);
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
+  useEffect(() => {
+    if (kind !== 'anime' || manual || media.status === 'NOT_YET_RELEASED') return setAuto(null);
+    const last = lastPick(media.id, audio);
+    if (last) {
+      setExtId(last.extId);
+      setAuto({ state: 'done', extId: last.extId, quality: last.quality });
+      return;
+    }
+    let alive = true;
+    setAuto({ state: 'checking' });
+    const aired = media.nextAiringEpisode ? media.nextAiringEpisode.episode - 1 : (media.episodes ?? Infinity);
+    const ep = progressRef.current + 1 <= aired ? progressRef.current + 1 : 1;
+    void findBestSource(media, ep, audio, { alive: () => alive })
+      .then(({ best }) => {
+        if (!alive) return;
+        if (!best) return setAuto({ state: 'none' });
+        linkSource(media.id, best, audio);
+        rememberPick(media.id, audio, best);
+        setExtId(best.extId);
+        setAuto({ state: 'done', extId: best.extId, quality: best.quality });
+      })
+      .catch(() => alive && setAuto({ state: 'none' }));
+    return () => {
+      alive = false;
+    };
+  }, [kind, manual, media.id, audio, autoRound]);
   // A link whose entry turns out empty (the source dropped it, or it was a bad match) is let go and looked
   // for again, once per visit, so the page doesn't stay on an empty list. Not for titles that haven't started.
   const recheck = useRef(new Set<string>());
@@ -964,6 +999,20 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       <div className="episodes-head">
         <h2>{kind === 'manga' ? 'Chapters' : 'Episodes'}</h2>
         <div className="spacer" />
+        {kind === 'anime' && (
+          <Segmented<'auto' | 'manual'>
+            size="sm"
+            value={manual ? 'manual' : 'auto'}
+            options={[
+              { value: 'auto', label: 'Auto' },
+              { value: 'manual', label: 'Manual' },
+            ]}
+            onChange={(v) => {
+              if (v === 'auto') forgetPick(media.id, audio);
+              setManualSource(media.id, v === 'manual');
+            }}
+          />
+        )}
         <SourcePicker
           sources={sources}
           value={extId}
@@ -971,6 +1020,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           kind={kind}
           onChange={(id) => {
             setExtId(id);
+            if (kind === 'anime') setManualSource(media.id, true);
             setState('preferredSource', { ...getState().preferredSource, [media.id]: id });
           }}
         />
@@ -986,6 +1036,25 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })}>
             Find one
           </button>
+        </div>
+      )}
+      {auto && (
+        <div className="match-line auto-line">
+          {auto.state === 'checking' ? (
+            <span className="muted">Checking every source for the best {audio.toUpperCase()} video…</span>
+          ) : auto.state === 'done' ? (
+            <span className="muted">
+              Best source: <b>{installed[auto.extId ?? '']?.name}</b>
+              {auto.quality ? ` · ${auto.quality}p` : ''} · {audio.toUpperCase()} · checked
+            </span>
+          ) : (
+            <span className="muted">No source plays the {audio.toUpperCase()} of this right now.</span>
+          )}
+          {auto.state !== 'checking' && (
+            <button className="btn sm glass" onClick={() => (forgetPick(media.id, audio), setAutoRound((n) => n + 1))}>
+              <IRefresh size={14} /> Check again
+            </button>
+          )}
         </div>
       )}
       <div className="match-line">

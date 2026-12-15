@@ -61,6 +61,12 @@ declare global {
       saveFile(name: string, text: string): Promise<string>;
       /** Android: titles to check for new episodes/chapters in the background, while the app is closed. */
       watchList?(list: { key: string; id: string; lang?: string; itemId: string; kind: string; title: string; count: number; latest: number }[], enabled: boolean, ask: boolean): Promise<void>;
+      /** Android: what device sync should send and fetch by itself while the app is closed (all sealed already). */
+      syncJob?(job: { on: boolean; relays: string[]; fetch: string[]; send: { topic: string; text: string }[]; now: boolean }): Promise<void>;
+      /** Android: what it fetched since, once. */
+      syncTake?(): Promise<{ topic: string; text: string }[]>;
+      /** Desktop: the window is closing; what `fn` returns is waited for, briefly. */
+      onClosing?(fn: () => Promise<unknown>): () => void;
       /** Android: a page a tapped notification asked to open ('updates'), once. */
       takeOpen?(): Promise<string>;
       /** Android: send a stream to another app (a cast app or another player), with its headers. */

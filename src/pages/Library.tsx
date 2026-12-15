@@ -11,6 +11,7 @@ import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind 
 import { cx } from '../lib/util';
 import { useDownloads } from './Downloads';
 import { usePersisted } from '../lib/persist';
+import { applySort, autoSort, planSort, type SortPlan } from '../lib/autoSort';
 
 const ORDER: ListStatus[] = ['CURRENT', 'REPEATING', 'PLANNING', 'PAUSED', 'COMPLETED', 'DROPPED'];
 type Filter = 'all' | 'downloaded' | 'ongoing' | 'completed' | 'tracked';
@@ -44,6 +45,13 @@ export function Library() {
     [auth, kind],
   );
   useEffect(() => load(), [load]);
+  const autoOn = useAppState((s) => s.settings.autoCategories);
+  const [sorting, setSorting] = useState(false);
+  const localCount = Object.keys(local).length;
+  useEffect(() => {
+    if (!autoOn || !entries) return;
+    void autoSort(kind, entries).then((n) => n && (setEntries((e) => e && [...e]), toast(`Sorted ${n} title${n > 1 ? 's' : ''} into your categories`, 'success')));
+  }, [autoOn, entries === null, localCount, categories.length, kind]);
 
   const hiddenCats = useMemo(() => new Set(categories.filter((c) => c.hidden).map((c) => c.id)), [categories]);
   const isHiddenKey = (key: string) => !unlocked && (entryCats[key] ?? []).some((c) => hiddenCats.has(c));
@@ -63,7 +71,7 @@ export function Library() {
   const pass = (x: { key: string; ani?: LibraryEntry; local?: LocalEntry }) => {
     if (isHiddenKey(x.key)) return false;
     if (x.ani && !visible(x.ani.media)) return false;
-    if (!x.ani && x.local?.nsfw && !useAppStateSnapshot().showAdult) return false;
+    if (!x.ani && x.local?.nsfw && !settingsNow().showAdult) return false;
     const title = x.ani ? titleOf(x.ani.media) : x.local?.title ?? '';
     if (f && !title.toLowerCase().includes(f)) return false;
     const mediaId = x.ani?.media.id ?? x.local?.mediaId ?? 0;
@@ -117,6 +125,9 @@ export function Library() {
               <ILock size={18} />
             </button>
           )}
+          <button className="btn glass sm" disabled={!entries} onClick={() => setSorting(true)} title="Put titles into the categories they fit">
+            Auto-sort
+          </button>
           <button className="icon-btn glass" onClick={() => setManage(true)} title="Manage lists">
             <ISettings size={18} />
           </button>
@@ -177,7 +188,66 @@ export function Library() {
         </div>
       )}
       {manage && <ManageCategories onClose={() => setManage(false)} />}
+      {sorting && entries && <AutoSort kind={kind} entries={entries} onClose={() => (setSorting(false), setEntries((e) => e && [...e]))} />}
     </div>
+  );
+}
+
+/** Shows what would go where, then does it. */
+function AutoSort({ kind, entries, onClose }: { kind: MediaKind; entries: LibraryEntry[]; onClose: () => void }) {
+  const auto = useAppState((s) => s.settings.autoCategories);
+  const [plan, setPlan] = useState<SortPlan | null>(null);
+  const [off, setOff] = useState<string[]>([]);
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    planSort(kind, entries).then(setPlan, (e) => setError(String(e?.message ?? e)));
+  }, []);
+  const picked = plan?.cats.filter((c) => c.add.length && !off.includes(c.id)) ?? [];
+  const total = new Set(picked.flatMap((c) => c.add.map((a) => a.key))).size;
+  const run = async () => {
+    setBusy('Sorting…');
+    try {
+      const n = await applySort({ ...plan!, cats: picked }, (d, of) => setBusy(`Saving to AniList: ${d} of ${of}`));
+      toast(`Sorted ${n} title${n === 1 ? '' : 's'}`, 'success');
+      onClose();
+    } catch (e: any) {
+      setBusy('');
+      setError(`Stopped part way: ${e?.message ?? e}. What was sorted so far is saved.`);
+    }
+  };
+  return (
+    <Modal title="Auto-sort into categories" onClose={onClose}>
+      <p className="muted small">
+        Goes by your categories' names: genres and themes (Isekai, Horror), types (Manhwa, Movies, Light novels), status (Airing, Finished) and years. Titles are only added, never taken out.
+      </p>
+      {error && <ErrorBox error={error} />}
+      {!plan && !error && <p className="muted small">Checking your titles…</p>}
+      <div className="cat-pick">
+        {plan?.cats.map((c) => (
+          <label key={`${c.aniList}:${c.id}`} className="cat-row glass sort-row">
+            <input type="checkbox" disabled={!c.add.length || !!busy} checked={!!c.add.length && !off.includes(c.id)} onChange={(e) => setOff(e.target.checked ? off.filter((x) => x !== c.id) : [...off, c.id])} />
+            <span className="sort-row-body">
+              <b>{c.name}</b>
+              <span className="muted small">{c.add.length ? c.add.slice(0, 4).map((a) => a.title).join(', ') + (c.add.length > 4 ? ` and ${c.add.length - 4} more` : '') : 'Nothing new to add'}</span>
+            </span>
+            <span className="count">{c.add.length || ''}</span>
+          </label>
+        ))}
+      </div>
+      {plan && !plan.cats.length && !plan.unclear.length && <p className="muted small">You have no categories yet. Make some first with “+ List”, for example “Manhwa” or “Romance”.</p>}
+      {!!plan?.unclear.length && <p className="muted small">Left alone, because the name doesn't say what belongs in it: {plan.unclear.join(', ')}.</p>}
+      <label className="device-tray">
+        <span>
+          <b>Sort new titles automatically</b>
+          <span className="muted small">When you open the library. A title you take out of a category stays out.</span>
+        </span>
+        <Toggle checked={!!auto} onChange={(v) => updateSettings({ autoCategories: v })} />
+      </label>
+      <button className="btn primary" disabled={!total || !!busy} onClick={() => void run()}>
+        {busy || (total ? `Sort ${total} title${total > 1 ? 's' : ''}` : 'Nothing to sort')}
+      </button>
+    </Modal>
   );
 }
 
@@ -185,7 +255,7 @@ export function Library() {
 const listOf = (x: { ani?: LibraryEntry; local?: LocalEntry }): ListStatus | undefined => x.ani?.status ?? x.local?.list;
 
 // Reads the current setting inside the filter callback (not a hook).
-const useAppStateSnapshot = () => getState().settings;
+const settingsNow = () => getState().settings;
 
 function KindSwitch({ kind }: { kind: MediaKind }) {
   return (

@@ -11,16 +11,18 @@ Your progress syncs between devices through your AniList account.
 - **18+ filter.** One switch hides adult titles and 18+ extensions everywhere. Turning it on can require a PIN. You can blur adult covers and hide any genre or tag.
 - **Extensions and repositories.** Add a repository by link, then install, update, disable or uninstall extensions. They're grouped into **General** and **18+**. Each has an error log.
 - **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters. Interrupted downloads resume where they stopped, nothing downloads twice, and failed ones can be retried one by one, per title, or all at once.
-- **Sync without a server.** Logged in to AniList, repositories and extensions follow you to every device. **Sync with another device** (Settings) copies library, history, progress, categories, extensions and optionally settings straight between two devices with a one-time, end-to-end encrypted code.
+- **Sync between your devices.** Type one code once (Settings → Your devices) and library, history, progress, categories, extensions and settings stay the same everywhere. Only one device needs to be on: each leaves its latest end-to-end encrypted copy on the sync relays for the others. Works in the background on Android, and minimised or in the tray on Windows.
+- **Auto source.** Lumina checks your sources at once and plays the best quality that really works, or you pick the server yourself. Your place carries over. With Dub selected it never switches to Sub on its own.
 - **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
-- **Appearance.** Pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
+- **Auto-sort.** Puts titles into the categories you made, going by their names (Manhwa, Isekai, Movies, 2024…).
+- **Appearance.** Animated backgrounds, frosted glass, your own picture or looping video, colors taken from the show you're on, card glow, pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
 - **Update prompts.** When a new version is published, Lumina asks whether to update now, later, or skip that version. Updates are checksum-verified before they install.
 - **Encrypted backups** of your library, history, categories, repositories and settings.
 - **Keyboard shortcuts:** Ctrl+K search, Alt+1…9 sections, Alt+← back, Ctrl+B collapse the sidebar. In the player: Space, ←/→, [ / ] speed, , / . frame step, Z / X subtitle delay, A aspect, N next.
 
 ## Install
 
-- **Windows:** run `Lumina-0.1.0-setup.exe`. It installs for your user (no admin needed) and adds Start-menu and desktop shortcuts. You can uninstall it from Windows Settings → Apps. `Lumina-0.1.0-portable.exe` runs without installing.
+- **Windows:** run `Lumina-<version>-setup.exe`. It installs for your user (no admin needed) and adds Start-menu and desktop shortcuts. You can uninstall it from Windows Settings → Apps. `Lumina-<version>-portable.exe` runs without installing.
 - **Android 8+:** download `Lumina-<version>.apk` from [Releases](https://github.com/zeviles/lumina/releases/latest) on your phone, open it, and allow "Install unknown apps" for your browser or file manager when asked.
 
 On Android:
@@ -35,7 +37,7 @@ On Android:
 npm install
 npm start              # run the desktop app
 npm run dist:win       # Windows installer + portable exe (works on Linux too, no Wine needed)
-npm run dist:android   # Android APK (needs Node 24+, JDK 21 and the Android SDK)
+npm run dist:android   # Android APK (needs JDK 21 and the Android SDK)
 ```
 
 The APK is signed with `android/lumina-release.jks`, configured in `android/keystore.properties`. Both files are git-ignored. **Back them up.** Android only installs an update if it's signed with the same key.

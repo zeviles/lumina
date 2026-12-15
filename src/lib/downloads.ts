@@ -4,7 +4,8 @@
 // it already saved. Retrying asks the source for fresh links first, since old ones often expire.
 import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode } from '../types';
-import { sortStreams, sourcePages, sourceStreams } from './extensions';
+import { findMapping, sortStreams, sourcePages, sourceStreams } from './extensions';
+import { splitAudio } from './audio';
 import { getState } from '../state';
 
 let tasks: DownloadTask[] = [];
@@ -124,8 +125,13 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
   ensure();
   const prev = findDownload(t.mediaId, 'anime', ep.number);
   if (prev && !isFailed(prev)) return 'skipped';
-  const streams = sortStreams((await sourceStreams(t.extId, ep.id, audio)) ?? [], audio);
-  if (!streams.length) throw new Error('No streams found');
+  const all = (await sourceStreams(t.extId, ep.id, audio)) ?? [];
+  if (!all.length) throw new Error('No streams found');
+  const link = findMapping(getState().mappings, t.mediaId, t.extId, audio);
+  const { ok, unknown } = splitAudio(all, audio, [link?.itemId === t.itemId ? link?.title : '', ep.title], ep.audio);
+  // Never the other audio without you knowing.
+  if (!ok.length) throw new Error(unknown.length ? `This source doesn't say whether episode ${ep.number} is dubbed` : `This source has no ${audio === 'dub' ? 'Dub' : 'Sub'} of episode ${ep.number}`);
+  const streams = sortStreams(ok, audio);
   return send(
     {
       mediaId: t.mediaId,
@@ -134,7 +140,7 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
       episode: ep.number,
       episodeTitle: ep.title,
       cover: t.cover,
-      audio: streams[0].audio ?? audio,
+      audio,
       totalEpisodes: t.total,
       stream: streams[0],
       source: { extId: t.extId, itemId: t.itemId, unitId: ep.id },

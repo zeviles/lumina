@@ -1,6 +1,5 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, powerMonitor, safeStorage, session, shell, utilityProcess, type UtilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, Menu, powerMonitor, safeStorage, session, shell, Tray, utilityProcess, WebContentsView, type UtilityProcess } from 'electron';
 import { downloadUpdate } from './updateDownload';
-import { closeRealBrowserChecks, findRealBrowser, passInRealBrowser, type InAppControl, type RealPass } from './realBrowserCheck';
 import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -375,7 +374,7 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
         cfBlockedAt.set(cfUrl.origin, Date.now());
         throw cfBlockError(cfUrl.hostname);
       }
-      cfFailedAt.set(cfUrl.origin, Date.now());
+      if (!/in the background/.test((e as Error).message)) cfFailedAt.set(cfUrl.origin, Date.now());
       throw e;
     }
     send({
@@ -425,7 +424,7 @@ async function shareClearance(url: string): Promise<boolean> {
   } catch {
     return false;
   }
-  const covers = (d?: string) => !!d && (host === d.replace(/^./, '') || host.endsWith(d.startsWith('.') ? d : '.' + d));
+  const covers = (d?: string) => !!d && (host === d.replace(/^\./, '') || host.endsWith(d.startsWith('.') ? d : '.' + d));
   const all = (await ses.cookies.get({ name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[])).filter((c) => covers(c.domain));
   if (!all.length) return false;
   const usable = await ses.cookies.get({ url, name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[]);
@@ -457,7 +456,7 @@ async function hasClearance(url: string): Promise<boolean> {
     return false;
   }
   const all = await cfSession().cookies.get({ name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[]);
-  return all.some((c) => !!c.domain && (host === c.domain.replace(/^./, '') || host.endsWith(c.domain.startsWith('.') ? c.domain : '.' + c.domain)));
+  return all.some((c) => !!c.domain && (host === c.domain.replace(/^\./, '') || host.endsWith(c.domain.startsWith('.') ? c.domain : '.' + c.domain)));
 }
 /** The site's cookies once a check is done, with the pass made usable for every request. */
 async function sharedCookies(url: string): Promise<Electron.Cookie[]> {
@@ -531,7 +530,7 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
       cfBlockedAt.set(origin, Date.now());
       throw cfBlockError(host);
     }
-    cfFailedAt.set(origin, Date.now());
+    if (!/in the background/.test((e as Error).message)) cfFailedAt.set(origin, Date.now());
     throw new Error(`${host} is behind a Cloudflare check that wasn't passed (${(e as Error).message})`);
   }
   cfOrigins.add(origin);
@@ -591,8 +590,8 @@ async function browserFetchForExtension(args: any) {
  * with the extension's User-Agent and wait for the clearance cookie. The window stays hidden while the
  * check runs by itself, and shows when the site wants the user to tick the box.
  */
-// ───── Passes earned in a real browser ─────
-/** Site (cookie domain, e.g. "nhentai.com") → the User-Agent its pass was earned with (kept across restarts). */
+// ───── Passes earned by older versions (in Edge or Chrome) ─────
+/** Site (cookie domain, e.g. "nhentai.com") → the User-Agent its pass was earned with (kept until it's replaced). */
 const passUa = (): Record<string, string> => (store.cfUa && typeof store.cfUa === 'object' ? store.cfUa : (store.cfUa = {}));
 /** The User-Agent requests to this URL must use: the one its Cloudflare pass belongs to, else Lumina's. */
 function uaFor(url: string): string {
@@ -605,30 +604,12 @@ function uaFor(url: string): string {
   for (const [d, ua] of Object.entries(passUa())) if (host === d || host.endsWith('.' + d)) return ua;
   return BROWSER_UA;
 }
-async function importPass(url: string, pass: RealPass) {
-  const ses = cfSession();
-  for (const c of pass.cookies) {
-    const d = String(c.domain).replace(/^\./, '');
-    await ses.cookies
-      .set({
-        url: `https://${d}/`,
-        name: c.name,
-        value: c.value,
-        domain: c.domain,
-        path: c.path || '/',
-        secure: true,
-        httpOnly: c.httpOnly,
-        expirationDate: c.expires > 0 ? c.expires : undefined,
-        sameSite: 'no_restriction',
-      })
-      .catch(() => {});
-    if (c.name === 'cf_clearance') passUa()[d] = pass.userAgent;
-  }
-  cfOrigins.add(new URL(url).origin);
-  saveStore();
-}
-
 /** The check shown inside Lumina (when a site wants a click). */
+interface InAppControl {
+  /** Where the panel's frame is, in the window; null hides the page. */
+  place(r: Electron.Rectangle | null): void;
+  cancel(): void;
+}
 let inApp: { host: string; control: InAppControl } | null = null;
 function showInApp(host: string, control: InAppControl) {
   if (!win || win.isDestroyed()) return null;
@@ -649,9 +630,6 @@ function showInApp(host: string, control: InAppControl) {
     w.off('focus', again);
     w.off('minimize', away);
   };
-  if (win.isMinimized()) win.restore();
-  win.show();
-  win.focus();
   return {
     close: () => {
       if (inApp?.control !== control) return;
@@ -663,21 +641,23 @@ function showInApp(host: string, control: InAppControl) {
 }
 
 /**
- * Passes a site's Cloudflare check. In a real browser (Edge, else Chrome) laid inside Lumina's check panel:
- * Cloudflare trusts it, and if it wants a click the check shows inside Lumina. Otherwise Lumina's own window.
+ * Passes a site's Cloudflare check, always inside Lumina: no other browser or window is opened. First silently, in
+ * Lumina's own hidden browser (most checks pass by themselves there in a few seconds). One that wants a click
+ * opens in the check panel, for you to tick.
  */
 function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cookie[]> {
-  // (The check page is moved and watched with a Windows helper: elsewhere, Lumina's own window.)
-  if (process.platform !== 'win32' || !findRealBrowser() || (!app.isPackaged && process.env.LUMINA_CF_BUILTIN)) return solveInWindow(url, userAgent);
-  // Like Mihon: first silently, in Lumina's own hidden browser. Most checks pass by themselves there in a few
-  // seconds and nothing is shown. Only a check that wants a click opens in Lumina's check panel.
-  return solveInWindow(url, userAgent, { quiet: true }).then(
-    (cookies) => {
+  const origin = new URL(url).origin;
+  const running = cfSolving.get(origin);
+  if (running) return running;
+  const job = solveInWindow(url, userAgent)
+    .catch((e: Error) => (e.message === CF_NEEDS_CLICK ? solveInPanel(url, userAgent) : Promise.reject(e)))
+    .then((cookies) => {
       forgetPassUa(url);
       return cookies;
-    },
-    (e: Error) => (e.message === CF_NEEDS_CLICK ? solveWithClick(url, userAgent) : Promise.reject(e)),
-  );
+    });
+  cfSolving.set(origin, job);
+  job.finally(() => cfSolving.delete(origin)).catch(() => {});
+  return job;
 }
 
 /** A pass earned in Lumina's own browser goes with Lumina's User-Agent, not one from an earlier check in Edge. */
@@ -693,35 +673,75 @@ function forgetPassUa(url: string) {
 }
 
 const CF_NEEDS_CLICK = 'cf-needs-click';
-function solveWithClick(url: string, userAgent: string): Promise<Electron.Cookie[]> {
-  const owner = win && !win.isDestroyed() ? win.getNativeWindowHandle() : null;
-  const hwnd = owner ? (owner.length >= 8 ? owner.readBigUInt64LE(0) : BigInt(owner.readUInt32LE(0))) : undefined;
-  return passInRealBrowser(url, path.join(userDir(), 'cf-browser'), { show: showInApp, owner: hwnd }).then(
-    async (pass) => {
-      await importPass(url, pass);
-      return sharedCookies(url);
-    },
-    (e: Error) => {
-      // The browser wouldn't start: Lumina's own window. (Canceled or timed out: that's the answer.)
-      if (/couldn't open/.test(e.message)) return solveInWindow(url, userAgent);
-      throw e;
-    },
+/** How a check is going: passed, still on Cloudflare's page, or refused outright. */
+async function checkState(wc: Electron.WebContents, url: string): Promise<'passed' | 'open' | 'waiting' | 'blocked'> {
+  const ask = <T>(code: string, none: T) =>
+    Promise.race([wc.executeJavaScript(code, true).catch(() => none) as Promise<T>, new Promise<T>((r) => setTimeout(() => r(none), 1500))]);
+  const title = wc.getTitle();
+  // Don't copy the pass while Cloudflare's page is still working: two passes at once can send it round again.
+  const cleared = await hasClearance(url);
+  const titleSaysChallenge = /just a moment|attention required|un instant|einen moment|un momento|checking your browser|security verification/i.test(title);
+  // Cloudflare's own challenge page and widget. (Not the plain /cdn-cgi/challenge-platform/ script: Cloudflare
+  // adds that to ordinary pages too.) executeJavaScript waits for the page to stop loading, which some sites
+  // never do, so it gets a short deadline: no answer counts as "unknown", not as "still on the challenge".
+  const challengeDom = await ask<boolean | null>(
+    `!!document.querySelector('#challenge-form, #challenge-stage, #challenge-running, #cf-challenge-running, #turnstile-wrapper, script[src*="/cdn-cgi/challenge-platform/h/"], iframe[src*="challenges.cloudflare.com"]')`,
+    null,
   );
+  // A firewall block page ("Sorry, you have been blocked"): there's nothing to tick, so don't show it.
+  const blocked = await ask<boolean>(
+    `!!document.querySelector('#cf-error-details, .cf-error-code') || /you have been blocked/i.test(document.body ? document.body.innerText : '')`,
+    false,
+  );
+  const loading = wc.isLoading();
+  if (process.env.LUMINA_CF_DEBUG) console.log(`[cf] ${new URL(url).hostname} title="${title}" cleared=${cleared} loading=${loading} dom=${challengeDom}`);
+  if (blocked) return 'blocked';
+  // Cleared and off Cloudflare's page: done, even if the site itself is still loading ads.
+  if (cleared && !titleSaysChallenge && challengeDom !== true) return 'passed';
+  // 'open': let through without a challenge (Cloudflare only stopped the extension's client). Requests then go
+  // through this browser engine.
+  return titleSaysChallenge || challengeDom === true || (loading && challengeDom === null) ? 'waiting' : 'open';
 }
 
-/**
- * Passes a check in Lumina's own browser, unseen. With `quiet`, a check that still wants something after a few
- * seconds (a click) fails with CF_NEEDS_CLICK instead of showing a window; otherwise the window shows then.
- */
-function solveInWindow(url: string, userAgent: string, opts: { quiet?: boolean } = {}): Promise<Electron.Cookie[]> {
-  const origin = new URL(url).origin;
-  const running = cfSolving.get(origin);
-  if (running) return running;
-  const job = new Promise<Electron.Cookie[]>((resolve, reject) => {
-    const ses = cfSession();
-    const host = new URL(url).hostname;
-    const started = Date.now();
-    let calm = 0;
+/** Watches a check page until it's passed (two calm looks in a row when there was no challenge at all). */
+function watchCheck(wc: Electron.WebContents, url: string, finish: (err: Error | null, cookies?: Electron.Cookie[]) => void) {
+  const started = Date.now();
+  let calm = 0;
+  let busy = false;
+  const poll = setInterval(async () => {
+    if (wc.isDestroyed() || busy) return;
+    busy = true;
+    try {
+      const st = await checkState(wc, url);
+      if (st === 'blocked') return finish(new Error(CF_BLOCKED));
+      calm = st === 'open' ? calm + 1 : 0;
+      if (st === 'passed' || (calm >= 2 && Date.now() - started > 2500)) finish(null, await sharedCookies(url));
+    } catch {
+      /* page going away */
+    } finally {
+      busy = false;
+    }
+  }, 1000);
+  return () => clearInterval(poll);
+}
+/** Opens the site in a check page, without the old pass (a stale one is why we're here). */
+function openCheck(wc: Electron.WebContents, url: string, userAgent: string, fail: (e: Error) => void) {
+  const ses = cfSession();
+  wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+  ses.cookies
+    .get({ url, name: 'cf_clearance' })
+    .then((old) => Promise.all(old.map((c) => ses.cookies.remove(url, c.name))))
+    .catch(() => {})
+    .then(() => wc.loadURL(url, { userAgent: userAgent || BROWSER_UA }))
+    // Cloudflare's page reloads itself, which aborts the first load: only a dead connection is fatal.
+    .catch((e) => {
+      if (/NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE/.test(e.message)) fail(new Error(`couldn't reach ${new URL(url).hostname} (${e.message})`));
+    });
+}
+
+/** Passes a check unseen. One that still wants something after a few seconds (a click) fails with CF_NEEDS_CLICK. */
+function solveInWindow(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+  return new Promise<Electron.Cookie[]>((resolve, reject) => {
     const cf = new BrowserWindow({
       width: 520,
       height: 680,
@@ -729,14 +749,13 @@ function solveInWindow(url: string, userAgent: string, opts: { quiet?: boolean }
       // A hidden or minimised main window would hide its child too: the check window stands on its own then.
       parent: win && win.isVisible() && !win.isMinimized() ? win : undefined,
       autoHideMenuBar: true,
-      title: `Checking ${host}…`,
       backgroundColor: '#09080f',
       skipTaskbar: true,
       focusable: false,
       // Chromium slows down and pauses hidden windows, and Cloudflare's automatic check then never finishes
       // (it did in Aniyomi's WebView, which isn't throttled). So the window runs "visible" but fully
       // transparent and click-through: the check runs at full speed and you don't see it.
-      webPreferences: { session: ses, sandbox: true, contextIsolation: true, backgroundThrottling: false },
+      webPreferences: { session: cfSession(), sandbox: true, contextIsolation: true, backgroundThrottling: false },
     });
     cf.setOpacity(0);
     cf.setIgnoreMouseEvents(true);
@@ -746,91 +765,69 @@ function solveInWindow(url: string, userAgent: string, opts: { quiet?: boolean }
     const finish = (err: Error | null, cookies?: Electron.Cookie[]) => {
       if (finished) return;
       finished = true;
-      clearInterval(poll);
-      clearTimeout(reveal);
+      stop();
       clearTimeout(giveUp);
       cfOpen--;
       if (!cf.isDestroyed()) cf.destroy();
       if (err) reject(err);
       else resolve(cookies!);
     };
-    const reveal = setTimeout(() => {
-      if (cf.isDestroyed()) return;
-      if (opts.quiet) return finish(new Error(CF_NEEDS_CLICK));
-      cf.setTitle(`${host}: confirm you're human, then this window closes by itself`);
-      cf.setIgnoreMouseEvents(false);
-      cf.setFocusable(true);
-      cf.setSkipTaskbar(false);
-      cf.setOpacity(1);
-      cf.show();
-      cf.moveTop();
-      cf.focus();
-    }, 8000);
-    const giveUp = setTimeout(() => finish(new Error('the check took too long')), 4 * 60_000);
-    let polling = false;
-    const poll = setInterval(async () => {
-      if (cf.isDestroyed() || polling) return;
-      polling = true;
-      try {
-        const title = cf.webContents.getTitle();
-        // Don't copy the pass while Cloudflare's page is still working: two passes at once can send it round again.
-        const cleared = await hasClearance(url);
-        const titleSaysChallenge = /just a moment|attention required|un instant|einen moment|un momento|checking your browser|security verification/i.test(title);
-        // Cloudflare's own challenge page and widget. (Not the plain /cdn-cgi/challenge-platform/ script: Cloudflare
-        // adds that to ordinary pages too.) executeJavaScript waits for the page to stop loading, which some sites
-        // never do, so it gets a short deadline: no answer counts as "unknown", not as "still on the challenge".
-        const challengeDom = await Promise.race([
-          cf.webContents
-            .executeJavaScript(
-              `!!document.querySelector('#challenge-form, #challenge-stage, #challenge-running, #cf-challenge-running, #turnstile-wrapper, script[src*="/cdn-cgi/challenge-platform/h/"], iframe[src*="challenges.cloudflare.com"]')`,
-              true,
-            )
-            .catch(() => null),
-          new Promise<null>((r) => setTimeout(() => r(null), 1500)),
-        ]);
-        // A firewall block page ("Sorry, you have been blocked"): there's nothing to tick, so don't show it.
-        const blockedPage = await Promise.race([
-          cf.webContents
-            .executeJavaScript(
-              `!!document.querySelector('#cf-error-details, .cf-error-code') || /you have been blocked/i.test(document.body ? document.body.innerText : '')`,
-              true,
-            )
-            .catch(() => false),
-          new Promise<boolean>((r) => setTimeout(() => r(false), 1500)),
-        ]);
-        if (blockedPage) return finish(new Error(CF_BLOCKED));
-        const loading = cf.webContents.isLoading();
-        if (process.env.LUMINA_CF_DEBUG) console.log(`[cf] ${host} title="${title}" cleared=${cleared} loading=${loading} dom=${challengeDom}`);
-        // Cleared and off Cloudflare's page: done, even if the site itself is still loading ads.
-        if (cleared && !titleSaysChallenge && challengeDom !== true) return finish(null, await sharedCookies(url));
-        // The browser was let through without a challenge (Cloudflare only stopped the extension's client):
-        // nothing to wait for. Requests then go through this browser engine.
-        const onChallenge = titleSaysChallenge || challengeDom === true || (loading && challengeDom === null);
-        calm = onChallenge ? 0 : calm + 1;
-        if (calm >= 2 && Date.now() - started > 2500) finish(null, await sharedCookies(url));
-      } catch {
-        /* window going away */
-      } finally {
-        polling = false;
-      }
-    }, 1000);
-    cf.on('closed', () => finish(new Error("the check window was closed before it finished")));
-    cf.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
-    // A stale clearance is why we're here: drop it so a fresh one is issued for this User-Agent.
-    ses.cookies
-      .get({ url, name: 'cf_clearance' })
-      .then((old) => Promise.all(old.map((c) => ses.cookies.remove(url, c.name))))
-      .catch(() => {})
-      .then(() => cf.loadURL(url, { userAgent: userAgent || BROWSER_UA }))
-      // Cloudflare's page reloads itself, which aborts the first load: only a dead connection is fatal.
-      .catch((e) => {
-        if (/NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_REFUSED|ADDRESS_UNREACHABLE/.test(e.message))
-          finish(new Error(`couldn't reach ${host} (${e.message})`));
-      });
+    const stop = watchCheck(cf.webContents, url, finish);
+    const giveUp = setTimeout(() => finish(new Error(CF_NEEDS_CLICK)), 8000);
+    cf.on('closed', () => finish(new Error('the check was closed before it finished')));
+    openCheck(cf.webContents, url, userAgent, finish);
   });
-  cfSolving.set(origin, job);
-  job.finally(() => cfSolving.delete(origin)).catch(() => {});
-  return job;
+}
+
+/** One check at a time in the panel: others wait their turn. */
+let panelQueue: Promise<unknown> = Promise.resolve();
+/** The check page itself, shown inside Lumina's window over the check panel's frame, for you to tick the box. */
+function solveInPanel(url: string, userAgent: string): Promise<Electron.Cookie[]> {
+  const host = new URL(url).hostname;
+  const turn = panelQueue.then(
+    () =>
+      new Promise<Electron.Cookie[]>((resolve, reject) => {
+        const owner = win;
+        // Minimised or in the tray: don't pull Lumina up over what you're doing.
+        if (!owner || owner.isDestroyed() || !owner.isVisible() || owner.isMinimized()) return reject(new Error('it wants a click, and Lumina is in the background'));
+        const view = new WebContentsView({ webPreferences: { session: cfSession(), sandbox: true, contextIsolation: true, backgroundThrottling: false } });
+        view.setBackgroundColor('#111111');
+        view.setVisible(false);
+        owner.contentView.addChildView(view);
+        cfOpen++;
+        let finished = false;
+        let loads = 0;
+        const finish = (err: Error | null, cookies?: Electron.Cookie[]) => {
+          if (finished) return;
+          finished = true;
+          stop();
+          clearTimeout(giveUp);
+          cfOpen--;
+          panel?.close();
+          if (!owner.isDestroyed()) owner.contentView.removeChildView(view);
+          if (!view.webContents.isDestroyed()) view.webContents.close();
+          if (err) reject(err);
+          else resolve(cookies!);
+        };
+        const panel = showInApp(host, {
+          place: (r) => {
+            if (finished) return;
+            if (r) view.setBounds({ x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) });
+            view.setVisible(!!r);
+          },
+          cancel: () => finish(new Error('the check was canceled')),
+        });
+        const stop = watchCheck(view.webContents, url, finish);
+        const giveUp = setTimeout(() => finish(new Error('the check took too long')), 3 * 60_000);
+        // Some sites don't accept Lumina's browser and start the check over each time: say so instead of looping.
+        view.webContents.on('did-navigate', () => {
+          if (++loads > 6) finish(new Error(`${host} keeps starting its check over and doesn't accept Lumina's browser. Another source is the way round it`));
+        });
+        openCheck(view.webContents, url, userAgent, finish);
+      }),
+  );
+  panelQueue = turn.catch(() => {});
+  return turn;
 }
 
 async function runCfSelfTest(urls: string[]) {
@@ -839,7 +836,7 @@ async function runCfSelfTest(urls: string[]) {
   if (process.env.LUMINA_CF_PROBE) {
     if (process.env.LUMINA_CF_IMPORT) {
       const imp = JSON.parse(await fsp.readFile(process.env.LUMINA_CF_IMPORT, 'utf8'));
-      for (const c of imp.cookies) await cfSession().cookies.set({ url: `https://${String(c.domain).replace(/^./, '')}/`, name: c.name, value: c.value, domain: c.domain, path: c.path, secure: true, httpOnly: c.httpOnly, expirationDate: c.expires, sameSite: 'no_restriction' });
+      for (const c of imp.cookies) await cfSession().cookies.set({ url: `https://${String(c.domain).replace(/^\./, '')}/`, name: c.name, value: c.value, domain: c.domain, path: c.path, secure: true, httpOnly: c.httpOnly, expirationDate: c.expires, sameSite: 'no_restriction' });
       process.env.LUMINA_CF_PROBE = imp.ua;
       console.log('[cf-probe] imported pass from Edge');
     }
@@ -1003,18 +1000,20 @@ async function installApk(id: string, source: string, sha256?: string): Promise<
   }
 }
 
-function callApkExtension(meta: ExtMeta, method: string, args: unknown[]) {
+function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '') {
   const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
   if (method === '__methods') return Promise.resolve(methods);
   if (method === '__settings') return Promise.resolve([]);
   if (!methods.includes(method)) return Promise.reject(new Error(`${meta.apk} extensions don't implement ${method}()`));
-  return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: args ?? [] });
+  // The bridge waits for the servers of the audio you chose instead of stopping at the first ones to answer.
+  const full = method === 'getStreams' ? [args?.[0], audio] : (args ?? []);
+  return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: full });
 }
 
 function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = store.installed?.[id];
   if (!meta) return Promise.reject(new Error(`Extension "${id}" is not installed`));
-  if (meta.apk) return callApkExtension(meta, method, args);
+  if (meta.apk) return callApkExtension(meta, method, args, String(ctx?.audio ?? ''));
   const file = path.join(extDir(), `${id}.js`);
   const reqId = ++seq;
   return new Promise((resolve, reject) => {
@@ -1990,9 +1989,8 @@ function registerIpc() {
   ipcMain.on('cf:area', (_e, r: { x: number; y: number; width: number; height: number } | null) => {
     if (!inApp || !win || win.isDestroyed()) return;
     if (!r || win.isMinimized() || !win.isVisible()) return inApp.control.place(null);
-    const c = win.getContentBounds();
     const z = win.webContents.getZoomFactor() || 1; // Lumina's UI scale
-    inApp.control.place({ x: c.x + r.x * z, y: c.y + r.y * z, width: r.width * z, height: r.height * z });
+    inApp.control.place({ x: r.x * z, y: r.y * z, width: r.width * z, height: r.height * z });
   });
   ipcMain.on('cf:cancel', () => inApp?.control.cancel());
   ipcMain.handle('ext:call', (_e, id: string, method: string, args: unknown[], ctx: Record<string, unknown>) =>
@@ -2276,9 +2274,64 @@ function createWindow() {
   win.webContents.on('will-navigate', (e, url) => {
     if (!url.startsWith('file:') && !(DEV_URL && url.startsWith(DEV_URL))) e.preventDefault();
   });
+  const w = win;
+  let flushed = false;
+  w.on('close', (e) => {
+    if (flushed || w.webContents.isDestroyed() || w.webContents.isCrashed()) return;
+    e.preventDefault();
+    // "Keep syncing after closing" (Settings): the window goes to the tray and Lumina stays on.
+    if (!quitting && store.settings?.closeToTray) {
+      showTray();
+      w.hide();
+      return;
+    }
+    // Let device sync send the last changes first. A few seconds at most; the window is already gone.
+    w.hide();
+    const go = () => {
+      if (flushed) return;
+      flushed = true;
+      clearTimeout(timer);
+      ipcMain.off('app:closing-done', go);
+      if (!w.isDestroyed()) w.close();
+      if (quitting) app.quit();
+    };
+    const timer = setTimeout(go, 4000);
+    ipcMain.on('app:closing-done', go);
+    w.webContents.send('app:closing');
+  });
+  // Windows is shutting down or signing out: don't hold it up.
+  w.on('session-end', () => ((flushed = true), flushStore()));
   win.on('closed', () => (win = null));
   if (DEV_URL) void win.loadURL(DEV_URL);
   else void win.loadFile(path.join(__dirname, '../dist/index.html'));
+}
+
+/** Lumina is really quitting (from the tray, an update, the system), not just closing its window. */
+let quitting = false;
+let tray: Tray | null = null;
+function openFromTray() {
+  if (!win || win.isDestroyed()) return createWindow();
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  tray?.destroy();
+  tray = null;
+}
+function showTray() {
+  if (tray) return;
+  const file = [path.join(process.resourcesPath ?? '', 'tray.png'), path.join(app.getAppPath(), 'build', 'icon.png')].find((p) => fs.existsSync(p));
+  let icon = file ? nativeImage.createFromPath(file) : nativeImage.createEmpty();
+  if (!icon.isEmpty()) icon = icon.resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('Lumina: syncing in the background');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Open Lumina', click: openFromTray },
+      { type: 'separator' },
+      { label: 'Quit', click: () => app.quit() },
+    ]),
+  );
+  tray.on('click', openFromTray);
 }
 
 /** An update installer is running right now (it writes this file while it works, see installer.nsi). */
@@ -2291,7 +2344,14 @@ function updateInstalling(): boolean {
   }
 }
 
+// One Lumina at a time: opening it again (it may be in the tray) brings back the one that's running. Two would
+// write over each other's library.
+const firstCopy = !!process.env.LUMINA_USER_DATA || app.requestSingleInstanceLock();
+if (!firstCopy) app.quit();
+app.on('second-instance', () => openFromTray());
+
 app.whenReady().then(() => {
+  if (!firstCopy) return;
   // Some routers and internet providers filter plain DNS for the public sync relays (broker.emqx.io and
   // broker.hivemq.com came back as "no such host" on a user's network while they worked everywhere else).
   // Names are looked up over encrypted DNS first (falling back to normal lookups), which gets past that.
@@ -2415,8 +2475,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  quitting = true;
   flushStore();
-  closeRealBrowserChecks();
 });
 // Closing the window, or Windows shutting down / logging off, saves right away (not 300 ms later).
 app.on('browser-window-created', (_e, w) => w.on('close', flushStore));

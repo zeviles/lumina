@@ -414,7 +414,7 @@ input[type='range'] { accent-color: var(--primary); }
 .volume input { width: 90px; }
 .time { font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); margin-left: 8px; }
 .menu-wrap { position: relative; }
-.menu { position: absolute; bottom: 48px; right: 0; min-width: 160px; padding: 6px; display: flex; flex-direction: column; border-radius: 14px; }
+.menu { position: absolute; bottom: 48px; right: 0; min-width: 160px; padding: 6px; display: flex; flex-direction: column; border-radius: 14px; background: color-mix(in srgb, #14111f 94%, transparent); }
 .menu button { text-align: left; padding: 8px 12px; border-radius: 10px; white-space: nowrap; }
 .menu button:hover { background: rgba(255,255,255,0.1); }
 .menu button.on { color: var(--primary-2); font-weight: 700; }
@@ -1372,8 +1372,8 @@ button.link { background: none; border: 0; padding: 0; font: inherit; color: hsl
   opacity: 0; pointer-events: none;
   transition: opacity 0.2s var(--ease), background 0.2s var(--ease), transform 0.2s var(--ease);
 }
-.row-arrow.left { left: -6px; border-radius: 0 12px 12px 0; background: linear-gradient(90deg, rgba(8,6,14,0.92), rgba(8,6,14,0.55) 70%, transparent); }
-.row-arrow.right { right: -6px; border-radius: 12px 0 0 12px; background: linear-gradient(270deg, rgba(8,6,14,0.92), rgba(8,6,14,0.55) 70%, transparent); }
+.row-arrow.left { left: -6px; border-radius: 0 12px 12px 0; background: linear-gradient(90deg, rgba(8,6,14,0.6), rgba(8,6,14,0.28) 60%, transparent); }
+.row-arrow.right { right: -6px; border-radius: 12px 0 0 12px; background: linear-gradient(270deg, rgba(8,6,14,0.6), rgba(8,6,14,0.28) 60%, transparent); }
 .row-arrow svg { filter: drop-shadow(0 2px 6px rgba(0,0,0,0.7)); transition: transform 0.2s var(--ease); }
 .row-arrow:hover svg { transform: scale(1.18); color: hsl(var(--hue) 90% 82%); }
 .row-scroll-wrap.more-left > .row-arrow.left, .row-scroll-wrap.more-right > .row-arrow.right { pointer-events: auto; }
@@ -1791,4 +1791,58 @@ html.bg-still-motion .blob, html.bg-still-motion .waves { animation: none; }
   .chx-sort { padding: 0 6px; max-width: 128px; }
   .chx-bar .chx-menu-wrap .btn { padding-inline: 9px; }
   .chx-vols { gap: 10px; }
+}
+
+/* ───── 0.9.7: shader backdrops, your own background, card glow ───── */
+:root { --glow: 0; }
+.bg-shader, .bg-media { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.bg-media { object-fit: cover; }
+html.bg-flow .blob, html.bg-borealis .blob, html.bg-frost .blob, html.bg-media .blob,
+html.bg-flow .waves, html.bg-borealis .waves, html.bg-frost .waves, html.bg-media .waves { display: none; }
+html.bg-fallback .blob { display: block; filter: blur(110px); animation: none; opacity: 0.5; }
+html.bg-fallback .b1 { width: 70vw; height: 70vw; left: -20vw; top: -25vw; }
+html.bg-fallback .b2 { width: 60vw; height: 60vw; right: -18vw; top: 5vh; }
+html.bg-fallback .b3 { width: 65vw; height: 65vw; left: 15vw; bottom: -35vw; opacity: 0.3; }
+/* Darkens evenly for contrast, and more towards the edges, where the menus and titles are. */
+.bg-dim { position: absolute; inset: 0; transition: background 0.8s var(--ease); background:
+  radial-gradient(120% 95% at 50% 42%, transparent 35%, rgba(3, 2, 8, calc(var(--dim) * 0.75)) 100%),
+  rgba(5, 4, 10, var(--dim)); }
+html.bg-flow .grain, html.bg-borealis .grain { opacity: 0.04; }
+html.bg-media .grain { opacity: 0.025; }
+/* Frosted: acrylic-like panels with a fine, barely visible texture. */
+html.bg-frost .grain { opacity: 0.085; }
+html.bg-frost:not(.oled) .glass { background:
+  linear-gradient(150deg, rgba(255,255,255,0.10), rgba(255,255,255,0.03) 45%, hsl(var(--hue) 70% 75% / 0.06)),
+  var(--glass); }
+/* Card border glow. */
+html.card-glow:not(.oled) .glass { border-color: hsl(var(--hue) 85% 68% / calc(0.22 + var(--glow) * 0.45)); box-shadow:
+  inset 0 1px 0 var(--glass-hi), inset 0 -1px 0 rgba(255,255,255,0.04), 0 10px 30px -12px rgba(0,0,0,0.55),
+  0 0 calc(6px + var(--glow) * 26px) hsl(var(--hue) 90% 62% / calc(var(--glow) * 0.34)); }
+html.card-glow:not(.oled) .glass .glass { box-shadow: inset 0 1px 0 var(--glass-hi); }
+html.window-effect .bg-shader { opacity: 0.35; }
+
+.bg-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px; margin-top: 10px; }
+.bg-swatch { position: relative; height: 82px; border-radius: 14px; border: 2px solid transparent; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; padding: 8px 10px; font-weight: 650; font-size: 12.5px; color: #fff; text-align: left; text-shadow: 0 1px 5px rgba(0,0,0,0.85); box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08); background-size: cover; background-position: center; transition: transform 0.18s var(--ease), border-color 0.18s; }
+.bg-swatch small { font-weight: 450; font-size: 11px; opacity: 0.8; }
+.bg-swatch:hover { transform: translateY(-2px); }
+.bg-swatch.on { border-color: var(--primary-2); box-shadow: 0 0 0 3px hsl(var(--hue) 90% 70% / 0.25); }
+.bg-own { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.accent-pick { width: 44px; height: 32px; border: 0; padding: 0; border-radius: 10px; background: none; cursor: pointer; }
+.accent-pick::-webkit-color-swatch-wrapper { padding: 0; }
+.accent-pick::-webkit-color-swatch { border: 1px solid rgba(255,255,255,0.25); border-radius: 10px; }
+.auto-line { justify-content: space-between; }
+.player-source { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Sync and auto-sort rows */
+.device-tray { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 12px 0; }
+.device-tray > span:first-child { display: grid; gap: 2px; min-width: 0; }
+.device-invite { display: grid; gap: 8px; margin-top: 6px; }
+.device-invite .pair-code { overflow-wrap: anywhere; }
+.sort-row { cursor: pointer; padding: 10px 12px; }
+.sort-row-body { display: grid; gap: 2px; flex: 1; min-width: 0; }
+
+/* Phones: the bottom bar stays readable over covers and text, whatever the glass opacity. */
+@media (max-width: 700px) {
+  .app .sidebar.sidebar { background: color-mix(in srgb, #100d1a 88%, transparent) !important; }
+  .inline-form.device-name { flex-direction: row; }
 }

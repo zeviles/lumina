@@ -10,6 +10,7 @@ import { addHistory, getState, isIncognito, persistNow, READER_MODES, setState, 
 import { askDevices } from '../lib/devices';
 import { Segmented, Spinner, Toggle } from '../components/ui';
 import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
+import { useActiveArt } from '../lib/backdrop';
 
 const ZOOM_MIN = 1;
 const ZOOM_MAX = 4;
@@ -151,6 +152,7 @@ export function Reader(props: ReaderProps) {
   const mediaId = online ? props.mediaId : props.task.mediaId;
   const title = online ? props.title : props.task.title;
   const cover = online ? props.cover : props.task.cover;
+  useActiveArt(cover);
   const total = online ? props.totalChapters : props.task.totalEpisodes;
   const number = online ? ch!.number : props.task.episode;
   const rawTitle = online ? ch!.title : props.task.episodeTitle;

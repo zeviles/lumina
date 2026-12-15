@@ -1,7 +1,7 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sliceRange, sortStreams, sourceChapters, sourceEpisodes, sourceStreams, supports, titleScore, usableExtensions } from './extensions';
+import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
@@ -248,55 +248,6 @@ export async function fitLink(media: Media, extId: string, itemId: string, audio
   return joinParts(media, extId, itemId, audio, kind).catch(() => null);
 }
 
-// ───────────── One episode on another source ─────────────
-/** Where a title is on one source: your saved link, else a match by name, else cut out of an earlier season. */
-export async function locateOn(media: Media, ext: ExtMeta, audio: Audio): Promise<{ itemId: string; title: string } | null> {
-  const s = getState();
-  const saved = findMapping(s.mappings, media.id, ext.id, audio, 'anime');
-  if (saved) return { itemId: saved.itemId, title: saved.title };
-  const [hit, slice] = await Promise.all([matchOn(ext.id, media).catch(() => null), findSeasonSlice(media, [ext]).catch(() => null)]);
-  if (hit) return { itemId: hit.id, title: hit.title };
-  if (slice) return { itemId: slice.itemId, title: slice.hit.title };
-  return null;
-}
-export interface EpisodeElsewhere {
-  extId: string;
-  itemId: string;
-  title: string;
-  episodes: ExtEpisode[];
-  index: number;
-  /** The stream list has the audio asked for. */
-  audioOk: boolean;
-}
-/**
- * The same episode on another installed source, all of them asked at once. One with the audio you chose (Dub
- * stays Dub) wins straight away; otherwise the first that plays at all, unless `needAudio` (then null).
- */
-export async function findEpisodeElsewhere(media: Media, epNumber: number, audio: Audio, skip: string, needAudio = false): Promise<EpisodeElsewhere | null> {
-  const st = getState();
-  const others = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => e.id !== skip && healthOf(e.id) !== 'down');
-  if (!others.length) return null;
-  const n = Math.floor(epNumber);
-  let fallback: EpisodeElsewhere | null = null;
-  const best = await firstHit(
-    others.map((o) => async () => {
-      const at = await locateOn(media, o, audio);
-      if (!at) return null;
-      const episodes = await sourceEpisodes(o.id, at.itemId, audio);
-      const index = episodes.findIndex((e) => Math.floor(e.number) === n);
-      if (index < 0) return null;
-      const list = sortStreams((await sourceStreams(o.id, episodes[index].id, audio)) ?? [], audio);
-      if (!list.length) return null;
-      const found = { extId: o.id, itemId: at.itemId, title: at.title, episodes, index, audioOk: !list[0].audio || list[0].audio === audio };
-      if (found.audioOk) return found;
-      fallback ??= found;
-      return null;
-    }),
-    6,
-  );
-  return best ?? (needAudio ? null : fallback);
-}
-
 // ───────────── Extensions from your repositories ─────────────
 // To know whether an extension has a title it must be installed and asked. These trial installs happen out of
 // sight (not in your extension list, not synced to other devices) and are removed again unless you keep one.
@@ -343,8 +294,9 @@ const RANK_LANG = (e: ExtMeta) => (e.lang === 'en' ? 0 : e.lang === 'all' || e.l
 /**
  * Tries the extensions in your repositories that you haven't installed (likeliest first: English, plain scripts
  * before APKs), a few at a time. Resolves with the first one that has the title, still trial-installed.
+ * `check` can ask for more than the title (that an episode plays in your audio, say).
  */
-export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max = 24): Promise<RepoFind | null> {
+export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max = 24, check?: (ext: ExtMeta, hit: ExtSearchItem) => Promise<boolean>): Promise<RepoFind | null> {
   const s = getState();
   const avail = [...availableMap(await refreshRepos().catch(() => null)).values()];
   const candidates = avail
@@ -372,6 +324,7 @@ export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: 
         ]);
         hit = named && (await hasUnits(meta.id, named.id, kind)) ? named : slice ? { ...slice.hit, id: slice.itemId } : null;
       }
+      if (hit && installed && check && !(await check(installed, hit).catch(() => false))) hit = null;
       if (!hit || !installed || !alive()) {
         void dropTrial(meta.id);
         return null;
