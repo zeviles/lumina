@@ -537,7 +537,7 @@ export interface Probe {
   /** Languages of separate audio tracks in the playlist. */
   langs: string[];
 }
-const readText = async (url: string, signal: AbortSignal) => {
+export const readText = async (url: string, signal: AbortSignal) => {
   const res = await fetch(url, { signal });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const text = await res.text();

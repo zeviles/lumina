@@ -1459,6 +1459,23 @@ function pushTask(task: DownloadTask, force = false) {
   win?.webContents.send('dl:update', task);
 }
 
+/** What a download's folder takes up, without unfinished files. */
+async function sizeOnDisk(dir: string): Promise<number> {
+  const files = (await fsp.readdir(dir).catch(() => [] as string[])).filter((f) => !f.endsWith('.part'));
+  const sizes = await Promise.all(files.map((f) => fsp.stat(path.join(dir, f)).then((s) => s.size, () => 0)));
+  return sizes.reduce((a, b) => a + b, 0);
+}
+/** Up to 0.9.10 the size of most episodes was recorded far too small: count them once more. */
+async function fixOldSizes() {
+  if (store.dlSizesFixed) return;
+  for (const t of downloads().filter((x) => x.status === 'done')) {
+    const real = await sizeOnDisk(path.join(dlDir(), t.id));
+    if (real) t.bytes = real;
+  }
+  store.dlSizesFixed = true;
+  saveStore();
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** A finished file from an earlier try (downloads write to .part first, so a file that exists is complete). */
@@ -1520,7 +1537,7 @@ async function downloadFile(
 async function downloadHls(task: DownloadTask, url: string, headers: Record<string, string>, dir: string, signal: AbortSignal) {
   let base = url;
   let text = await readText(url, headers, signal);
-  const variant = bestVariant(text, url);
+  const variant = bestVariant(text, url, task.maxHeight);
   if (variant) {
     base = variant;
     text = await readText(base, headers, signal);
@@ -1552,7 +1569,9 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
       const job = jobs[next++];
       for (let attempt = 0; ; attempt++) {
         try {
-          task.bytes += await downloadFile(job.url, path.join(dir, job.file), headers, signal);
+          // Not `bytes += await …`: the workers would overwrite each other's count.
+          const got = await downloadFile(job.url, path.join(dir, job.file), headers, signal);
+          task.bytes += got;
           break;
         } catch (e) {
           if (signal.aborted || attempt >= 3) throw e;
@@ -1568,7 +1587,7 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
   await fsp.writeFile(path.join(dir, 'index.m3u8'), playlist);
 }
 
-async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: string, signal: AbortSignal) {
+async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: string, signal: AbortSignal, original: boolean) {
   if (!pages.length) throw new Error('This chapter has no pages');
   // A retry with a different page count is a different chapter version: start it clean.
   const sig = String(pages.length);
@@ -1587,7 +1606,8 @@ async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: str
       const file = `p${String(i + 1).padStart(4, '0')}.${ext}`;
       for (let attempt = 0; ; attempt++) {
         try {
-          task.bytes += await downloadFile(pg.url, path.join(dir, file), pg.headers ?? {}, signal);
+          const got = await downloadFile(pg.url, path.join(dir, file), pg.headers ?? {}, signal);
+          task.bytes += got;
           break;
         } catch (e) {
           if (signal.aborted || attempt >= 3) throw e;
@@ -1603,7 +1623,7 @@ async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: str
   await Promise.all(Array.from({ length: 4 }, worker));
   task.pages = files;
   try {
-    await packChapter(task, dir, files);
+    await packChapter(task, dir, files, original);
   } catch (e) {
     console.warn('Could not pack chapter, keeping loose pages', e);
   }
@@ -1615,15 +1635,15 @@ const pageType = (name: string) => {
 };
 
 /**
- * Packs a downloaded chapter into one book file (chapter.cbz, readable by any comic reader too). Big PNG and
- * WebP pages are re-encoded as good-quality JPEG when that's clearly smaller; the loose pages are then removed.
+ * Packs a downloaded chapter into one book file (chapter.cbz, readable by any comic reader too). With `original`
+ * the pages stay exactly as the source sent them; otherwise big PNG and WebP pages are re-encoded as good-quality JPEG when that's clearly smaller; the loose pages are then removed.
  */
-async function packChapter(task: DownloadTask, dir: string, files: string[]) {
+async function packChapter(task: DownloadTask, dir: string, files: string[], original: boolean) {
   const out: { name: string; data: Buffer }[] = [];
   for (const f of files) {
     let data: Buffer = await fsp.readFile(path.join(dir, f));
     let name = f;
-    if (/\.(png|webp|bmp)$/i.test(f) && data.length > 150_000) {
+    if (!original && /\.(png|webp|bmp)$/i.test(f) && data.length > 150_000) {
       try {
         const img = nativeImage.createFromBuffer(data);
         if (!img.isEmpty()) {
@@ -1662,13 +1682,10 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
     task.error = undefined;
     task.subtitles = [];
     // Bytes already on disk from an earlier try count, so the size shown stays right.
-    task.bytes = 0;
-    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) {
-      if (!f.endsWith('.part')) task.bytes += (await fsp.stat(path.join(dir, f)).catch(() => ({ size: 0 }))).size;
-    }
+    task.bytes = await sizeOnDisk(dir);
     pushTask(task, true);
     if (req.pages) {
-      await downloadPages(task, req.pages, dir, ac.signal);
+      await downloadPages(task, req.pages, dir, ac.signal, !!req.original);
     } else if (stream.type === 'mp4') {
       const ext = (/\.(mkv|webm|mp4|m4v)(\?|$)/i.exec(stream.url)?.[1] ?? 'mp4').toLowerCase();
       const file = `video.${ext}`;
@@ -1695,6 +1712,7 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
       }
     }
     }
+    task.bytes = (await sizeOnDisk(dir)) || task.bytes;
     task.status = 'done';
     task.progress = 1;
   } catch (e: any) {
@@ -2036,7 +2054,15 @@ function registerIpc() {
     return key;
   });
 
-  ipcMain.handle('dl:list', () => downloads());
+  ipcMain.handle('dl:list', async () => {
+    await fixOldSizes().catch((e) => console.warn('Could not count download sizes', e));
+    return downloads();
+  });
+  ipcMain.handle('dl:space', async () => {
+    await fsp.mkdir(dlDir(), { recursive: true });
+    const d = await fsp.statfs(dlDir());
+    return { free: d.bavail * d.bsize, total: d.blocks * d.bsize };
+  });
   ipcMain.handle('dl:start', (_e, req: DownloadRequest) => {
     // The same episode/chapter never downloads twice: a finished or running one is returned as it is, and a
     // failed or canceled one is retried in place (keeping the files it already has).
@@ -2045,7 +2071,7 @@ function registerIpc() {
     const prev = (req.retryId && downloads().find((t) => t.id === req.retryId)) || downloads().find(same);
     if (prev) {
       if (prev.status === 'done' || prev.status === 'queued' || prev.status === 'downloading' || active.has(prev.id)) return prev;
-      Object.assign(prev, { status: 'queued', error: undefined, source: req.source ?? prev.source, audio: req.audio ?? prev.audio });
+      Object.assign(prev, { status: 'queued', error: undefined, source: req.source ?? prev.source, audio: req.audio ?? prev.audio, quality: req.stream?.quality ?? prev.quality, maxHeight: req.maxHeight ?? prev.maxHeight });
       if (!req.pages && req.stream) prev.kind = req.stream.type ?? 'mp4';
       pushTask(prev, true);
       void runDownload(prev, req);
@@ -2067,6 +2093,8 @@ function registerIpc() {
       bytes: 0,
       subtitles: [],
       createdAt: Date.now(),
+      quality: req.stream?.quality,
+      maxHeight: req.maxHeight,
       source: req.source,
     };
     store.downloads = [task, ...downloads()];

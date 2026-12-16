@@ -14,7 +14,8 @@ export type Route =
   | { name: 'updates' }
   | { name: 'history' }
   | { name: 'extensions' }
-  | { name: 'downloads' }
+  /** Every download, or the ones of one title (group = downloadGroup()). */
+  | { name: 'downloads'; group?: string }
   | { name: 'settings' };
 
 export type PlayerProps =
@@ -79,6 +80,10 @@ export function closeReader() {
   reader = null;
   emit();
 }
+
+/** True while this title is open in the player or reader (its downloads must not be deleted then). */
+export const isTitleOpen = (mediaId: number) =>
+  [player, reader].some((p) => !!p && (p.kind === 'online' ? p.mediaId : p.task.mediaId) === mediaId);
 
 /** Android back button: close the player/reader, else go back. Returns false when there is nowhere to go. */
 export function handleBack(): boolean {

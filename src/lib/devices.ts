@@ -24,6 +24,7 @@ import type { ExtMeta } from '../types';
 import { Relay, wrap } from './relay';
 import { availableMap, refreshRepos } from './repos';
 import { beforeClose } from './closing';
+import { acceptLogin } from './anilist';
 import { toast } from './toast';
 import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressMerge';
 
@@ -185,6 +186,8 @@ export interface DevicesView {
   linksOf: number;
   /** The last thing that went wrong while syncing, if anything. */
   problem: string;
+  /** Linked devices that would like to use this device's AniList login. */
+  loginAsks: { id: string; name: string }[];
 }
 let pairing: DevicesView['pairing'] = '';
 let pairMsg = '';
@@ -216,6 +219,7 @@ function getView(): DevicesView {
     links: relay?.upCount() ?? 0,
     linksOf: relay?.size() ?? 3,
     problem,
+    loginAsks: [...loginAsks].map(([id, a]) => ({ id, name: a.name })),
   };
   return view;
 }
@@ -579,6 +583,10 @@ async function handleGroup(raw: any) {
       if (Object.keys(p).length) void sendGroup({ t: 'up', p, n: Date.now() }, m.from);
       return;
     }
+    case 'ani?':
+      return void onLoginAsked(m);
+    case 'ani!':
+      return void onLoginShared(m);
     case 'move': {
       // The group merged into another one: follow it.
       if (typeof m.g === 'string' && typeof m.k === 'string' && m.g !== st().g) {
@@ -602,6 +610,93 @@ async function handleGroup(raw: any) {
 function markSynced(id: string, at = Date.now()) {
   const s = st();
   if (s.peers[id]) save({ ...s, peers: { ...s.peers, [id]: { ...s.peers[id], synced: Math.max(at, s.peers[id].synced ?? 0) } } });
+}
+
+// ───── AniList login ─────
+// A linked device that isn't logged in asks the others that are on. The first time, the device with the login asks
+// you; after a yes it answers that device by itself. The login only travels in a live message, sealed for the one
+// device that asked (its own one-time key, inside the group's encryption). It is never part of what the relays keep.
+const SHARE_KEY = 'lumina.aniShare.v1';
+const OUT_KEY = 'lumina.aniLoggedOut';
+const shareChoices = (): Record<string, boolean> => {
+  try {
+    return JSON.parse(localStorage.getItem(SHARE_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+};
+const loginAsks = new Map<string, { name: string; pub: string }>();
+let myAsk: { key: CryptoKeyPair; pub: string } | null = null;
+let nextLoginAsk = 0;
+
+/** You logged out here on purpose: no login is fetched from another device until you ask for one. */
+export const stayLoggedOut = (on: boolean) => (on ? localStorage.setItem(OUT_KEY, '1') : localStorage.removeItem(OUT_KEY));
+
+/** Asks your other devices for their AniList login. `manual`: you pressed the button, so they ask again after a no. */
+export async function askForLogin(manual = false): Promise<boolean> {
+  if (manual) stayLoggedOut(false);
+  else if (Date.now() < nextLoginAsk || localStorage.getItem(OUT_KEY)) return false;
+  if (getState().auth || !gKey || !st().on || !Object.keys(st().peers).length) return false;
+  nextLoginAsk = Date.now() + 60_000;
+  if (!myAsk) {
+    const key = await newEcdh();
+    myAsk = { key, pub: await exportPub(key.publicKey) };
+  }
+  return sendGroup({ t: 'ani?', pub: myAsk.pub, manual });
+}
+
+function onLoginAsked(m: any) {
+  if (!getState().auth || typeof m.pub !== 'string' || !st().peers[m.from]) return;
+  const choice = shareChoices()[m.from];
+  if (choice) return sendLogin(m.from, m.pub);
+  if (choice === false && !m.manual) return;
+  const known = loginAsks.has(m.from);
+  const name = String(m.name || 'Device').slice(0, 30);
+  loginAsks.set(m.from, { name, pub: m.pub });
+  emit();
+  if (!known || m.manual) toast(`Log ${name} in to AniList as ${getState().auth!.user.name} too?`, 'info', { label: 'Share login', run: () => answerLoginAsk(m.from, true) }, 20_000);
+}
+
+/** Your answer to a device that asked. It is remembered for that device. */
+export function answerLoginAsk(id: string, yes: boolean) {
+  const ask = loginAsks.get(id);
+  loginAsks.delete(id);
+  localStorage.setItem(SHARE_KEY, JSON.stringify({ ...shareChoices(), [id]: yes }));
+  emit();
+  if (yes && ask) void sendLogin(id, ask.pub).then((ok) => ok && toast(`AniList login sent to ${ask.name}`, 'success'));
+}
+
+async function sendLogin(to: string, pub: string): Promise<boolean> {
+  const auth = getState().auth;
+  if (!auth) return false;
+  try {
+    const mine = await newEcdh();
+    const box = await seal(await sharedKey(mine.privateKey, pub), { token: auth.token });
+    return await sendGroup({ t: 'ani!', for: pub, pub: await exportPub(mine.publicKey), box }, to);
+  } catch (e) {
+    console.warn('[devices] login not sent', e);
+    return false;
+  }
+}
+
+let accepting = false;
+async function onLoginShared(m: any) {
+  // Only the answer to this device's own question.
+  if (accepting || !myAsk || m.for !== myAsk.pub || typeof m.pub !== 'string' || getState().auth) return;
+  accepting = true;
+  try {
+    const got = await unseal(await sharedKey(myAsk.key.privateKey, m.pub), m.box);
+    if (typeof got?.token !== 'string' || getState().auth) return;
+    const user = await acceptLogin(got.token);
+    myAsk = null;
+    toast(`Logged in to AniList as ${user.name} (from ${String(m.name || 'your other device').slice(0, 30)})`, 'success');
+  } catch (e) {
+    // A login AniList no longer takes: asking again every minute wouldn't change that.
+    console.warn('[devices] shared login not used', e);
+    nextLoginAsk = Date.now() + 15 * 60_000;
+  } finally {
+    accepting = false;
+  }
 }
 
 let ticking: Promise<void> | null = null;
@@ -630,6 +725,7 @@ async function tickOnce() {
   // everything since their last confirmation, so a change is never dropped by a lost message.
   let since = lastSent - 60_000;
   const online = Object.entries(st().peers).filter(([, p]) => now - p.seen < ONLINE_MS);
+  if (!s.auth && online.length) void askForLogin();
   for (const [id] of online) {
     const a = acks.get(id);
     if (a?.up) since = Math.min(since, a.up - 5_000);

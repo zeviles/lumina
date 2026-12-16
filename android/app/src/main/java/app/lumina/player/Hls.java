@@ -34,18 +34,22 @@ final class Hls {
         return out.toString();
     }
 
-    /** Highest-bandwidth variant of a master playlist, or null for a media playlist. */
-    static String bestVariant(String text, String base) throws Exception {
+    /** Highest-bandwidth variant no taller than maxHeight (0 = any; the smallest if all are taller), or null for a media playlist. */
+    static String bestVariant(String text, String base, int maxHeight) throws Exception {
         if (!text.contains("#EXT-X-STREAM-INF")) return null;
         String[] lines = text.split("\r?\n");
-        long bestBw = -1; String best = null;
+        long bestBw = -1, bestOver = Long.MAX_VALUE; String best = null;
         for (int i = 0; i < lines.length; i++) {
             if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue;
             java.util.regex.Matcher m = java.util.regex.Pattern.compile("BANDWIDTH=(\\d+)").matcher(lines[i]);
             long bw = m.find() ? Long.parseLong(m.group(1)) : 0;
             int j = i + 1;
             while (j < lines.length && (lines[j].trim().isEmpty() || lines[j].trim().startsWith("#"))) j++;
-            if (j < lines.length && bw > bestBw) { bestBw = bw; best = lines[j].trim(); }
+            if (j >= lines.length) continue;
+            java.util.regex.Matcher r = java.util.regex.Pattern.compile("RESOLUTION=(\\d+)x(\\d+)").matcher(lines[i]);
+            long height = r.find() ? Math.max(Long.parseLong(r.group(2)), Math.round(Long.parseLong(r.group(1)) * 9 / 16.0)) : 0;
+            long over = maxHeight > 0 && height > maxHeight * 1.05 ? height : 0;
+            if (over < bestOver || (over == bestOver && bw > bestBw)) { bestOver = over; bestBw = bw; best = lines[j].trim(); }
         }
         return best == null ? null : resolve(base, best);
     }

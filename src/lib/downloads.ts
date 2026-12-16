@@ -3,13 +3,46 @@
 // failed (a dropped connection, a source that timed out) is retried in place, keeping the pages or segments
 // it already saved. Retrying asks the source for fresh links first, since old ones often expire.
 import { useSyncExternalStore } from 'react';
-import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode } from '../types';
+import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
 import { findMapping, sortStreams, sourcePages, sourceStreams } from './extensions';
-import { splitAudio } from './audio';
+import { qualityNum, splitAudio } from './audio';
 import { getState } from '../state';
 
 let tasks: DownloadTask[] = [];
 let started = false;
+/** Deleted ones: a last update from a download that was still stopping must not bring it back. */
+const removed = new Set<string>();
+let loaded: () => void;
+/** Resolves once the list was read from the device. */
+export const downloadsLoaded = new Promise<void>((r) => (loaded = r));
+
+interface Pace {
+  at: number;
+  bytes: number;
+  progress: number;
+  /** Bytes and share of the whole per second, smoothed. */
+  bps: number;
+  pps: number;
+}
+const paces = new Map<string, Pace>();
+function measure(t: DownloadTask) {
+  if (t.status !== 'downloading') return void paces.delete(t.id);
+  const now = Date.now();
+  const p = paces.get(t.id);
+  if (!p) return void paces.set(t.id, { at: now, bytes: t.bytes, progress: t.progress, bps: 0, pps: 0 });
+  const s = (now - p.at) / 1000;
+  if (s < 1) return;
+  const bps = Math.max(0, t.bytes - p.bytes) / s;
+  const pps = Math.max(0, t.progress - p.progress) / s;
+  const mix = (old: number, v: number) => (old ? old * 0.7 + v * 0.3 : v);
+  paces.set(t.id, { at: now, bytes: t.bytes, progress: t.progress, bps: mix(p.bps, bps), pps: mix(p.pps, pps) });
+}
+/** How fast a running download goes, and about how many seconds are left. Null when not known (yet). */
+export function downloadPace(t: DownloadTask): { bps: number; left: number | null } | null {
+  const p = paces.get(t.id);
+  if (!p?.bps || Date.now() - p.at > 8000) return null;
+  return { bps: p.bps, left: p.pps > 0 ? (1 - t.progress) / p.pps : null };
+}
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 
@@ -17,10 +50,13 @@ function ensure() {
   if (started) return;
   started = true;
   void window.lumina.dl.list().then((l) => {
-    tasks = l;
+    tasks = l.filter((t) => !removed.has(t.id));
     emit();
+    loaded();
   });
   window.lumina.dl.onUpdate((t) => {
+    if (removed.has(t.id)) return;
+    measure(t);
     tasks = tasks.some((p) => p.id === t.id) ? tasks.map((p) => (p.id === t.id ? t : p)) : [t, ...tasks];
     emit();
   });
@@ -34,12 +70,32 @@ export function useDownloadTasks(): DownloadTask[] {
   );
 }
 export const getDownloadTasks = () => (ensure(), tasks);
-export function forgetTask(id: string) {
-  tasks = tasks.filter((t) => t.id !== id);
-  emit();
+export const onDownloadsChanged = (l: () => void) => (ensure(), listeners.add(l), () => void listeners.delete(l));
+/** Deletes downloads with their files. Returns how many went and the bytes that freed. */
+export async function removeDownloads(list: DownloadTask[]): Promise<{ count: number; bytes: number }> {
+  let count = 0;
+  let bytes = 0;
+  for (const t of list) {
+    removed.add(t.id);
+    try {
+      await window.lumina.dl.remove(t.id);
+    } catch (e) {
+      removed.delete(t.id);
+      console.warn('Could not delete download', t.id, e);
+      continue;
+    }
+    count++;
+    bytes += t.bytes;
+    paces.delete(t.id);
+    tasks = tasks.filter((x) => x.id !== t.id);
+    emit();
+  }
+  return { count, bytes };
 }
 
-const kindOf = (t: DownloadTask) => t.mediaType ?? (t.kind === 'images' ? 'manga' : 'anime');
+export const kindOf = (t: DownloadTask) => t.mediaType ?? (t.kind === 'images' ? 'manga' : 'anime');
+/** One title's downloads belong together: an anime and its manga are two groups. */
+export const downloadGroup = (t: DownloadTask) => `${t.mediaId}:${kindOf(t)}`;
 /** The download of this episode / chapter, if there is one. */
 export function findDownload(mediaId: number, type: 'anime' | 'manga', n: number) {
   return tasks.find((t) => t.mediaId === mediaId && kindOf(t) === type && t.episode === n);
@@ -81,6 +137,7 @@ export async function downloadChapter(t: DownloadTarget, ch: ExtChapter): Promis
       cover: t.cover,
       totalEpisodes: t.total,
       pages,
+      original: getState().settings.dlOriginalPages,
       source: { extId: t.extId, itemId: t.itemId, unitId: ch.id },
     },
     prev,
@@ -121,7 +178,22 @@ export async function downloadAhead(t: DownloadTarget, episodes: ExtEpisode[], a
   return started;
 }
 
-export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: Audio = getState().settings.audio): Promise<StartResult> {
+/**
+ * The best stream no taller than `maxHeight` (0 = any). One that doesn't say its height may still hold smaller
+ * versions inside; when all are taller, the smallest.
+ */
+export function streamUnder(streams: ExtStream[], audio: Audio, maxHeight: number): ExtStream | undefined {
+  const sorted = sortStreams(streams, audio);
+  if (!maxHeight) return sorted[0];
+  const h = (s: ExtStream) => qualityNum(s.quality);
+  return (
+    sorted.find((s) => h(s) > 0 && h(s) <= maxHeight) ??
+    sorted.find((s) => !h(s)) ??
+    sorted.reduce<ExtStream | undefined>((a, s) => (!a || h(s) < h(a) ? s : a), undefined)
+  );
+}
+
+export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: Audio = getState().settings.audio, maxHeight: number = getState().settings.dlMaxHeight): Promise<StartResult> {
   ensure();
   const prev = findDownload(t.mediaId, 'anime', ep.number);
   if (prev && !isFailed(prev)) return 'skipped';
@@ -131,7 +203,6 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
   const { ok, unknown } = splitAudio(all, audio, [link?.itemId === t.itemId ? link?.title : '', ep.title], ep.audio);
   // Never the other audio without you knowing.
   if (!ok.length) throw new Error(unknown.length ? `This source doesn't say whether episode ${ep.number} is dubbed` : `This source has no ${audio === 'dub' ? 'Dub' : 'Sub'} of episode ${ep.number}`);
-  const streams = sortStreams(ok, audio);
   return send(
     {
       mediaId: t.mediaId,
@@ -142,7 +213,8 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
       cover: t.cover,
       audio,
       totalEpisodes: t.total,
-      stream: streams[0],
+      stream: streamUnder(ok, audio, maxHeight),
+      maxHeight,
       source: { extId: t.extId, itemId: t.itemId, unitId: ep.id },
     },
     prev,
@@ -156,7 +228,7 @@ export async function retryDownload(task: DownloadTask): Promise<StartResult> {
   if (!getState().installed[src.extId]) throw new Error('Its source is no longer installed.');
   const target: DownloadTarget = { extId: src.extId, itemId: src.itemId, mediaId: task.mediaId, title: task.title, cover: task.cover, total: task.totalEpisodes };
   if (kindOf(task) === 'manga') return downloadChapter(target, { id: src.unitId, number: task.episode, title: task.episodeTitle });
-  return downloadEpisode(target, { id: src.unitId, number: task.episode, title: task.episodeTitle }, task.audio);
+  return downloadEpisode(target, { id: src.unitId, number: task.episode, title: task.episodeTitle }, task.audio, task.maxHeight ?? 0);
 }
 
 /** Retries every failed download (of one title, or all), two at a time. Returns how many restarted and failed. */

@@ -162,6 +162,10 @@ export interface DownloadTask {
   pages?: string[];
   subtitles: { file: string; label?: string; lang?: string }[];
   createdAt: number;
+  /** What the source calls this video's quality ("1080p"), when it says. */
+  quality?: string;
+  /** The tallest picture you allowed for it (0 or missing = the best there is). */
+  maxHeight?: number;
   /** Where it came from, so a failed download can be retried with fresh links. */
   source?: DownloadSource;
   /** What the files on disk belong to (page count / playlist); a retry that differs starts clean. */
@@ -189,6 +193,10 @@ export interface DownloadRequest {
   stream?: ExtStream;
   /** Chapter download. */
   pages?: ExtPageImage[];
+  /** Chapter download: keep the pages exactly as the source sends them (no smaller JPEG copies). */
+  original?: boolean;
+  /** Video download: nothing taller than this, to save space (0 = the best there is). */
+  maxHeight?: number;
   source?: DownloadSource;
   /** Retry this existing download in place (its finished files are kept). */
   retryId?: string;

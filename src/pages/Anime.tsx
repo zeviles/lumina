@@ -36,10 +36,11 @@ import { TrailerPlayer } from '../components/TrailerPlayer';
 import { dropTrailer, useTrailers } from '../lib/trailers';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
+import { SeriesDialog } from '../components/SeriesDialog';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
 import { Cover } from '../components/Cover';
 import { askDevices } from '../lib/devices';
-import { ICheck, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
+import { ICheck, IDownload, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
 
 const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
 
@@ -52,6 +53,8 @@ export function AnimePage({ id }: { id: number }) {
   const [expanded, setExpanded] = useState(false);
   const [catOpen, setCatOpen] = useState(false);
   const [libOpen, setLibOpen] = useState(false);
+  const [dlOpen, setDlOpen] = useState(false);
+  useEffect(() => setDlOpen(false), [id]);
   const trailers = useTrailers(media);
   const [trailerAt, setTrailerAt] = useState(0);
   useEffect(() => (setShowTrailer(false), setTrailerAt(0)), [id]);
@@ -179,6 +182,11 @@ export function AnimePage({ id }: { id: number }) {
               <ITag size={16} /> Categories
               {auth ? (entryLists(entry).length ? ` (${entryLists(entry).length})` : '') : cats?.length ? ` (${cats.length})` : ''}
             </button>
+            {media.format !== 'NOVEL' && media.status !== 'NOT_YET_RELEASED' && (
+              <button className="btn glass" onClick={() => setDlOpen(true)} title="Save it for offline: this season, every season, or the whole series">
+                <IDownload size={16} /> Download
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -204,6 +212,7 @@ export function AnimePage({ id }: { id: number }) {
         </Row>
       )}
 
+      {dlOpen && <SeriesDialog kind={kind} media={media} start="seasons" onClose={() => setDlOpen(false)} />}
       {showTrailer && trailer && (
         <Modal title={trailer.anime ? 'Trailer of the anime' : 'Trailer'} onClose={() => setShowTrailer(false)} wide>
           <div className="trailer-frame">
@@ -1149,6 +1158,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
             />
           ) : (
             <EpisodeList
+              media={media}
               t={{
                 extId,
                 itemId: mapping.itemId,

@@ -11,6 +11,7 @@ import { cx } from '../lib/util';
 import { useAppState } from '../state';
 import type { ExtChapter, ExtEpisode } from '../types';
 import { ErrorBox, Spinner } from './ui';
+import { SeriesDialog } from './SeriesDialog';
 import { IBook, ICheck, IDownload, IPlay, IRefresh, ISearch } from './icons';
 import type { DownloadTask } from '../types';
 import type { Media } from '../lib/anilist';
@@ -46,15 +47,6 @@ function UnitDownload({ task, onClick }: { task?: DownloadTask; onClick: () => v
     </button>
   );
 }
-const queuedText = (r: StartResult[], unit: string) => {
-  const started = r.filter((x) => x === 'started').length;
-  const retried = r.filter((x) => x === 'retried').length;
-  const skipped = r.filter((x) => x === 'skipped').length;
-  return [started && `${started} ${unit}${started > 1 ? 's' : ''} queued`, retried && `${retried} resumed`, skipped && `${skipped} already downloaded`]
-    .filter(Boolean)
-    .join(' · ');
-};
-
 /** Runs `fn` over `items`, `n` at a time. */
 async function inParallel<T>(items: T[], n: number, fn: (x: T) => Promise<unknown>) {
   let i = 0;
@@ -77,7 +69,8 @@ export interface UnitTarget {
   progress: number;
 }
 
-export function EpisodeList({ t }: { t: UnitTarget }) {
+export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
+  const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
   const [episodes, setEpisodes] = useState<ExtEpisode[] | null>(() => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
@@ -172,19 +165,6 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
       return null;
     }
   };
-  const downloadMany = async (all: boolean) => {
-    // Only what isn't saved yet (failed ones are resumed), so nothing downloads twice.
-    const todo = (episodes ?? []).filter((e) => (all || e.number > t.progress) && (!findDownload(t.mediaId, 'anime', e.number) || isFailed(findDownload(t.mediaId, 'anime', e.number))));
-    if (!todo.length) return toast(all ? 'Every episode is already downloaded' : 'Every unwatched episode is already downloaded');
-    toast(`Queuing ${todo.length} episode${todo.length === 1 ? '' : 's'}…`, 'success');
-    const results: StartResult[] = [];
-    await inParallel(todo, 3, async (ep) => {
-      const r = await download(ep, true);
-      if (r) results.push(r);
-    });
-    if (results.length) toast(queuedText(results, 'episode'), 'success');
-  };
-
   // Joined a watch party and had to pick a source: jump to the episode the party is on.
   useEffect(() => {
     if (!shown?.length) return;
@@ -238,15 +218,16 @@ export function EpisodeList({ t }: { t: UnitTarget }) {
         <button className="btn sm primary" onClick={() => play(main.i)}>
           <IPlay size={14} /> {main.label}
         </button>
-        <button className="btn sm glass" onClick={() => downloadMany(true)} title="Download every episode for offline watching">
-          <IDownload size={14} /> Download all ({episodes.length})
+        <button className="btn sm glass" onClick={() => setDlOpen('all')} title="Every episode, season or the whole series for offline watching">
+          <IDownload size={14} /> Download all
         </button>
         {t.progress > 0 && episodes.some((e) => e.number > t.progress) && (
-          <button className="btn sm ghost" onClick={() => downloadMany(false)}>
+          <button className="btn sm ghost" onClick={() => setDlOpen('unseen')}>
             <IDownload size={14} /> Unwatched
           </button>
         )}
       </div>
+      {dlOpen && <SeriesDialog kind="anime" media={media} open={{ ...t, units: episodes }} unseenOnly={dlOpen === 'unseen'} onClose={() => setDlOpen(null)} />}
       <div className="ep-grid">
         {(shown ?? episodes).map((ep, i) => {
           const w = watch[`${t.mediaId}:${ep.number}`];
@@ -298,6 +279,7 @@ const SORTS: { id: ChSort; label: string }[] = [
   { id: 'unread', label: 'Unread first' },
 ];
 export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
+  const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const readPos = useAppState((s) => s.readPos);
   const [chapters, setChapters] = useState<ExtChapter[] | null>(() => sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
   const [error, setError] = useState('');
@@ -359,19 +341,6 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
       return null;
     }
   };
-  const downloadMany = async (all: boolean) => {
-    // Only what isn't saved yet (failed ones are resumed), so nothing downloads twice.
-    const todo = (chapters ?? []).filter((c) => (all || c.number > t.progress) && (!findDownload(t.mediaId, 'manga', c.number) || isFailed(findDownload(t.mediaId, 'manga', c.number))));
-    if (!todo.length) return toast(all ? 'Every chapter is already downloaded' : 'Every unread chapter is already downloaded');
-    toast(`Queuing ${todo.length} chapter${todo.length === 1 ? '' : 's'}…`, 'success');
-    const results: StartResult[] = [];
-    await inParallel(todo, 3, async (c) => {
-      const r = await download(c, true);
-      if (r) results.push(r);
-    });
-    if (results.length) toast(queuedText(results, 'chapter'), 'success');
-  };
-
   if (error) return <ErrorBox error={error} onRetry={() => setReload((x) => x + 1)} />;
   if (!chapters) return <div className="center-pad"><Spinner /></div>;
   if (!chapters.length) return <div className="center-pad muted">This source has no chapters for this title.</div>;
@@ -502,13 +471,14 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
             </option>
           ))}
         </select>
+        {dlOpen && <SeriesDialog kind="manga" media={media} open={{ ...t, units: chapters }} unseenOnly={dlOpen === 'unseen'} onClose={() => setDlOpen(null)} />}
         <div className="chx-menu-wrap">
           <button className="btn sm ghost" onClick={() => setDlMenu(!dlMenu)} aria-expanded={dlMenu} title="Download chapters to read offline">
             <IDownload size={14} /> <span className="chx-dl-label">Download ▾</span>
           </button>
           {dlMenu && (
             <div className="chx-menu glass strong" role="menu" onMouseLeave={() => setDlMenu(false)}>
-              <button role="menuitem" onClick={() => (setDlMenu(false), void downloadMany(false))}>
+              <button role="menuitem" onClick={() => (setDlMenu(false), setDlOpen('unseen'))}>
                 Unread chapters
               </button>
               {volumeMode && open && (
@@ -523,7 +493,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
                   {open.v ? `Volume ${open.v}` : 'Chapters without volume info'}
                 </button>
               )}
-              <button role="menuitem" onClick={() => (setDlMenu(false), void downloadMany(true))}>
+              <button role="menuitem" onClick={() => (setDlMenu(false), setDlOpen('all'))}>
                 All {chapters.length} chapters
               </button>
             </div>

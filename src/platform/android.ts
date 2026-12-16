@@ -32,6 +32,7 @@ interface NativePlugin {
   dlCancel(o: { id: string }): Promise<void>;
   dlRemove(o: { id: string }): Promise<void>;
   dlList(): Promise<{ tasks: string }>;
+  dlSpace(): Promise<{ free: number; total: number }>;
   addListener(event: 'dlUpdate', cb: (e: { task: string }) => void): Promise<PluginListenerHandle>;
   addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
   updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
@@ -556,6 +557,7 @@ export async function installAndroidBridge() {
       cancel: (id) => Native.dlCancel({ id }),
       remove: (id) => Native.dlRemove({ id }),
       list: async () => JSON.parse((await Native.dlList()).tasks) as DownloadTask[],
+      space: () => Native.dlSpace(),
       openFolder: async () => {},
       onUpdate: (cb) => {
         const h = Native.addListener('dlUpdate', (e) => cb(JSON.parse(e.task)));

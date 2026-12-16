@@ -2,6 +2,7 @@
 // links the new device with all of them.
 import { useEffect, useState } from 'react';
 import {
+  answerLoginAsk,
   cancelInvite,
   clearPairStatus,
   createInvite,
@@ -95,6 +96,7 @@ function OwnRelay() {
 export function DeviceSync() {
   const d = useDevices();
   const tray = useAppState((s) => s.settings.closeToTray);
+  const auth = useAppState((s) => s.auth);
   const [code, setCode] = useState('');
   const [name, setName] = useState(d.name);
   useEffect(() => setName(d.name), [d.name]);
@@ -260,6 +262,25 @@ export function DeviceSync() {
               )}
             </div>
             {!d.peers.length && <p className="muted small">None yet.</p>}
+            {auth &&
+              d.loginAsks.map((a) => (
+                <div key={a.id} className="device-row">
+                  <span className="device-icon" aria-hidden>{deviceIcon(nicks[a.id] || a.name)}</span>
+                  <div className="device-row-body">
+                    <b>Log {nicks[a.id] || a.name} in to AniList too?</b>
+                    <span className="muted small">It will use your account, {auth.user.name}. The login is sent straight to it, encrypted for that device only.</span>
+                  </div>
+                  <button className="btn sm primary" onClick={() => answerLoginAsk(a.id, true)}>Share login</button>
+                  <button className="btn sm ghost" onClick={() => answerLoginAsk(a.id, false)}>Not now</button>
+                </div>
+              ))}
+            {d.peers.length > 0 && (
+              <p className="muted small">
+                {auth
+                  ? `AniList: linked devices that aren't logged in can use this login (${auth.user.name}) after you say yes once.`
+                  : 'AniList: not logged in here. A linked device that is logged in offers to share its login when both are open.'}
+              </p>
+            )}
             {d.peers.length > 0 && d.kept > 0 && <p className="muted small">This device's latest copy was left for the others {ago(d.kept)}.</p>}
             {d.peers.map((p) => (
               <div key={p.id} className="device-row">

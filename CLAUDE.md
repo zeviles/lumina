@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (0.9.10 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.0 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -25,6 +25,15 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Background**: Android `SyncWorker.java` (WorkManager, 15 min, plus once on leaving the app) only carries sealed bytes. Desktop: `closeToTray`, and closing waits up to 4 s for the last send (`app:closing`).
 - **Relay list**: `relays.json` on GitHub `main` (raw.githubusercontent.com, jsDelivr as backup) lists the sync relays. Every copy re-reads it hourly, so a dead relay is replaced by editing that file, with no app release. `scripts/check-release.mjs --online` checks it.
 - **AniList** (Settings → Log in with AniList): watch and read progress live on AniList. Offline changes queue and send when back online. Use the same Client ID on each device.
+
+## Downloads
+- **Engines**: `electron/main.ts` and `Downloader.java` run two at a time; cancel and retry is pause and resume. The list lives in `src/lib/downloads.ts`.
+- **Whole series** (`src/lib/seriesDownload.ts`, dialog `SeriesDialog.tsx`, series listing `series.ts`): titles wait in `state.downloadQueue` (device only, not in backups). Video links expire, so an episode's links are only asked for when fewer than 4 downloads are active. Keeps 500 MB free.
+- **Size prediction** (`sizeEstimate.ts`): measured from a few pieces of a real stream, else from your own downloads, else usual sizes. `bestVariant` (`hls.ts` and `Hls.java`, keep both the same) applies the quality cap.
+- **Deletion** (`downloadRules.ts`): planned dates, Keep, and cleaning up finished ones. Never deletes a title that is open; overdue ones go at the next start.
+
+## AniList login between devices (`devices.ts`)
+- A linked device without a login asks (`ani?`); the one that has it needs your yes once per device, then answers (`ani!`) with the token sealed to a one-time ECDH key. Never put the token in a snapshot or any retained message. Logging out by hand sets `lumina.aniLoggedOut`, so it isn't fetched back.
 
 ## Watch parties (`src/lib/party.ts`)
 - People keep a `seat` and the join `order`. The leader leaving hands over to the next in order; a leader silent for 20 s is replaced by the next one that is provably online (its own relay messages come back). Every change of leader raises `epoch`; the higher epoch wins, so an old leader coming back becomes a guest. Only "End party" ends it.

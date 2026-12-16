@@ -38,6 +38,14 @@ export interface Settings {
   autoNext: boolean;
   /** After an episode is watched, download this many of the next ones on Wi-Fi (0 = off). */
   autoDownloadNext: number;
+  /** Delete downloads this many days after they were watched or read to the end (0 = right away, -1 = off). */
+  dlCleanDays: number;
+  /** Manga downloads keep the source's own page files instead of smaller JPEG copies. */
+  dlOriginalPages: boolean;
+  /** The tallest picture episodes download in (0 = the best there is). */
+  dlMaxHeight: number;
+  /** Queued titles only download on Wi-Fi. */
+  dlWifiOnly: boolean;
   titleLang: TitleLang;
   /** Anime or manga on Home / Browse / Library. */
   kind: MediaKind;
@@ -165,6 +173,10 @@ export const defaultSettings: Settings = {
   syncThreshold: 0.8,
   autoNext: true,
   autoDownloadNext: 0,
+  dlCleanDays: -1,
+  dlOriginalPages: true,
+  dlMaxHeight: 0,
+  dlWifiOnly: true,
   titleLang: 'english',
   kind: 'anime',
   blockedTags: [],
@@ -300,6 +312,42 @@ export interface ReadPos {
   b?: number;
 }
 
+/** A title waiting to be downloaded, one by one (links are only asked for when their turn comes). */
+export interface SeriesJob {
+  /** "<mediaId>:<kind>", like the groups on the Downloads page. */
+  key: string;
+  mediaId: number;
+  kind: MediaKind;
+  title: string;
+  cover?: string;
+  total?: number | null;
+  audio?: 'sub' | 'dub';
+  /** Nothing taller than this (0 = the best there is). */
+  maxHeight?: number;
+  /** Only what comes after this episode or chapter. */
+  after: number;
+  /** Where it comes from; looked up when its turn comes if it isn't known. */
+  extId?: string;
+  itemId?: string;
+  /** What is still to start. Missing until the source's list is here. */
+  units?: { id: string; number: number; title?: string; audio?: ('sub' | 'dub')[] }[];
+  /** How many there were in all. */
+  count?: number;
+  failed: number[];
+  /** What went wrong last, while it waits to try again. */
+  note?: string;
+  /** Stopped, and why ('' = you did). */
+  paused?: string;
+}
+
+/** What should happen to one download by itself. */
+export interface DownloadRule {
+  /** Delete it at this time (ms). */
+  deleteAt?: number;
+  /** Never clean it up automatically after it was watched or read. */
+  keep?: true;
+}
+
 export interface AppState {
   settings: Settings;
   auth: { token: string; user: AniUser } | null;
@@ -332,6 +380,9 @@ export interface AppState {
   /** Last known episode/chapter count per library key + source. */
   knownCounts: Record<string, number>;
   updates: UpdateItem[];
+  /** Scheduled deletions and kept downloads of this device, key = download id. */
+  downloadRules: Record<string, DownloadRule>;
+  downloadQueue: SeriesJob[];
   lastUpdateCheck: number;
   /** A Lumina version the user chose to skip. */
   skippedAppVersion: string;
@@ -367,6 +418,8 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   pendingSync: [],
   knownCounts: {},
   updates: [],
+  downloadRules: {},
+  downloadQueue: [],
   lastUpdateCheck: 0,
   skippedAppVersion: '',
   pendingAppUpdate: '',
@@ -375,7 +428,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'syncStamps').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'syncStamps' && k !== 'downloadRules' && k !== 'downloadQueue').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();
@@ -414,9 +467,9 @@ export const getState = () => state;
 
 /**
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
- * differ), your own background's file (it stays on the device), and what the app itself keeps track of.
+ * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

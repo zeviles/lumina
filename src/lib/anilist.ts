@@ -784,9 +784,14 @@ export const formatLabel = (f?: string | null) => (f ? FORMAT_LABEL[f] ?? MANGA_
  * so next time it's one click); "browser" uses the system browser. Uses Lumina's built-in client unless you set your own.
  */
 export async function loginAniList(mode: 'window' | 'browser' = 'window'): Promise<AniUser> {
-  const token = await window.lumina.anilistLogin(aniClientId(), mode);
+  return acceptLogin(await window.lumina.anilistLogin(aniClientId(), mode));
+}
+/** Checks a login with AniList and uses it from now on (your own, or one a linked device of yours shared). */
+export async function acceptLogin(token: string): Promise<AniUser> {
   const user = await fetchViewer(token);
   setState('auth', { token, user });
+  // Logged in again: the choice to stay logged out (see devices.ts) is over.
+  localStorage.removeItem('lumina.aniLoggedOut');
   setState('lastAniUser', user);
   clearAniCache();
   void flushPendingSync();

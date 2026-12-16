@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('lumina', {
     cancel: (id: string) => invoke('dl:cancel', id),
     remove: (id: string) => invoke('dl:remove', id),
     list: () => invoke('dl:list'),
+    space: () => invoke('dl:space'),
     openFolder: () => invoke('dl:openFolder'),
     exportBook: (ids: string[], title: string) => invoke('dl:exportBook', ids, title),
     onUpdate: (cb: (task: unknown) => void) => {

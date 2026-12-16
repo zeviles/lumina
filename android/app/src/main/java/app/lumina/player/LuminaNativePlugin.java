@@ -51,6 +51,7 @@ import org.json.JSONObject;
 public class LuminaNativePlugin extends Plugin {
     private MediaServer server;
     private Downloader downloader;
+    private File dlRoot;
     /** Aniyomi / Mihon extension calls run here: they block on network I/O. */
     private final java.util.concurrent.ExecutorService apkPool = java.util.concurrent.Executors.newCachedThreadPool();
 
@@ -60,7 +61,7 @@ public class LuminaNativePlugin extends Plugin {
         app.lumina.apkhost.ApkHost.init((android.app.Application) getContext().getApplicationContext());
         File base = getContext().getExternalFilesDir(null);
         if (base == null) base = getContext().getFilesDir();
-        File dlRoot = new File(base, "downloads");
+        dlRoot = new File(base, "downloads");
         dlRoot.mkdirs();
         server = new MediaServer(dlRoot);
         downloader = new Downloader(getContext(), dlRoot, task -> {
@@ -133,7 +134,7 @@ public class LuminaNativePlugin extends Plugin {
     /** Whether a check may be shown: while watching or reading, or for a minute after Retry. */
     @PluginMethod
     public void cfMayShow(PluginCall call) {
-        if (call.hasOption("watching")) app.lumina.apkhost.CfSolver.INSTANCE.setWatching(Boolean.TRUE.equals(call.getBoolean("watching", false)));
+        if (call.getData().has("watching")) app.lumina.apkhost.CfSolver.INSTANCE.setWatching(Boolean.TRUE.equals(call.getBoolean("watching", false)));
         else app.lumina.apkhost.CfSolver.INSTANCE.setAllowUntil(System.currentTimeMillis() + 60_000L);
         call.resolve();
     }
@@ -426,6 +427,15 @@ public class LuminaNativePlugin extends Plugin {
     public void dlList(PluginCall call) {
         JSObject r = new JSObject();
         r.put("tasks", downloader.list().toString());
+        call.resolve(r);
+    }
+
+    /** Room on the storage downloads go to, in bytes. */
+    @PluginMethod
+    public void dlSpace(PluginCall call) {
+        JSObject r = new JSObject();
+        r.put("free", dlRoot.getUsableSpace());
+        r.put("total", dlRoot.getTotalSpace());
         call.resolve(r);
     }
 

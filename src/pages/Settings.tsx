@@ -1,3 +1,4 @@
+import { askForLogin, stayLoggedOut, useDevices } from '../lib/devices';
 import { useEffect, useRef, useState } from 'react';
 import { cx } from '../lib/util';
 import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
@@ -234,8 +235,15 @@ function Account() {
     }
   };
 
+  const devices = useDevices();
+  const fromDevice = async () => {
+    if (!devices.peers.some((p) => p.online)) return toast('Open Lumina on the device that is logged in, then try again.', 'error');
+    if (await askForLogin(true)) toast('Asked your other devices. Confirm it there if they ask.', 'success');
+    else toast('Couldn’t reach your other devices. Check this device is online.', 'error');
+  };
   const logout = async () => {
     await window.lumina.anilistLogout();
+    stayLoggedOut(true);
     setState('auth', null);
     clearAniCache();
     toast('Logged out');
@@ -267,6 +275,11 @@ function Account() {
           ) : (
             <button className="btn primary" disabled={busy} onClick={() => login('window')}>
               {busy ? 'Waiting for AniList…' : 'Log in with AniList'}
+            </button>
+          )}
+          {devices.on && devices.peers.length > 0 && (
+            <button className="btn glass" onClick={() => void fromDevice()}>
+              Use the login from my other device
             </button>
           )}
           <p className="muted small">

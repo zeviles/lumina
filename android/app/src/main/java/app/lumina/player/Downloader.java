@@ -97,13 +97,15 @@ final class Downloader {
             if (st.equals("done") || st.equals("queued") || st.equals("downloading") || cancels.containsKey(prev.optString("id"))) return prev;
             JSONObject stream = req.optJSONObject("stream");
             if (stream == null) stream = new JSONObject();
-            if (reqPages != null) stream.put("__pages", reqPages);
+            if (reqPages != null) stream.put("__pages", reqPages).put("__original", req.optBoolean("original"));
             synchronized (prev) {
                 prev.put("status", "queued");
                 prev.remove("error");
                 if (req.has("source")) prev.put("source", req.getJSONObject("source"));
                 if (req.has("audio")) prev.put("audio", req.optString("audio"));
                 if (reqPages == null) prev.put("kind", stream.optString("type", "mp4"));
+                if (stream.has("quality")) prev.put("quality", stream.optString("quality"));
+                if (req.has("maxHeight")) prev.put("maxHeight", req.optInt("maxHeight"));
             }
             AtomicBoolean cancel = new AtomicBoolean(false);
             cancels.put(prev.optString("id"), cancel);
@@ -127,7 +129,7 @@ final class Downloader {
         JSONArray pages = req.optJSONArray("pages");
         JSONObject stream = req.optJSONObject("stream");
         if (stream == null) stream = new JSONObject();
-        if (pages != null) stream.put("__pages", pages);
+        if (pages != null) stream.put("__pages", pages).put("__original", req.optBoolean("original"));
         task.put("mediaType", req.optString("mediaType", pages != null ? "manga" : "anime"));
         task.put("kind", pages != null ? "images" : stream.optString("type", "mp4"));
         task.put("status", "queued");
@@ -135,6 +137,8 @@ final class Downloader {
         task.put("bytes", 0);
         task.put("subtitles", new JSONArray());
         task.put("createdAt", System.currentTimeMillis());
+        if (stream.has("quality")) task.put("quality", stream.optString("quality"));
+        if (req.has("maxHeight")) task.put("maxHeight", req.optInt("maxHeight"));
         if (req.has("source")) task.put("source", req.getJSONObject("source"));
         synchronized (this) { tasks.add(0, task); }
         AtomicBoolean cancel = new AtomicBoolean(false);
@@ -254,7 +258,7 @@ final class Downloader {
             push(task, true);
             JSONArray pages = stream.optJSONArray("__pages");
             if (pages != null) {
-                downloadPages(task, pages, dir, cancel);
+                downloadPages(task, pages, dir, cancel, stream.optBoolean("__original"));
                 synchronized (task) { task.put("status", "done"); task.put("progress", 1); }
                 return;
             }
@@ -308,7 +312,7 @@ final class Downloader {
     }
 
     /** Chapter download: page images in order, files p0001.jpg … */
-    private void downloadPages(JSONObject task, JSONArray pages, File dir, AtomicBoolean cancel) throws Exception {
+    private void downloadPages(JSONObject task, JSONArray pages, File dir, AtomicBoolean cancel, boolean original) throws Exception {
         if (pages.length() == 0) throw new IOException("This chapter has no pages");
         resetIfChanged(task, dir, String.valueOf(pages.length()), false);
         final String[] files = new String[pages.length()];
@@ -350,17 +354,17 @@ final class Downloader {
         for (String f : files) list.put(f);
         synchronized (task) { task.put("pages", list); }
         try {
-            packChapter(task, dir, files);
+            packChapter(task, dir, files, original);
         } catch (Exception e) {
             android.util.Log.w("Lumina", "Could not pack chapter, keeping loose pages", e);
         }
     }
 
     /**
-     * Packs a downloaded chapter into one book file (chapter.cbz). Big PNG / WebP pages are re-encoded as JPEG
+     * Packs a downloaded chapter into one book file (chapter.cbz). Unless `original` is set, big PNG / WebP pages are re-encoded as JPEG
      * when that is clearly smaller; the loose pages are removed afterwards. MediaServer reads pages from it.
      */
-    private void packChapter(JSONObject task, File dir, String[] files) throws Exception {
+    private void packChapter(JSONObject task, File dir, String[] files, boolean original) throws Exception {
         File book = new File(dir, "chapter.cbz");
         File part = new File(dir, "chapter.cbz.part");
         JSONArray names = new JSONArray();
@@ -369,7 +373,7 @@ final class Downloader {
             for (String f : files) {
                 byte[] data = readAll(new File(dir, f));
                 String name = f;
-                if (data.length > 150_000 && f.matches("(?i).*\\.(png|webp|bmp)$")) {
+                if (!original && data.length > 150_000 && f.matches("(?i).*\\.(png|webp|bmp)$")) {
                     try {
                         android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(data, 0, data.length);
                         if (bmp != null) {
@@ -414,7 +418,7 @@ final class Downloader {
     private void downloadHls(JSONObject task, String url, Map<String, String> headers, File dir, AtomicBoolean cancel) throws Exception {
         String base = url;
         String text = fetchText(url, headers);
-        String variant = Hls.bestVariant(text, url);
+        String variant = Hls.bestVariant(text, url, task.optInt("maxHeight"));
         if (variant != null) {
             base = variant;
             text = fetchText(base, headers);

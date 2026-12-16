@@ -52,6 +52,8 @@ declare global {
         cancel(id: string): Promise<void>;
         remove(id: string): Promise<void>;
         list(): Promise<DownloadTask[]>;
+        /** Room on the drive downloads go to, in bytes. */
+        space(): Promise<{ free: number; total: number }>;
         openFolder(): Promise<void>;
         /** Desktop: saves every finished chapter of a title as one .cbz book. Returns where, or '' if canceled. */
         exportBook?(ids: string[], title: string): Promise<string>;
