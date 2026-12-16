@@ -290,6 +290,8 @@ export interface PendingMutation {
   mediaId: number;
   patch: Record<string, unknown>;
   at: number;
+  /** Made by watching or reading (not by hand): only ever moves AniList forward. */
+  auto?: boolean;
 }
 
 export interface UpdateItem {
@@ -379,6 +381,8 @@ export interface AppState {
   pendingSync: PendingMutation[];
   /** Last known episode/chapter count per library key + source. */
   knownCounts: Record<string, number>;
+  /** What AniList says you finished, for downloaded titles: known while offline too (see offlineProgress.ts). */
+  aniSeen: Record<string, number>;
   updates: UpdateItem[];
   /** Scheduled deletions and kept downloads of this device, key = download id. */
   downloadRules: Record<string, DownloadRule>;
@@ -417,6 +421,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   history: [],
   pendingSync: [],
   knownCounts: {},
+  aniSeen: {},
   updates: [],
   downloadRules: {},
   downloadQueue: [],
@@ -428,7 +433,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'syncStamps' && k !== 'downloadRules' && k !== 'downloadQueue').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'aniSeen' && k !== 'syncStamps' && k !== 'downloadRules' && k !== 'downloadQueue').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();

@@ -24,7 +24,7 @@ import type { ExtMeta } from '../types';
 import { Relay, wrap } from './relay';
 import { availableMap, refreshRepos } from './repos';
 import { beforeClose } from './closing';
-import { acceptLogin } from './anilist';
+import { acceptLogin, queueFinishedElsewhere } from './anilist';
 import { toast } from './toast';
 import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressMerge';
 
@@ -286,6 +286,18 @@ function absorbProgress(p: Progress) {
   if (rl) setState('readLocal', rl);
   const wl = mergeMax(s.watchLocal ?? {}, p.watchLocal);
   if (wl) setState('watchLocal', wl);
+  // Finished on another device, maybe while it was offline or without a login: AniList hears about it from here.
+  const recent = Date.now() - 14 * 24 * 3600_000;
+  const risen = (was: Record<string, number>, now: Record<string, number> | null, spots: Record<string, { at: number }>, sep: string) =>
+    Object.entries(now ?? {}).flatMap(([id, n]) => {
+      if (!(n > (was[id] ?? 0))) return [];
+      const at = Math.max(0, ...Object.entries(spots).filter(([k]) => k.startsWith(`${id}:${sep}`) && Math.floor(Number(k.slice(id.length + 1 + sep.length))) === n).map(([, v]) => v.at));
+      return at > recent ? [{ mediaId: Number(id), number: n, at }] : [];
+    });
+  queueFinishedElsewhere([
+    ...risen(s.watchLocal ?? {}, wl, getState().watch, ''),
+    ...(s.settings.readerSync ? risen(s.readLocal, rl, getState().readPos, 'c') : []),
+  ]);
   if (Array.isArray(p.history) && p.history.length) {
     const map = new Map(s.history.map((h) => [h.key, h]));
     let changed = false;

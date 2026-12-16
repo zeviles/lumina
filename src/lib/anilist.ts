@@ -678,7 +678,11 @@ const hasDate = (d?: FuzzyDate | null) => !!d?.year;
 
 function applyPending(entry: ListEntry | null, pend: PendingMutation[]): ListEntry {
   let e: ListEntry = entry ? { ...entry } : { id: 0, progress: 0, status: 'PLANNING', score: 0 };
-  for (const p of pend) e = { ...e, ...(p.patch as Partial<ListEntry>), pending: true };
+  for (const p of pend) {
+    // Read or watched again offline: that doesn't take you back.
+    if (p.auto && e.progress >= Number(p.patch.progress ?? 0) && e.status !== 'PLANNING') continue;
+    e = { ...e, ...(p.patch as Partial<ListEntry>), pending: true };
+  }
   return e;
 }
 
@@ -705,27 +709,65 @@ async function sendEntry(mediaId: number, patch: EntryPatch) {
   if (patch.customLists !== undefined) vars.customLists = patch.customLists;
   if (patch.startedAt !== undefined) vars.startedAt = patch.startedAt ?? { year: null, month: null, day: null };
   if (patch.completedAt !== undefined) vars.completedAt = patch.completedAt ?? { year: null, month: null, day: null };
-  const data = await gql<{ SaveMediaListEntry: ListEntry }>(q, vars, { useCache: false });
+  const data = await gql<{ SaveMediaListEntry: ListEntry }>(q, vars, { useCache: false, priority: true });
   clearAniCache();
   return data.SaveMediaListEntry;
 }
 
 /** Saves a list entry. When AniList can't be reached, the change is queued and sent later. */
-export async function saveEntry(mediaId: number, patch: EntryPatch, current: ListEntry | null = null): Promise<ListEntry> {
+export async function saveEntry(mediaId: number, patch: EntryPatch, current: ListEntry | null = null, auto = false): Promise<ListEntry> {
   const full = withDates(patch, current);
   try {
+    if (auto && !getState().auth) throw new AuthError('Logged out of AniList');
     return await sendEntry(mediaId, full);
   } catch (e) {
-    if (!(e instanceof NetworkError)) throw e;
-    const s = getState();
-    setState('pendingSync', [...s.pendingSync, { mediaId, patch: { ...full }, at: Date.now() }]);
-    return applyPending(current, [{ mediaId, patch: { ...full }, at: Date.now() }]);
+    if (!isTemporary(e)) throw e;
+    const item: PendingMutation = { mediaId, patch: { ...full }, at: Date.now(), ...(auto ? { auto } : {}) };
+    queueChange(item);
+    return applyPending(current, [item]);
   }
+}
+/** AniList can't take it right now (offline, busy, down, logged out), but will later. */
+const isTemporary = (e: unknown) => e instanceof NetworkError || e instanceof AuthError || /AniList is (busy|having trouble)/.test(String((e as Error)?.message));
+function queueChange(item: PendingMutation) {
+  const all = getState().pendingSync;
+  const same = item.auto ? all.find((p) => p.auto && p.mediaId === item.mediaId) : undefined;
+  if (!same) return setState('pendingSync', [...all, item]);
+  // One per title: the furthest one.
+  const further = Number(item.patch.progress ?? 0) > Number(same.patch.progress ?? 0) ? item : { ...same, at: Math.max(same.at, item.at) };
+  setState('pendingSync', [...all.filter((p) => p !== same), further]);
+}
+/**
+ * Episodes or chapters finished on another of your devices (which may have been offline, or not logged in): sent to
+ * AniList from here. It moves forward only, so one that device already sent itself changes nothing.
+ */
+let deviceFlush: ReturnType<typeof setTimeout> | undefined;
+export function queueFinishedElsewhere(list: { mediaId: number; number: number; at: number }[]) {
+  const s = getState();
+  if (!s.auth || !s.settings.autoSync || !list.length) return;
+  for (const x of list) if (x.mediaId > 0) queueChange({ mediaId: x.mediaId, patch: { progress: Math.floor(x.number), status: 'CURRENT' }, at: x.at, auto: true });
+  clearTimeout(deviceFlush);
+  deviceFlush = setTimeout(() => void flushPendingSync(), 15_000);
 }
 
 export async function deleteEntry(entryId: number) {
   await gql(`mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }`, { id: entryId }, { useCache: false });
   clearAniCache();
+}
+
+/** Your progress on AniList for these titles (0 = on no list), 50 at a time. */
+export async function fetchProgress(ids: number[]): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  for (let i = 0; i < ids.length; i += 50) {
+    const part = ids.slice(i, i + 50);
+    const d = await gql<{ Page: { media: { id: number; mediaListEntry: { progress: number } | null }[] } }>(
+      `query ($ids: [Int]) { Page(perPage: 50) { media(id_in: $ids) { id mediaListEntry { progress } } } }`,
+      { ids: part },
+      { useCache: false, priority: true },
+    );
+    for (const m of d.Page.media) out[m.id] = m.mediaListEntry?.progress ?? 0;
+  }
+  return out;
 }
 
 let flushing = false;
@@ -742,22 +784,33 @@ export async function flushPendingSync(): Promise<number> {
     const queue = [...s.pendingSync].sort((a, b) => a.at - b.at);
     for (const item of queue) {
       try {
-        const remote = await gql<{ Media: { mediaListEntry: ListEntry | null } }>(
-          `query ($id: Int) { Media(id: $id) { mediaListEntry { ${ENTRY_FIELDS} } } }`,
+        const remote = await gql<{ Media: { mediaListEntry: ListEntry | null; episodes: number | null; chapters: number | null } }>(
+          `query ($id: Int) { Media(id: $id) { episodes chapters mediaListEntry { ${ENTRY_FIELDS} } } }`,
           { id: item.mediaId },
-          { useCache: false },
+          { useCache: false, priority: true },
         );
         const r = remote.Media.mediaListEntry;
         const remoteNewer = r?.updatedAt && r.updatedAt * 1000 > item.at;
         const patch = item.patch as EntryPatch;
-        // Never move progress backwards because of an old queued change.
-        const stale = remoteNewer || (r && patch.progress !== undefined && r.progress > patch.progress && !patch.status);
-        if (!stale) {
+        if (item.auto) {
+          // What you watched or read counts even when AniList changed meanwhile, as long as it's further. Never
+          // backwards: reading an old chapter again offline leaves your place alone. Started over since then: leave it.
+          const progress = patch.progress ?? 0;
+          const again = remoteNewer && r?.status === 'REPEATING';
+          if (!again && (!r || r.progress < progress || (r.status === 'PLANNING' && r.progress <= progress))) {
+            const max = remote.Media.episodes ?? remote.Media.chapters;
+            const status: ListStatus = r?.status === 'COMPLETED' || (max && progress >= max) ? 'COMPLETED' : r?.status === 'REPEATING' ? 'REPEATING' : 'CURRENT';
+            const saved = await sendEntry(item.mediaId, withDates({ progress, status }, r));
+            window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId: item.mediaId, entry: saved } }));
+            sent++;
+          }
+        } else if (!remoteNewer) {
+          // Set by hand: exactly what you chose, unless AniList has something newer.
           await sendEntry(item.mediaId, patch);
           sent++;
         }
       } catch (e) {
-        if (e instanceof NetworkError) break; // still offline, keep the rest
+        if (isTemporary(e)) break; // keep this one and the rest for later
         // Other errors (deleted media etc.): drop the item.
       }
       setState(
@@ -779,19 +832,33 @@ export async function flushPendingSync(): Promise<number> {
 export async function syncProgress(mediaId: number, number: number, total?: number | null): Promise<ListEntry | null> {
   const s = getState();
   if (!s.auth || !s.settings.autoSync || mediaId <= 0 || s.settings.incognito) return null;
+  // Written down first: on a bad connection AniList is asked for a while, and the app may be closed meanwhile.
+  const progress = Math.floor(number);
+  queueChange({ mediaId, patch: { progress, status: 'CURRENT' }, at: Date.now(), auto: true });
+  let keep = false;
+  try {
+    const saved = await sendProgress(mediaId, number, total);
+    keep = !!saved?.pending;
+    return saved;
+  } finally {
+    if (!keep) setState('pendingSync', getState().pendingSync.filter((p) => !(p.auto && p.mediaId === mediaId && Number(p.patch.progress ?? 0) <= progress)));
+  }
+}
+async function sendProgress(mediaId: number, number: number, total?: number | null): Promise<ListEntry | null> {
+  const s = getState();
   let entry: ListEntry | null = null;
   let remoteTotal: number | null = null;
   try {
     const media = await gql<{ Media: { mediaListEntry: ListEntry | null; episodes: number | null; chapters: number | null } }>(
       `query ($id: Int) { Media(id: $id) { episodes chapters mediaListEntry { ${ENTRY_FIELDS} } } }`,
       { id: mediaId },
-      { useCache: false },
+      { useCache: false, priority: true },
     );
     entry = media.Media.mediaListEntry;
     remoteTotal = media.Media.episodes ?? media.Media.chapters;
   } catch (e) {
-    if (!(e instanceof NetworkError)) throw e;
-    const pend = s.pendingSync.filter((p) => p.mediaId === mediaId);
+    if (!isTemporary(e)) throw e;
+    const pend = s.pendingSync.filter((p) => p.mediaId === mediaId && !p.auto);
     entry = pend.length ? applyPending(null, pend) : null;
   }
   const progress = Math.floor(number);
@@ -799,7 +866,7 @@ export async function syncProgress(mediaId: number, number: number, total?: numb
   const max = total ?? remoteTotal;
   const status: ListStatus =
     max && progress >= max ? 'COMPLETED' : entry?.status === 'REPEATING' ? 'REPEATING' : 'CURRENT';
-  const saved = await saveEntry(mediaId, { progress: Math.max(progress, entry?.progress ?? 0), status }, entry);
+  const saved = await saveEntry(mediaId, { progress: Math.max(progress, entry?.progress ?? 0), status }, entry, true);
   // Lets an open title page show the new status/progress without a reload.
   window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId, entry: saved } }));
   return saved;

@@ -6,8 +6,9 @@ import { playableUrl, sourcePages } from '../lib/extensions';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { addHistory, getState, isIncognito, persistNow, READER_MODES, setState, updateSettings, useAppState, type ReaderFit, type ReaderMode } from '../state';
+import { addHistory, getState, isIncognito, persistNow, READER_MODES, setState, subscribeState, updateSettings, useAppState, type ReaderFit, type ReaderMode, type ReadPos } from '../state';
 import { askDevices } from '../lib/devices';
+import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
 import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
 import { useActiveArt } from '../lib/backdrop';
@@ -144,6 +145,13 @@ function PageImg({
   );
 }
 
+/** The saved page in a copy of the chapter that may have another number of pages (another source, a credits page). */
+const spotIn = (pos: ReadPos | undefined, count: number) => {
+  if (!pos) return 0;
+  const p = pos.total > 0 && pos.total !== count ? Math.round((pos.page / Math.max(1, pos.total - 1)) * (count - 1)) : pos.page;
+  return p < count - 1 ? Math.max(0, p) : 0;
+};
+
 export function Reader(props: ReaderProps) {
   const s = useAppState((st) => st.settings);
   const online = props.kind === 'online';
@@ -254,7 +262,11 @@ export function Reader(props: ReaderProps) {
     markedRead.current = false;
     restored.current = false;
     (async () => {
-      if (task) return (task.pages ?? []).map((f) => `${window.lumina.dlBase}${task.id}/${f}`);
+      // Downloaded already: read from this device, also when it's opened from the title's page.
+      getDownloadTasks();
+      await Promise.race([downloadsLoaded, new Promise((r) => setTimeout(r, 1500))]);
+      const saved = task ?? findDownload(mediaId, 'manga', number);
+      if (saved && (task || (saved.status === 'done' && saved.pages?.length))) return (saved.pages ?? []).map((f) => `${window.lumina.dlBase}${saved.id}/${f}`);
       const list = await sourcePages((props as Extract<ReaderProps, { kind: 'online' }>).extId, ch!.id);
       if (!list?.length) throw new Error('This chapter has no pages.');
       return Promise.all(list.map((p) => playableUrl(p.url, p.headers)));
@@ -263,7 +275,7 @@ export function Reader(props: ReaderProps) {
         if (!alive) return;
         setPages(urls);
         const pos = getState().readPos[posKey];
-        setPage(pos && pos.page < urls.length - 1 ? pos.page : 0);
+        setPage(spotIn(pos, urls.length));
       })
       .catch((e) => alive && setError(e.message));
     return () => {
@@ -342,6 +354,33 @@ export function Reader(props: ReaderProps) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pages, readEnough]);
+
+  // A newer spot arrives from another device (it was offline, or you just switched): carry on there.
+  const pageRef = useRef(0);
+  pageRef.current = page;
+  useEffect(() => {
+    if (!pages) return;
+    const opened = Date.now();
+    const startPage = pageRef.current;
+    let offered = 0;
+    const off = subscribeState(() => {
+      const p = getState().readPos[posKey];
+      if (!p || p.at === readMine.current || p.at <= readBase.current || p.at === offered || Date.now() - opened > 5 * 60_000) return;
+      offered = p.at;
+      const to = spotIn(p, pages.length);
+      if (to <= pageRef.current + 1) return;
+      const jump = () => {
+        readBase.current = p.at;
+        restored.current = false;
+        setPage(to);
+      };
+      // Not a page turned here yet: just go there.
+      if (pageRef.current === startPage) (jump(), toast(`Carrying on at page ${to + 1}, from your other device`));
+      else toast(`Read up to page ${to + 1} on another device`, 'info', { label: `Go to page ${to + 1}`, run: jump }, 12_000);
+    });
+    return () => void off();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages, posKey]);
 
   // Prefetch upcoming pages
   useEffect(() => {

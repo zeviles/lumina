@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { DownloadTask } from '../types';
 import { navigate, openPlayer, openReader } from '../nav';
 import { formatBytes, cx } from '../lib/util';
-import { downloadGroup, downloadPace, isActive, isFailed, kindOf, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
+import { downloadGroup, downloadPace, downloadProblem, willRetry, isActive, isFailed, kindOf, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
 import { deletionOf, finishedAt, setKeep } from '../lib/downloadRules';
 import { episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { usePersisted } from '../lib/persist';
@@ -12,7 +12,8 @@ import { DeleteDialog, DeletionCalendar, DownloadOptions, ScheduleDialog, shortD
 import { SeriesDialog } from '../components/SeriesDialog';
 import { dropSeries, pauseSeries, resumeSeries } from '../lib/seriesDownload';
 import { fetchMedia, type Media } from '../lib/anilist';
-import { useAppState, type SeriesJob } from '../state';
+import { getState, useAppState, type SeriesJob } from '../state';
+import { seenUpTo } from '../lib/offlineProgress';
 import { IBack, IBook, ICalendar, ICheck, IDownload, IExternal, IFilm, IFolder, ILock, IPause, IPlay, IRefresh, ISearch, ISliders, ITrash, IX } from '../components/icons';
 
 export function useDownloads() {
@@ -62,18 +63,30 @@ function useFacts(tasks: DownloadTask[]) {
   const readPos = useAppState((s) => s.readPos);
   const settings = useAppState((s) => s.settings);
   const downloadRules = useAppState((s) => s.downloadRules);
+  const aniSeen = useAppState((s) => s.aniSeen);
+  const pendingSync = useAppState((s) => s.pendingSync);
+  const readLocal = useAppState((s) => s.readLocal);
+  const watchLocal = useAppState((s) => s.watchLocal);
   return useMemo(() => {
     const s = { watch, readPos, settings, downloadRules };
+    const upTo = new Map<string, number>();
     return new Map(
       tasks.map((t) => {
+        const g = downloadGroup(t);
+        if (!upTo.has(g)) upTo.set(g, seenUpTo(t, getState()));
         const w = isManga(t) ? null : watch[`${t.mediaId}:${t.episode}`];
         const p = isManga(t) ? readPos[`${t.mediaId}:c${t.episode}`] : null;
-        const finished = t.status === 'done' && finishedAt(t, s) > 0;
-        const seen = finished ? 1 : w?.d ? Math.min(1, w.t / w.d) : p?.total ? Math.min(1, p.page / p.total) : 0;
-        return [t.id, { finished, seen, deletion: deletionOf(t, s), keep: !!downloadRules[t.id]?.keep }] as const;
+        // Watched or read here, or elsewhere according to AniList and your other devices.
+        const finished = t.status === 'done' && (finishedAt(t, s) > 0 || t.episode <= upTo.get(g)!);
+        const own = w?.d ? Math.min(1, w.t / w.d) : p?.total ? Math.min(1, p.page / p.total) : 0;
+        const seen = finished ? 1 : own;
+        /** Stopped halfway, also when it was finished once before. */
+        const halfway = own > 0.02 && own < 0.85;
+        return [t.id, { finished, seen, halfway, deletion: deletionOf(t, s), keep: !!downloadRules[t.id]?.keep }] as const;
       }),
     );
-  }, [tasks, watch, readPos, settings, downloadRules]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tasks, watch, readPos, settings, downloadRules, aniSeen, pendingSync, readLocal, watchLocal]);
 }
 type Facts = ReturnType<typeof useFacts>;
 
@@ -494,7 +507,7 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
   // Where you are: the last one opened unless it's finished, then the next unfinished one after it.
   const last = history.find((h) => h.mediaId === first.mediaId && h.kind === (manga ? 'manga' : 'anime'))?.number ?? 0;
   const open = (t: DownloadTask) => !facts.get(t.id)?.finished;
-  const resume = ready.find((t) => t.episode >= last && open(t)) ?? ready.find(open) ?? ready[0];
+  const resume = ready.find((t) => t.episode === last && facts.get(t.id)?.halfway) ?? ready.find((t) => t.episode >= last && open(t)) ?? ready.find(open) ?? ready[0];
   const started = !!resume && (last > 0 || (facts.get(resume.id)?.seen ?? 0) > 0);
   const ids = g.tasks.map((t) => t.id);
   const allPicked = !!picked && ids.every((id) => picked.has(id));
@@ -618,7 +631,7 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
             queued: 'Waiting for its turn',
             downloading: `Downloading · ${pct}%`,
             canceled: `Paused at ${pct}%`,
-            error: `Stopped at ${pct}%`,
+            error: willRetry(t) ? `Stopped at ${pct}% · trying again by itself` : `Stopped at ${pct}%`,
             done: [formatBytes(t.bytes), !!t.pages?.length && plural(t.pages.length, 'page'), f.finished && (manga ? 'Read' : 'Watched')].filter(Boolean).join(' · '),
           }[t.status];
           return (
@@ -646,7 +659,7 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
                   <b>{unitName(t)}</b>
                   {name && <span className="dlx-unit-name">{name}</span>}
                   <span className="muted small">{note}</span>
-                  {t.status === 'error' && t.error && <span className="err-text small dlx-unit-name">{t.error}</span>}
+                  {t.status === 'error' && t.error && !willRetry(t) && <span className="err-text small">{downloadProblem(t)}</span>}
                   {t.status !== 'done' && (
                     <span className="dlx-prog">
                       <span style={{ width: `${pct}%` }} />

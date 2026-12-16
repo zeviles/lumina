@@ -359,6 +359,9 @@ export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage
   return p;
 }
 
+/** A chapter's page links stopped working: ask for new ones next time. */
+export const forgetPages = (id: string, chapterId: string) => void pageCache.delete(`${id}\u0000${chapterId}`);
+
 /** Which optional methods an installed extension implements (cached). */
 const methodCache = new Map<string, Promise<string[]>>();
 export function extMethods(meta: ExtMeta): Promise<string[]> {

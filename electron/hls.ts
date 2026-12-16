@@ -37,6 +37,36 @@ export function bestVariant(text: string, base: string, maxHeight = 0): string |
   return best.uri ? new URL(best.uri, base).href : null;
 }
 
+/** The #EXT-X-STREAM-INF line of a variant. */
+function variantLine(text: string, base: string, variant: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith('#EXT-X-STREAM-INF')) continue;
+    let j = i + 1;
+    while (j < lines.length && (!lines[j].trim() || lines[j].trim().startsWith('#'))) j++;
+    if (j < lines.length && new URL(lines[j].trim(), base).href === variant) return lines[i];
+  }
+  return '';
+}
+/** "1920x1080" of a variant, when the playlist says. */
+export const variantSize = (text: string, base: string, variant: string | null) => (variant && /RESOLUTION=(\d+x\d+)/.exec(variantLine(text, base, variant))?.[1]) || '';
+
+/** The sound that goes with a variant when it has its own playlist: the language asked for, else the default. Null when it's in the video. */
+export function soundOf(text: string, base: string, variant: string, audio?: 'sub' | 'dub'): string | null {
+  const group = /AUDIO="([^"]+)"/.exec(variantLine(text, base, variant))?.[1];
+  if (!group) return null;
+  const all = text.split(/\r?\n/).filter((l) => l.startsWith('#EXT-X-MEDIA:') && /TYPE=AUDIO/.test(l) && l.includes(`GROUP-ID="${group}"`));
+  const want = audio === 'dub' ? /LANGUAGE="en|NAME="[^"]*(eng|dub)/i : /LANGUAGE="(ja|jp)|NAME="[^"]*(jap|jpn|日本)/i;
+  const pick = (audio && all.find((l) => want.test(l))) || all.find((l) => /DEFAULT=YES/.test(l)) || all[0];
+  const uri = pick && /URI="([^"]+)"/.exec(pick)?.[1];
+  return uri ? new URL(uri, base).href : null;
+}
+/** A small main playlist for a saved episode whose sound is a separate playlist. */
+export function withSound(text: string, base: string, variant: string): string {
+  const line = variantLine(text, base, variant).replace(/AUDIO="[^"]*"/, 'AUDIO="a"').replace(/,(SUBTITLES|CLOSED-CAPTIONS|VIDEO)=("[^"]*"|NONE)/g, '');
+  return `#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="Audio",DEFAULT=YES,AUTOSELECT=YES,URI="sound.m3u8"\n${line}\nvideo.m3u8\n`;
+}
+
 export function srtToVtt(srt: string): string {
   const body = srt
     .replace(/\r/g, '')

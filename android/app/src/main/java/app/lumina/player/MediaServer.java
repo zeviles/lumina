@@ -129,6 +129,9 @@ final class MediaServer {
         out.write(b);
     }
 
+    /** Sent when a source names no browser of its own: many servers refuse Java's. Set at start from the WebView. */
+    static volatile String userAgent = "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
+
     static HttpURLConnection open(String url, Map<String, String> headers, String range) throws IOException {
         URL u = new URL(url);
         HttpURLConnection c = null;
@@ -136,7 +139,8 @@ final class MediaServer {
             c = (HttpURLConnection) u.openConnection();
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(15000);
-            c.setReadTimeout(45000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", userAgent);
             if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
             if (range != null) c.setRequestProperty("Range", range);
             int code = c.getResponseCode();

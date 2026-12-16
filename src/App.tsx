@@ -67,6 +67,7 @@ setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
 import { KindToggle, Spinner } from './components/ui';
 import { setWatching, warmExtensions } from './lib/extensions';
 import { retryFailed } from './lib/downloads';
+import { startOfflineProgress } from './lib/offlineProgress';
 import { startDownloadCleanup } from './lib/downloadRules';
 import { startSeriesQueue } from './lib/seriesDownload';
 import { startCloudSync } from './lib/cloudSync';
@@ -160,6 +161,7 @@ function useBackgroundJobs() {
     const stopLive = startDevices();
     const stopCleanup = startDownloadCleanup();
     const stopQueue = startSeriesQueue();
+    const stopOffline = startOfflineProgress();
     // Extensions tried out while looking for a title, left over if the app closed mid-search.
     cleanupTrials();
     const syncTimer = setInterval(flush, 5 * 60_000);
@@ -217,6 +219,7 @@ function useBackgroundJobs() {
       stopLive();
       stopCleanup();
       stopQueue();
+      stopOffline();
       window.removeEventListener('online', resumeDownloads);
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);

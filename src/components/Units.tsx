@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
 import { cacheKeys, peekSaved, playableUrl, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
 import { prepareEpisode } from '../lib/autoSource';
-import { downloadChapter, downloadEpisode, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
+import { downloadChapter, downloadEpisode, downloadProblem, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { toast } from '../lib/toast';
@@ -37,7 +37,7 @@ function UnitDownload({ task, onClick }: { task?: DownloadTask; onClick: () => v
   return (
     <button
       className={cx('icon-btn ch-dl', failed && 'retry')}
-      title={failed ? `Download failed${task?.error ? `: ${task.error}` : ''}. Retry (keeps what was saved)` : 'Download for offline'}
+      title={failed ? `Download failed${task?.error ? `: ${downloadProblem(task)}` : '.'} Retry (keeps what was saved)` : 'Download for offline'}
       onClick={(e) => {
         e.stopPropagation();
         onClick();

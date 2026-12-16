@@ -4,9 +4,13 @@
 // it already saved. Retrying asks the source for fresh links first, since old ones often expire.
 import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
-import { findMapping, sortStreams, sourcePages, sourceStreams } from './extensions';
+import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourcePages, sourceStreams } from './extensions';
 import { qualityNum, splitAudio } from './audio';
 import { getState } from '../state';
+import { fetchMedia } from './anilist';
+import { findBestSource, isManualSource } from './autoSource';
+import { findOnInstalled } from './sourceFinder';
+import { usableExtensions } from './extensions';
 
 let tasks: DownloadTask[] = [];
 let started = false;
@@ -53,10 +57,15 @@ function ensure() {
     tasks = l.filter((t) => !removed.has(t.id));
     emit();
     loaded();
+    // Closed while downloading: carry on where they stopped.
+    for (const t of tasks) if (t.status === 'error' && /^Interrupted/.test(t.error ?? '')) heal(t, 6000);
   });
   window.lumina.dl.onUpdate((t) => {
     if (removed.has(t.id)) return;
     measure(t);
+    const before = tasks.find((p) => p.id === t.id);
+    if (t.status === 'done' || t.status === 'canceled') stopHealing(t.id);
+    else if (t.status === 'error' && before?.status !== 'error') heal(t);
     tasks = tasks.some((p) => p.id === t.id) ? tasks.map((p) => (p.id === t.id ? t : p)) : [t, ...tasks];
     emit();
   });
@@ -77,6 +86,7 @@ export async function removeDownloads(list: DownloadTask[]): Promise<{ count: nu
   let bytes = 0;
   for (const t of list) {
     removed.add(t.id);
+    stopHealing(t.id);
     try {
       await window.lumina.dl.remove(t.id);
     } catch (e) {
@@ -110,6 +120,76 @@ export interface DownloadTarget {
   title: string;
   cover?: string;
   total?: number | null;
+}
+
+// ── A download that failed is tried again by itself: first with fresh links, then from another source ──
+const HEAL_AFTER = [4000, 30_000, 4 * 60_000];
+const healing = new Map<string, { tries: number; timer?: ReturnType<typeof setTimeout> }>();
+function stopHealing(id: string) {
+  clearTimeout(healing.get(id)?.timer);
+  healing.delete(id);
+}
+function heal(t: DownloadTask, wait?: number) {
+  const h = healing.get(t.id) ?? { tries: 0 };
+  clearTimeout(h.timer);
+  h.timer = undefined;
+  healing.set(t.id, h);
+  if (!t.source || h.tries >= HEAL_AFTER.length || /ENOSPC|no space|EACCES|EPERM/i.test(t.error ?? '')) return;
+  h.timer = setTimeout(async () => {
+    h.timer = undefined;
+    // Offline: coming back online resumes it (see App.tsx).
+    if (navigator.onLine === false) return;
+    const now = findTask(t.id);
+    if (!now || now.status !== 'error') return;
+    const n = h.tries++;
+    try {
+      if (n > 0 && (await fromElsewhere(now).catch(() => false))) return;
+      await retryDownload(now);
+    } catch (e) {
+      console.warn('[downloads] retry', t.title, t.episode, e);
+      if (findTask(t.id)?.status === 'error') heal(now);
+    } finally {
+      emit();
+    }
+  }, wait ?? HEAL_AFTER[h.tries]);
+}
+const findTask = (id: string) => tasks.find((t) => t.id === id);
+/** True while a failed download is going to be tried again by itself. */
+export const willRetry = (t: DownloadTask) => t.status === 'error' && !!healing.get(t.id)?.timer && navigator.onLine !== false;
+
+/** The same episode (same audio) or chapter from another of your sources. Not for titles where you chose the source. */
+async function fromElsewhere(t: DownloadTask): Promise<boolean> {
+  if (t.mediaId <= 0 || !t.source) return false;
+  const from = t.source.extId;
+  const base = { mediaId: t.mediaId, title: t.title, cover: t.cover, total: t.totalEpisodes };
+  if (kindOf(t) === 'anime') {
+    if (isManualSource(t.mediaId)) return false;
+    const audio = t.audio ?? getState().settings.audio;
+    const { best } = await findBestSource(await fetchMedia(t.mediaId), t.episode, audio, { skip: [from] });
+    if (!best || findTask(t.id)?.status !== 'error') return false;
+    return (await downloadEpisode({ ...base, extId: best.extId, itemId: best.itemId }, { ...best.episodes[best.index], number: t.episode }, audio, t.maxHeight ?? 0)) === 'retried';
+  }
+  const s = getState();
+  const lang = s.installed[from]?.lang;
+  const others = usableExtensions(s.installed, s.settings.showAdult, 'manga').filter((e) => e.id !== from && e.lang === lang);
+  const hit = others.length ? await findOnInstalled(await fetchMedia(t.mediaId), others, from) : null;
+  const ch = hit && (await sourceChapters(hit.ext.id, hit.hit.id)).find((c) => c.number === t.episode);
+  if (!hit || !ch || findTask(t.id)?.status !== 'error') return false;
+  return (await downloadChapter({ ...base, extId: hit.ext.id, itemId: hit.hit.id }, ch)) === 'retried';
+}
+
+/** Why a download stopped, in words that say what can be done. */
+export function downloadProblem(t: DownloadTask): string {
+  const e = t.error ?? '';
+  const status = Number(/HTTP (\d{3})/.exec(e)?.[1] ?? 0);
+  const what = kindOf(t) === 'manga' ? 'chapter' : 'episode';
+  if (/ENOSPC|no space/i.test(e)) return 'This device is full. Free some space, then resume.';
+  if (status === 429 || status === 503) return 'The server is too busy right now. Resume later, or pick another source.';
+  if ([401, 403, 410, 451].includes(status)) return 'The server refused the download. Resume to get new links, or pick another source.';
+  if (status === 404) return `This ${what} is gone from the server. Pick another source.`;
+  if (status >= 500) return 'The server has a problem. Resume later, or pick another source.';
+  if (/ERR_INTERNET|ERR_NAME|ERR_NETWORK|ERR_CONNECTION|ERR_TIMED|stopped sending|timeout|timed out|Unable to resolve|failed to connect|unexpected end|reset|Failed to fetch/i.test(e)) return 'The connection was lost. Resume carries on where it stopped.';
+  return e;
 }
 
 export type StartResult = 'started' | 'retried' | 'skipped';
@@ -179,6 +259,17 @@ export async function downloadAhead(t: DownloadTarget, episodes: ExtEpisode[], a
 }
 
 /**
+ * Every server to try, in order: the best one within `maxHeight`, then the others that fit, then those that don't
+ * say their size, then taller ones (smallest first). `like`: what a half-finished download used, so it can carry on.
+ */
+export function downloadOrder(streams: ExtStream[], audio: Audio, maxHeight: number, like?: string): ExtStream[] {
+  const h = (s: ExtStream) => qualityNum(s.quality);
+  const sorted = sortStreams(streams, audio);
+  const rank = (s: ExtStream) => (like && s.quality === like ? -1 : !maxHeight || (h(s) > 0 && h(s) <= maxHeight) ? 0 : !h(s) ? 1 : 2);
+  const list = sorted.map((s, i) => ({ s, i, r: rank(s) })).sort((a, b) => a.r - b.r || (a.r === 2 ? h(a.s) - h(b.s) : 0) || a.i - b.i);
+  return list.map((x) => x.s).filter((s, i, all) => all.findIndex((y) => y.url === s.url) === i).slice(0, 10);
+}
+/**
  * The best stream no taller than `maxHeight` (0 = any). One that doesn't say its height may still hold smaller
  * versions inside; when all are taller, the smallest.
  */
@@ -203,6 +294,7 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
   const { ok, unknown } = splitAudio(all, audio, [link?.itemId === t.itemId ? link?.title : '', ep.title], ep.audio);
   // Never the other audio without you knowing.
   if (!ok.length) throw new Error(unknown.length ? `This source doesn't say whether episode ${ep.number} is dubbed` : `This source has no ${audio === 'dub' ? 'Dub' : 'Sub'} of episode ${ep.number}`);
+  const [stream, ...others] = downloadOrder(ok, audio, maxHeight, prev && prev.progress > 0.1 && prev.source?.extId === t.extId ? prev.quality : undefined);
   return send(
     {
       mediaId: t.mediaId,
@@ -213,7 +305,8 @@ export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: 
       cover: t.cover,
       audio,
       totalEpisodes: t.total,
-      stream: streamUnder(ok, audio, maxHeight),
+      stream,
+      others,
       maxHeight,
       source: { extId: t.extId, itemId: t.itemId, unitId: ep.id },
     },
@@ -226,6 +319,9 @@ export async function retryDownload(task: DownloadTask): Promise<StartResult> {
   const src = task.source;
   if (!src) throw new Error('This download is from an older version of Lumina: download it again from its page.');
   if (!getState().installed[src.extId]) throw new Error('Its source is no longer installed.');
+  // The links it had ran out or were refused: never reuse them.
+  if (kindOf(task) === 'manga') forgetPages(src.extId, src.unitId);
+  else forgetStreams(src.extId, src.unitId);
   const target: DownloadTarget = { extId: src.extId, itemId: src.itemId, mediaId: task.mediaId, title: task.title, cover: task.cover, total: task.totalEpisodes };
   if (kindOf(task) === 'manga') return downloadChapter(target, { id: src.unitId, number: task.episode, title: task.episodeTitle });
   return downloadEpisode(target, { id: src.unitId, number: task.episode, title: task.episodeTitle }, task.audio, task.maxHeight ?? 0);

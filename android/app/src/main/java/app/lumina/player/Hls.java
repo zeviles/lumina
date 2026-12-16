@@ -54,6 +54,50 @@ final class Hls {
         return best == null ? null : resolve(base, best);
     }
 
+    /** The #EXT-X-STREAM-INF line of a variant. */
+    private static String variantLine(String text, String base, String variant) throws Exception {
+        String[] lines = text.split("\r?\n");
+        for (int i = 0; i < lines.length; i++) {
+            if (!lines[i].startsWith("#EXT-X-STREAM-INF")) continue;
+            int j = i + 1;
+            while (j < lines.length && (lines[j].trim().isEmpty() || lines[j].trim().startsWith("#"))) j++;
+            if (j < lines.length && resolve(base, lines[j].trim()).equals(variant)) return lines[i];
+        }
+        return "";
+    }
+    private static String find(String re, String s) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile(re).matcher(s);
+        return m.find() ? m.group(1) : null;
+    }
+    static String variantSize(String text, String base, String variant) throws Exception {
+        String s = variant == null ? null : find("RESOLUTION=(\\d+x\\d+)", variantLine(text, base, variant));
+        return s == null ? "" : s;
+    }
+
+    /** The sound that goes with a variant when it has its own playlist: the language asked for, else the default. Null when it's in the video. */
+    static String soundOf(String text, String base, String variant, String audio) throws Exception {
+        String group = find("AUDIO=\"([^\"]+)\"", variantLine(text, base, variant));
+        if (group == null) return null;
+        java.util.regex.Pattern want = java.util.regex.Pattern.compile(
+            "dub".equals(audio) ? "LANGUAGE=\"en|NAME=\"[^\"]*(eng|dub)" : "LANGUAGE=\"(ja|jp)|NAME=\"[^\"]*(jap|jpn|\u65e5\u672c)", java.util.regex.Pattern.CASE_INSENSITIVE);
+        String first = null, def = null, wanted = null;
+        for (String l : text.split("\r?\n")) {
+            if (!l.startsWith("#EXT-X-MEDIA:") || !l.contains("TYPE=AUDIO") || !l.contains("GROUP-ID=\"" + group + "\"")) continue;
+            if (first == null) first = l;
+            if (def == null && l.contains("DEFAULT=YES")) def = l;
+            if (wanted == null && audio != null && !audio.isEmpty() && want.matcher(l).find()) wanted = l;
+        }
+        String pick = wanted != null ? wanted : def != null ? def : first;
+        String uri = pick == null ? null : find("URI=\"([^\"]+)\"", pick);
+        return uri == null ? null : resolve(base, uri);
+    }
+
+    /** A small main playlist for a saved episode whose sound is a separate playlist. */
+    static String withSound(String text, String base, String variant) throws Exception {
+        String line = variantLine(text, base, variant).replaceAll("AUDIO=\"[^\"]*\"", "AUDIO=\"a\"").replaceAll(",(SUBTITLES|CLOSED-CAPTIONS|VIDEO)=(\"[^\"]*\"|NONE)", "");
+        return "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"sound.m3u8\"\n" + line + "\nvideo.m3u8\n";
+    }
+
     static String srtToVtt(String srt) {
         String body = srt.replace("\r", "").replaceFirst("^\uFEFF", "")
             .replaceAll("(\\d\\d:\\d\\d:\\d\\d),(\\d\\d\\d)", "$1.$2");

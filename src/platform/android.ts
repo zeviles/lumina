@@ -553,7 +553,12 @@ export async function installAndroidBridge() {
     },
     net: { register: async (headers) => (await Native.registerHeaders({ headers: headers ?? {} })).key },
     dl: {
-      start: async (req: DownloadRequest) => JSON.parse((await Native.dlStart({ request: JSON.stringify(req) })).task) as DownloadTask,
+      start: async (req: DownloadRequest) => {
+        // A site with a Cloudflare pass only answers with that pass, also for its files.
+        const pass = <T extends { url: string; headers?: Record<string, string> }>(x: T): T => ({ ...x, headers: withPass(x.url, x.headers) });
+        const full = { ...req, stream: req.stream && pass(req.stream), others: req.others?.map(pass), pages: req.pages?.map(pass) };
+        return JSON.parse((await Native.dlStart({ request: JSON.stringify(full) })).task) as DownloadTask;
+      },
       cancel: (id) => Native.dlCancel({ id }),
       remove: (id) => Native.dlRemove({ id }),
       list: async () => JSON.parse((await Native.dlList()).tasks) as DownloadTask[],

@@ -12,7 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { isPbUrl } from '../src/lib/pbRepo';
-import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
+import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, srtToVtt } from './hls';
 import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
@@ -1489,6 +1489,100 @@ function haveFile(p: string) {
   }
 }
 
+// ── A server that says "too many requests" (429) or "busy" (503) is asked less at once, and after a pause ──
+interface HostGate {
+  limit: number;
+  running: number;
+  until: number;
+  hits: number;
+  /** Refused in a row, without one success. */
+  refused: number;
+}
+const gates = new Map<string, HostGate>();
+/** Video servers that just failed a download: tried last for a while. */
+const badHosts = new Map<string, number>();
+/** Downloads whose links already ran out halfway once. */
+const ranOut = new Set<string>();
+const BAD_HOST_MS = 15 * 60_000;
+const hostOf = (url: string) => {
+  try {
+    return new URL(url).host;
+  } catch {
+    return '';
+  }
+};
+function gateOf(url: string): HostGate {
+  const h = hostOf(url);
+  let g = gates.get(h);
+  if (!g) gates.set(h, (g = { limit: 6, running: 0, until: 0, hits: 0, refused: 0 }));
+  return g;
+}
+class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfter = 0,
+  ) {
+    super(`HTTP ${status}`);
+  }
+}
+const isBusy = (e: unknown) => e instanceof HttpError && (e.status === 429 || e.status === 503);
+/** Asking again gives the same answer: the link is wrong, refused or expired. */
+const isFinal = (e: unknown) =>
+  e instanceof HttpError ? [401, 403, 404, 410, 451].includes(e.status) : /cloudflare|quick check|refuses connections/i.test(String((e as Error)?.message));
+async function gated<T>(url: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  const g = gateOf(url);
+  while (g.running >= g.limit || Date.now() < g.until) {
+    if (signal.aborted) throw new Error('canceled');
+    await sleep(Math.min(500, Math.max(60, g.until - Date.now())));
+  }
+  g.running++;
+  try {
+    const out = await run();
+    g.refused = 0;
+    if (++g.hits % 25 === 0 && g.limit < 6) g.limit++;
+    return out;
+  } catch (e) {
+    if (isBusy(e)) {
+      g.hits = 0;
+      g.refused++;
+      // Several requests refused in the same moment count once.
+      if (Date.now() >= g.until) g.limit = Math.max(1, Math.floor(g.limit / 2));
+      g.until = Math.max(g.until, Date.now() + Math.min(30_000, (e as HttpError).retryAfter * 1000 || 2000));
+    }
+    throw e;
+  } finally {
+    g.running--;
+  }
+}
+/**
+ * One file, with patience that fits the problem: a busy server is waited for (longer once this download is well
+ * on its way), a dropped connection is tried again, a refused link is not.
+ */
+async function downloadRetry(url: string, dest: string, headers: Record<string, string>, signal: AbortSignal, underWay: () => boolean, onProgress?: (received: number, total: number) => void, expect?: 'video' | 'image') {
+  let busy = 0;
+  let lost = 0;
+  let refused = 0;
+  for (;;) {
+    try {
+      return await gated(url, signal, () => downloadFile(url, dest, headers, signal, onProgress, expect));
+    } catch (e) {
+      if (signal.aborted) throw e;
+      if (isBusy(e)) {
+        if (++busy > (underWay() ? 10 : 3) || (!underWay() && gateOf(url).refused >= 7)) throw e;
+        await sleep(400 * busy);
+      } else if (isFinal(e)) {
+        if (++refused > 1) throw e;
+        await sleep(700);
+      } else {
+        if (++lost > 4) throw e;
+        await sleep(800 * lost);
+      }
+    }
+  }
+}
+
+/** Nothing arriving for this long means the connection is dead. */
+const STALL_MS = 30_000;
 /**
  * Downloads to `dest` through `dest.part`, which is renamed only once the file is complete. A .part left by an
  * interrupted try is continued with a Range request when the server supports it (resume, not restart).
@@ -1500,6 +1594,7 @@ async function downloadFile(
   headers: Record<string, string>,
   signal: AbortSignal,
   onProgress?: (received: number, total: number) => void,
+  expect?: 'video' | 'image',
 ): Promise<number> {
   if (haveFile(dest)) return 0;
   const part = dest + '.part';
@@ -1509,76 +1604,161 @@ async function downloadFile(
   } catch {
     /* nothing yet */
   }
-  const r = await mediaFetch(url, have ? { ...headers, Range: `bytes=${have}-` } : headers, { signal });
-  if (r.status === 416 && have) {
-    await fsp.rename(part, dest); // the .part already holds the whole file
-    return 0;
-  }
-  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`);
-  const resumed = have > 0 && r.status === 206;
-  if (!resumed) have = 0;
-  const total = (Number(r.headers.get('content-length')) || 0) + have;
-  const out = fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' });
-  let received = 0;
-  const reader = r.body.getReader();
+  const ctl = new AbortController();
+  const stop = () => ctl.abort();
+  signal.addEventListener('abort', stop, { once: true });
+  let stalled = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const alive = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => ((stalled = true), ctl.abort()), STALL_MS);
+  };
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      received += value.length;
-      if (!out.write(value)) await new Promise((res) => out.once('drain', res));
-      onProgress?.(have + received, total);
+    alive();
+    const r = await cfFetch(url, have ? { ...headers, Range: `bytes=${have}-` } : headers, { signal: ctl.signal });
+    if (r.status === 416 && have) {
+      void r.body?.cancel().catch(() => {});
+      // The .part holds the whole file only if the server says it is exactly that long.
+      const size = Number(/\*\/(\d+)/.exec(r.headers.get('content-range') ?? '')?.[1] ?? have);
+      if (size !== have) {
+        await fsp.rm(part, { force: true });
+        throw new Error('The file changed on the server');
+      }
+      await retryFs(() => fsp.rename(part, dest));
+      return 0;
     }
+    if (!r.ok || !r.body) {
+      void r.body?.cancel().catch(() => {});
+      throw new HttpError(r.status, Number(r.headers.get('retry-after')) || 0);
+    }
+    // A web page instead of the file: the link expired, or the server wants something else first. Some servers
+    // call their video pieces text/html, so the first bytes decide.
+    let page = !!expect && /text\/html|application\/json/i.test(r.headers.get('content-type') ?? '');
+    const resumed = have > 0 && r.status === 206;
+    if (!resumed) have = 0;
+    const total = (Number(r.headers.get('content-length')) || 0) + have;
+    const out = fs.createWriteStream(part, { flags: resumed ? 'a' : 'w' });
+    let failed: Error | null = null;
+    out.on('error', (e) => ((failed = e), ctl.abort()));
+    let received = 0;
+    const reader = r.body.getReader();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        alive();
+        if (page && /^\s*[<{]/.test(Buffer.from(value.subarray(0, 64)).toString('latin1'))) {
+          void reader.cancel().catch(() => {});
+          throw new HttpError(403);
+        }
+        page = false;
+        received += value.length;
+        if (!out.write(value) && !failed) await new Promise<void>((res) => (out.once('drain', res), out.once('error', () => res())));
+        onProgress?.(have + received, total);
+      }
+    } finally {
+      await new Promise<void>((res) => (failed ? res() : out.end(() => res())));
+    }
+    if (failed) throw failed;
+    if (!have && !received) throw new Error('The server sent an empty file');
+    await retryFs(() => fsp.rename(part, dest));
+    return received;
+  } catch (e) {
+    if (stalled && !signal.aborted) throw new Error('The server stopped sending');
+    throw e;
   } finally {
-    await new Promise((res) => out.end(res));
+    clearTimeout(timer);
+    signal.removeEventListener('abort', stop);
   }
-  await retryFs(() => fsp.rename(part, dest));
-  return received;
 }
 
-async function downloadHls(task: DownloadTask, url: string, headers: Record<string, string>, dir: string, signal: AbortSignal) {
-  let base = url;
-  let text = await readText(url, headers, signal);
-  const variant = bestVariant(text, url, task.maxHeight);
-  if (variant) {
-    base = variant;
-    text = await readText(base, headers, signal);
+/** A playlist and the address it really came from: after a redirect its parts are relative to that one. */
+async function readPlaylist(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<{ text: string; base: string }> {
+  if (url.startsWith('file:')) return { text: await readText(url), base: url };
+  for (let a = 0; ; a++) {
+    const ctl = AbortSignal.any([signal, AbortSignal.timeout(STALL_MS)]);
+    try {
+      const r = await cfFetch(url, headers, { signal: ctl });
+      if (!r.ok) throw new HttpError(r.status, Number(r.headers.get('retry-after')) || 0);
+      const text = await r.text();
+      if (!text.includes('#EXT')) throw new HttpError(403);
+      return { text, base: r.url || url };
+    } catch (e) {
+      if (signal.aborted || a >= 3 || (isFinal(e) && a >= 1)) throw e;
+      await sleep(Math.min(8000, (e as HttpError).retryAfter * 1000 || 1000 * (a + 1)));
+    }
   }
+}
+
+/** Empties a download's folder when what is in it belongs to another video or chapter. */
+async function resetIfChanged(task: DownloadTask, dir: string, sig: string) {
+  if (task.resumeSig && task.resumeSig !== sig) {
+    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) if (!/^sub\d+\.vtt$/.test(f)) await rmLocked(path.join(dir, f));
+    task.bytes = 0;
+    task.progress = 0;
+  }
+  task.resumeSig = sig;
+}
+
+async function downloadHls(task: DownloadTask, stream: ExtStream, dir: string, signal: AbortSignal) {
+  const headers = stream.headers ?? {};
+  const top = await readPlaylist(stream.url, headers, signal);
+  const variant = bestVariant(top.text, top.base, task.maxHeight);
+  const video = variant ? await readPlaylist(variant, headers, signal) : top;
+  // Sound in its own playlist (next to the picture) has to come along, or the episode would be silent.
+  const soundUrl = variant ? soundOf(top.text, top.base, variant, task.audio) : null;
+  const sound = soundUrl ? await readPlaylist(soundUrl, headers, signal) : null;
   const jobs: { url: string; file: string }[] = [];
   const seen = new Map<string, string>();
   let n = 0;
-  const playlist = rewritePlaylist(text, base, (abs, kind) => {
-    const known = seen.get(abs);
-    if (known) return known;
-    const ext = /\.(\w{1,5})$/.exec(new URL(abs).pathname)?.[1] ?? 'bin';
-    const file = `${kind}${n++}.${ext}`;
-    seen.set(abs, file);
-    jobs.push({ url: abs, file });
-    return file;
-  });
+  const local = (p: { text: string; base: string }) =>
+    rewritePlaylist(p.text, p.base, (abs, kind) => {
+      const known = seen.get(abs);
+      if (known) return known;
+      const ext = /\.(\w{1,5})$/.exec(new URL(abs).pathname)?.[1] ?? 'bin';
+      const file = `${kind}${n++}.${ext}`;
+      seen.set(abs, file);
+      jobs.push({ url: abs, file });
+      return file;
+    });
+  const playlist = local(video);
+  const soundList = sound && local(sound);
   if (!jobs.length) throw new Error('Playlist has no segments');
-  // A retry may get a different stream (another quality): then the old segments don't belong to it.
-  const sig = `${jobs.length}:${new URL(base).pathname}`;
-  if (task.resumeSig && task.resumeSig !== sig) {
-    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) if (!/^subd+.vtt$/.test(f)) await rmLocked(path.join(dir, f));
+  // Fresh links of the same video carry on with what is saved (their addresses differ every time); another
+  // server or quality cuts the video differently, so it starts clean.
+  const secs = [...video.text.matchAll(/#EXTINF:([\d.]+)/g)].reduce((a, m) => a + Number(m[1]), 0);
+  await resetIfChanged(task, dir, `${jobs.length}:${Math.round(secs)}:${stream.quality ?? ''}:${variantSize(top.text, top.base, variant)}`);
+  // New links can come with new keys; pieces saved with the old ones would be unreadable.
+  for (const k of jobs.filter((j) => j.file.startsWith('key'))) {
+    const dest = path.join(dir, k.file);
+    const old = await fsp.readFile(dest).catch(() => null);
+    if (!old) continue;
+    await fsp.rm(dest, { force: true });
+    await downloadRetry(k.url, dest, headers, signal, () => false);
+    if (!old.equals(await fsp.readFile(dest))) {
+      for (const f of await fsp.readdir(dir)) if (/^(seg|init|media|key)/.test(f)) await rmLocked(path.join(dir, f));
+      task.bytes = 0;
+      break;
+    }
   }
-  task.resumeSig = sig;
 
   let next = 0;
   let done = 0;
+  let failed: unknown = null;
+  // Stops the other workers too, so the next server starts with nothing left running from this one.
+  const all = new AbortController();
+  const any = AbortSignal.any([signal, all.signal]);
   const worker = async () => {
-    while (next < jobs.length) {
+    while (next < jobs.length && !failed) {
       const job = jobs[next++];
-      for (let attempt = 0; ; attempt++) {
-        try {
-          // Not `bytes += await …`: the workers would overwrite each other's count.
-          const got = await downloadFile(job.url, path.join(dir, job.file), headers, signal);
-          task.bytes += got;
-          break;
-        } catch (e) {
-          if (signal.aborted || attempt >= 3) throw e;
-          await sleep(800 * (attempt + 1));
-        }
+      try {
+        // Not `bytes += await …`: the workers would overwrite each other's count.
+        const got = await downloadRetry(job.url, path.join(dir, job.file), headers, any, () => task.progress > 0.05, undefined, job.file.startsWith('key') ? undefined : 'video');
+        task.bytes += got;
+      } catch (e) {
+        failed ??= e;
+        all.abort();
+        return;
       }
       done++;
       task.progress = done / jobs.length;
@@ -1586,35 +1766,35 @@ async function downloadHls(task: DownloadTask, url: string, headers: Record<stri
     }
   };
   await Promise.all(Array.from({ length: 6 }, worker));
-  await fsp.writeFile(path.join(dir, 'index.m3u8'), playlist);
+  if (failed) throw failed;
+  if (soundList) {
+    await fsp.writeFile(path.join(dir, 'video.m3u8'), playlist);
+    await fsp.writeFile(path.join(dir, 'sound.m3u8'), soundList);
+    await fsp.writeFile(path.join(dir, 'index.m3u8'), withSound(top.text, top.base, variant!));
+  } else await fsp.writeFile(path.join(dir, 'index.m3u8'), playlist);
 }
 
 async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: string, signal: AbortSignal, original: boolean) {
   if (!pages.length) throw new Error('This chapter has no pages');
   // A retry with a different page count is a different chapter version: start it clean.
-  const sig = String(pages.length);
-  if (task.resumeSig && task.resumeSig !== sig) {
-    for (const f of await fsp.readdir(dir).catch(() => [] as string[])) await rmLocked(path.join(dir, f));
-  }
-  task.resumeSig = sig;
+  await resetIfChanged(task, dir, String(pages.length));
   const files: string[] = new Array(pages.length);
   let next = 0;
   let done = 0;
+  let failed: unknown = null;
   const worker = async () => {
-    while (next < pages.length) {
+    while (next < pages.length && !signal.aborted) {
       const i = next++;
       const pg = pages[i];
       const ext = (/\.(jpe?g|png|webp|gif|avif)(\?|$)/i.exec(pg.url)?.[1] ?? 'jpg').toLowerCase();
       const file = `p${String(i + 1).padStart(4, '0')}.${ext}`;
-      for (let attempt = 0; ; attempt++) {
-        try {
-          const got = await downloadFile(pg.url, path.join(dir, file), pg.headers ?? {}, signal);
-          task.bytes += got;
-          break;
-        } catch (e) {
-          if (signal.aborted || attempt >= 3) throw e;
-          await sleep(800 * (attempt + 1));
-        }
+      try {
+        const got = await downloadRetry(pg.url, path.join(dir, file), pg.headers ?? {}, signal, () => true, undefined, 'image');
+        task.bytes += got;
+      } catch (e) {
+        // The other pages still come in, so a retry only needs this one.
+        failed ??= e;
+        continue;
       }
       files[i] = file;
       done++;
@@ -1623,6 +1803,8 @@ async function downloadPages(task: DownloadTask, pages: ExtPageImage[], dir: str
     }
   };
   await Promise.all(Array.from({ length: 4 }, worker));
+  if (failed) throw failed;
+  if (signal.aborted) throw new Error('canceled');
   task.pages = files;
   try {
     await packChapter(task, dir, files, original);
@@ -1669,13 +1851,39 @@ async function packChapter(task: DownloadTask, dir: string, files: string[], ori
   task.bytes = (await fsp.stat(book)).size;
 }
 
+async function downloadVideo(task: DownloadTask, stream: ExtStream, dir: string, signal: AbortSignal) {
+  task.kind = stream.type ?? 'mp4';
+  task.quality = stream.quality ?? task.quality;
+  if (stream.type !== 'mp4') {
+    await downloadHls(task, stream, dir, signal);
+    task.entry = 'index.m3u8';
+    return;
+  }
+  const ext = (/\.(mkv|webm|mp4|m4v)(\?|$)/i.exec(stream.url)?.[1] ?? 'mp4').toLowerCase();
+  const file = `video.${ext}`;
+  await resetIfChanged(task, dir, `file:${stream.quality ?? ''}:${hostOf(stream.url)}`);
+  await downloadRetry(
+    stream.url,
+    path.join(dir, file),
+    stream.headers ?? {},
+    signal,
+    () => task.progress > 0.05,
+    (rec, total) => {
+      task.bytes = rec;
+      task.progress = total ? rec / total : 0;
+      pushTask(task);
+    },
+    'video',
+  );
+  task.entry = file;
+}
+
 async function runDownload(task: DownloadTask, req: DownloadRequest) {
   if (active.has(task.id)) return;
   const ac = new AbortController();
   active.set(task.id, ac);
   const dir = path.join(dlDir(), task.id);
   const stream = req.stream ?? ({ url: '', type: 'mp4' } as ExtStream);
-  const headers = stream.headers ?? {};
   await acquireSlot();
   try {
     if (ac.signal.aborted) throw new Error('canceled');
@@ -1688,31 +1896,43 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
     pushTask(task, true);
     if (req.pages) {
       await downloadPages(task, req.pages, dir, ac.signal, !!req.original);
-    } else if (stream.type === 'mp4') {
-      const ext = (/\.(mkv|webm|mp4|m4v)(\?|$)/i.exec(stream.url)?.[1] ?? 'mp4').toLowerCase();
-      const file = `video.${ext}`;
-      await downloadFile(stream.url, path.join(dir, file), headers, ac.signal, (rec, total) => {
-        task.bytes = rec;
-        task.progress = total ? rec / total : 0;
-        pushTask(task);
-      });
-      task.entry = file;
     } else {
-      await downloadHls(task, stream.url, headers, dir, ac.signal);
-      task.entry = 'index.m3u8';
-    }
-    if (!req.pages) {
-    for (const [i, sub] of (stream.subtitles ?? []).entries()) {
-      try {
-        let text = await readText(sub.url, headers, ac.signal);
-        if (!text.trimStart().startsWith('WEBVTT')) text = srtToVtt(text);
-        const file = `sub${i}.vtt`;
-        await fsp.writeFile(path.join(dir, file), text);
-        task.subtitles.push({ file, label: sub.label, lang: sub.lang });
-      } catch {
-        /* a missing subtitle should not fail the download */
+      // Every server the episode has, best first; one that just failed another download goes last.
+      const now = Date.now();
+      const carryOn = task.progress > 0.1 && !ranOut.has(task.id);
+      const bad = (x: ExtStream) => !carryOn && (badHosts.get(hostOf(x.url)) ?? 0) > now;
+      const list = [stream, ...(req.others ?? [])].sort((x, y) => Number(bad(x)) - Number(bad(y)));
+      let used = list[0];
+      for (let i = 0; ; i++) {
+        used = list[i];
+        try {
+          await downloadVideo(task, used, dir, ac.signal);
+          break;
+        } catch (e) {
+          if (ac.signal.aborted) throw e;
+          console.warn(`Download of ${task.title} ${task.episode} from ${hostOf(used.url)} failed:`, (e as Error).message);
+          // Well on its way and then refused: the links ran out. Fresh ones carry on from here.
+          // Once: if it happens again, another server takes over.
+          if (task.progress > 0.1 && isFinal(e) && !ranOut.has(task.id)) {
+            ranOut.add(task.id);
+            throw e;
+          }
+          badHosts.set(hostOf(used.url), Date.now() + BAD_HOST_MS);
+          // A full disk is the same for every server.
+          if (i + 1 >= list.length || /ENOSPC|EACCES|EPERM/.test(String((e as any)?.code))) throw e;
+        }
       }
-    }
+      for (const [i, sub] of (used.subtitles ?? stream.subtitles ?? []).entries()) {
+        try {
+          let text = await readText(sub.url, used.headers ?? {}, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]));
+          if (!text.trimStart().startsWith('WEBVTT')) text = srtToVtt(text);
+          const file = `sub${i}.vtt`;
+          await fsp.writeFile(path.join(dir, file), text);
+          task.subtitles.push({ file, label: sub.label, lang: sub.lang });
+        } catch {
+          /* a missing subtitle should not fail the download */
+        }
+      }
     }
     task.bytes = (await sizeOnDisk(dir)) || task.bytes;
     task.status = 'done';

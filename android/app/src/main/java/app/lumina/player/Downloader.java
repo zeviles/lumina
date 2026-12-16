@@ -31,6 +31,10 @@ final class Downloader {
         this.listener = listener;
         this.stateFile = new File(root, "downloads.json");
         root.mkdirs();
+        try {
+            String ua = android.webkit.WebSettings.getDefaultUserAgent(ctx);
+            if (ua != null && !ua.isEmpty()) MediaServer.userAgent = ua.replace("; wv)", ")").replaceAll("Version/\\S+ ", "");
+        } catch (Exception ignored) { /* keeps the built-in one */ }
         load();
     }
 
@@ -97,6 +101,7 @@ final class Downloader {
             if (st.equals("done") || st.equals("queued") || st.equals("downloading") || cancels.containsKey(prev.optString("id"))) return prev;
             JSONObject stream = req.optJSONObject("stream");
             if (stream == null) stream = new JSONObject();
+            if (req.has("others")) stream.put("__others", req.getJSONArray("others"));
             if (reqPages != null) stream.put("__pages", reqPages).put("__original", req.optBoolean("original"));
             synchronized (prev) {
                 prev.put("status", "queued");
@@ -129,6 +134,7 @@ final class Downloader {
         JSONArray pages = req.optJSONArray("pages");
         JSONObject stream = req.optJSONObject("stream");
         if (stream == null) stream = new JSONObject();
+        if (req.has("others")) stream.put("__others", req.getJSONArray("others"));
         if (pages != null) stream.put("__pages", pages).put("__original", req.optBoolean("original"));
         task.put("mediaType", req.optString("mediaType", pages != null ? "manga" : "anime"));
         task.put("kind", pages != null ? "images" : stream.optString("type", "mp4"));
@@ -177,12 +183,93 @@ final class Downloader {
         return h;
     }
 
+    // ── A server that says "too many requests" (429) or "busy" (503) is asked less at once, and after a pause ──
+    // (same rules as electron/main.ts)
+    static final class HttpError extends IOException {
+        final int status;
+        final long retryAfter;
+        HttpError(int status, long retryAfter) { super("HTTP " + status); this.status = status; this.retryAfter = retryAfter; }
+    }
+    private static final class Gate { int limit = 4, running = 0, hits = 0, refused = 0; long until = 0; }
+    private final Map<String, Gate> gates = new ConcurrentHashMap<>();
+    /** Video servers that just failed a download: tried last for a while. */
+    private final Map<String, Long> badHosts = new ConcurrentHashMap<>();
+    /** Downloads whose links already ran out halfway once. */
+    private final Set<String> ranOut = ConcurrentHashMap.newKeySet();
+
+    private static String hostOf(String url) {
+        try { return new java.net.URL(url).getAuthority(); } catch (Exception e) { return ""; }
+    }
+    private static boolean busy(Exception e) { return e instanceof HttpError && (((HttpError) e).status == 429 || ((HttpError) e).status == 503); }
+    private static boolean refused(Exception e) {
+        if (!(e instanceof HttpError)) return false;
+        int s = ((HttpError) e).status;
+        return s == 401 || s == 403 || s == 404 || s == 410 || s == 451;
+    }
+    private static long retryAfter(HttpURLConnection c) {
+        try { return Long.parseLong(String.valueOf(c.getHeaderField("Retry-After")).trim()); } catch (NumberFormatException e) { return 0; }
+    }
+
+    interface UnderWay { boolean get(); }
+
+    /**
+     * One file, with patience that fits the problem: a busy server is waited for (longer once this download is
+     * well on its way), a dropped connection is tried again, a refused link is not.
+     */
+    private long downloadRetry(String url, File dest, Map<String, String> headers, AtomicBoolean cancel, UnderWay underWay, boolean media, ProgressCb cb) throws Exception {
+        int busy = 0, lost = 0, refused = 0;
+        String host = hostOf(url);
+        Gate g;
+        synchronized (gates) {
+            g = gates.get(host);
+            if (g == null) gates.put(host, g = new Gate());
+        }
+        while (true) {
+            while (true) {
+                if (cancel.get()) throw new InterruptedIOException("canceled");
+                long wait;
+                synchronized (g) {
+                    wait = g.until - System.currentTimeMillis();
+                    if (wait <= 0 && g.running < g.limit) { g.running++; break; }
+                }
+                Thread.sleep(Math.min(500, Math.max(60, wait)));
+            }
+            try {
+                long got = downloadFile(url, dest, headers, cancel, media, cb);
+                synchronized (g) { g.refused = 0; if (++g.hits % 25 == 0 && g.limit < 4) g.limit++; }
+                return got;
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                if (cancel.get() || Thread.currentThread().isInterrupted()) throw e;
+                if (busy(e)) {
+                    boolean hopeless;
+                    synchronized (g) {
+                        long now = System.currentTimeMillis();
+                        g.hits = 0;
+                        hopeless = ++g.refused >= 7 && !underWay.get();
+                        // Several requests refused in the same moment count once.
+                        if (now >= g.until) g.limit = Math.max(1, g.limit / 2);
+                        long ask = ((HttpError) e).retryAfter * 1000;
+                        g.until = Math.max(g.until, now + Math.min(30000, ask > 0 ? ask : 2000));
+                    }
+                    if (hopeless || ++busy > (underWay.get() ? 10 : 3)) throw e;
+                } else if (refused(e)) {
+                    if (++refused > 1) throw e;
+                } else if (++lost > 4) throw e;
+            } finally {
+                synchronized (g) { g.running--; }
+            }
+            Thread.sleep(400L * busy + 800L * lost + 700L * refused);
+        }
+    }
+
     /**
      * Downloads to dest through dest.part, renamed only when complete (so a file that exists is finished and is
      * skipped on a retry). A .part left by an interrupted try is continued with a Range request when the server
      * allows it. Returns the bytes received now.
      */
-    private long downloadFile(String url, File dest, Map<String, String> headers, AtomicBoolean cancel, ProgressCb cb) throws Exception {
+    private long downloadFile(String url, File dest, Map<String, String> headers, AtomicBoolean cancel, boolean media, ProgressCb cb) throws Exception {
         if (dest.exists() && dest.length() > 0) return 0;
         File part = new File(dest.getPath() + ".part");
         long have = part.exists() ? part.length() : 0;
@@ -194,10 +281,25 @@ final class Downloader {
         HttpURLConnection c = MediaServer.open(url, h, null);
         int code = c.getResponseCode();
         if (code == 416 && have > 0) {
+            // The .part holds the whole file only if the server says it is exactly that long.
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\\*/(\\d+)").matcher(String.valueOf(c.getHeaderField("Content-Range")));
+            c.disconnect();
+            if (m.find() && Long.parseLong(m.group(1)) != have) {
+                part.delete();
+                throw new IOException("The file changed on the server");
+            }
             if (!part.renameTo(dest)) throw new IOException("Couldn't save " + dest.getName());
             return 0;
         }
-        if (code >= 400) throw new IOException("HTTP " + code);
+        if (code >= 300) {
+            long after = retryAfter(c);
+            c.disconnect();
+            throw new HttpError(code, after);
+        }
+        // A web page instead of the file: the link expired, or the server wants something else first. Some servers
+        // call their video pieces text/html, so the first bytes decide.
+        String type = String.valueOf(c.getContentType()).toLowerCase(Locale.ROOT);
+        boolean page = media && (type.contains("text/html") || type.contains("application/json"));
         boolean resumed = have > 0 && code == 206;
         if (!resumed) have = 0;
         long len = c.getContentLengthLong();
@@ -207,12 +309,18 @@ final class Downloader {
         try (InputStream in = c.getInputStream(); OutputStream out = new BufferedOutputStream(new FileOutputStream(part, resumed))) {
             int n;
             while ((n = in.read(buf)) != -1) {
-                if (cancel.get()) throw new InterruptedIOException("canceled");
+                if (cancel.get()) { c.disconnect(); throw new InterruptedIOException("canceled"); }
+                if (page && new String(buf, 0, Math.min(n, 64), StandardCharsets.ISO_8859_1).trim().matches("(?s)[<{].*")) {
+                    c.disconnect();
+                    throw new HttpError(403, 0);
+                }
+                page = false;
                 out.write(buf, 0, n);
                 got += n;
                 if (cb != null) cb.progress(have + got, total);
             }
         }
+        if (have == 0 && got == 0) throw new IOException("The server sent an empty file");
         if (dest.exists()) dest.delete();
         if (!part.renameTo(dest)) throw new IOException("Couldn't save " + dest.getName());
         return got;
@@ -225,6 +333,7 @@ final class Downloader {
         if (old.isEmpty() || old.equals(sig)) return;
         File[] kids = dir.listFiles();
         if (kids != null) for (File k : kids) if (!(keepSubs && k.getName().matches("sub\\d+\\.vtt"))) deleteRecursive(k);
+        synchronized (task) { task.put("bytes", 0); task.put("progress", 0); }
     }
 
     private static long bytesOnDisk(File dir) {
@@ -242,10 +351,57 @@ final class Downloader {
         return MediaServer.readAll(c.getInputStream());
     }
 
+    /** A playlist and the address it really came from: after a redirect its parts are relative to that one. */
+    private String[] fetchPlaylist(String url, Map<String, String> headers, AtomicBoolean cancel) throws Exception {
+        for (int a = 0; ; a++) {
+            try {
+                HttpURLConnection c = MediaServer.open(url, headers, null);
+                int code = c.getResponseCode();
+                if (code >= 300) throw new HttpError(code, retryAfter(c));
+                String text = MediaServer.readAll(c.getInputStream());
+                if (!text.contains("#EXT")) throw new HttpError(403, 0);
+                return new String[]{text, c.getURL().toString()};
+            } catch (Exception e) {
+                if (cancel.get() || a >= 3 || (refused(e) && a >= 1)) throw e;
+                long ask = e instanceof HttpError ? ((HttpError) e).retryAfter * 1000 : 0;
+                Thread.sleep(Math.min(8000, ask > 0 ? ask : 1000L * (a + 1)));
+            }
+        }
+    }
+
+    private void downloadVideo(JSONObject task, JSONObject stream, File dir, AtomicBoolean cancel) throws Exception {
+        String url = stream.getString("url");
+        Map<String, String> headers = headersOf(stream);
+        synchronized (task) {
+            task.put("kind", stream.optString("type", "mp4"));
+            if (stream.has("quality")) task.put("quality", stream.optString("quality"));
+        }
+        if (stream.optString("type").equals("hls")) {
+            downloadHls(task, stream, dir, cancel);
+            synchronized (task) { task.put("entry", "index.m3u8"); }
+            return;
+        }
+        String ext = "mp4";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)\\.(mkv|webm|mp4|m4v)(\\?|$)").matcher(url);
+        if (m.find()) ext = m.group(1).toLowerCase(Locale.ROOT);
+        String file = "video." + ext;
+        resetIfChanged(task, dir, "file:" + stream.optString("quality") + ":" + hostOf(url), true);
+        downloadRetry(url, new File(dir, file), headers, cancel, () -> progressOf(task) > 0.05, true, (got, total) -> {
+            synchronized (task) {
+                try { task.put("bytes", got); task.put("progress", total > 0 ? (double) got / total : 0); } catch (Exception ignored) { }
+            }
+            push(task, false);
+        });
+        synchronized (task) { task.put("entry", file); }
+    }
+
+    private static double progressOf(JSONObject task) {
+        synchronized (task) { return task.optDouble("progress", 0); }
+    }
+
     private void run(JSONObject task, JSONObject stream, AtomicBoolean cancel) {
         String id = task.optString("id");
         File dir = new File(root, id);
-        Map<String, String> headers = headersOf(stream);
         try {
             if (cancel.get()) throw new InterruptedIOException("canceled");
             dir.mkdirs();
@@ -262,24 +418,34 @@ final class Downloader {
                 synchronized (task) { task.put("status", "done"); task.put("progress", 1); }
                 return;
             }
-            String url = stream.getString("url");
-            if (!stream.optString("type").equals("hls")) {
-                String ext = "mp4";
-                java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)\\.(mkv|webm|mp4|m4v)(\\?|$)").matcher(url);
-                if (m.find()) ext = m.group(1).toLowerCase(Locale.ROOT);
-                String file = "video." + ext;
-                downloadFile(url, new File(dir, file), headers, cancel, (got, total) -> {
-                    synchronized (task) {
-                        try { task.put("bytes", got); task.put("progress", total > 0 ? (double) got / total : 0); } catch (Exception ignored) { }
-                    }
-                    push(task, false);
-                });
-                synchronized (task) { task.put("entry", file); }
-            } else {
-                downloadHls(task, url, headers, dir, cancel);
-                synchronized (task) { task.put("entry", "index.m3u8"); }
+            // Every server the episode has, best first; one that just failed another download goes last.
+            List<JSONObject> list = new ArrayList<>();
+            list.add(stream);
+            JSONArray others = stream.optJSONArray("__others");
+            for (int i = 0; others != null && i < others.length(); i++) list.add(others.getJSONObject(i));
+            if (!(progressOf(task) > 0.1) || ranOut.contains(id)) {
+                long now = System.currentTimeMillis();
+                list.sort(Comparator.comparing(s -> badHosts.getOrDefault(hostOf(s.optString("url")), 0L) > now));
             }
-            JSONArray subs = stream.optJSONArray("subtitles");
+            JSONObject used = stream;
+            for (int i = 0; ; i++) {
+                used = list.get(i);
+                try {
+                    downloadVideo(task, used, dir, cancel);
+                    break;
+                } catch (Exception e) {
+                    if (cancel.get()) throw e;
+                    String host = hostOf(used.optString("url"));
+                    android.util.Log.w("Lumina", "Download from " + host + " failed: " + e.getMessage());
+                    // Well on its way and then refused: the links ran out. Fresh ones carry on from here. Once: if it
+                    // happens again, another server takes over.
+                    if (progressOf(task) > 0.1 && refused(e) && ranOut.add(id)) throw e;
+                    badHosts.put(host, System.currentTimeMillis() + 15 * 60_000);
+                    if (i + 1 >= list.size() || String.valueOf(e.getMessage()).contains("ENOSPC")) throw e;
+                }
+            }
+            Map<String, String> headers = headersOf(used);
+            JSONArray subs = used.has("subtitles") ? used.optJSONArray("subtitles") : stream.optJSONArray("subtitles");
             if (subs != null) {
                 for (int i = 0; i < subs.length(); i++) {
                     try {
@@ -327,29 +493,26 @@ final class Downloader {
                 java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)\\.(jpe?g|png|webp|gif|avif)(\\?|$)").matcher(url);
                 String ext = m.find() ? m.group(1).toLowerCase(Locale.ROOT) : "jpg";
                 String file = String.format(Locale.ROOT, "p%04d.%s", idx + 1, ext);
-                for (int attempt = 0; ; attempt++) {
-                    try {
-                        long b = downloadFile(url, new File(dir, file), headersOf(pg), cancel, null);
-                        files[idx] = file;
-                        synchronized (task) { task.put("bytes", task.optLong("bytes") + b); task.put("progress", (double) done.incrementAndGet() / files.length); }
-                        push(task, false);
-                        return null;
-                    } catch (Exception e) {
-                        if (cancel.get() || attempt >= 3) throw e;
-                        Thread.sleep(800L * (attempt + 1));
-                    }
-                }
+                long b = downloadRetry(url, new File(dir, file), headersOf(pg), cancel, () -> true, true, null);
+                files[idx] = file;
+                synchronized (task) { task.put("bytes", task.optLong("bytes") + b); task.put("progress", (double) done.incrementAndGet() / files.length); }
+                push(task, false);
+                return null;
             }));
         }
+        // The other pages still come in when one fails, so a retry only needs that one.
+        Exception failed = null;
         try {
             for (Future<?> f : futures) {
                 try { f.get(); } catch (ExecutionException e) {
-                    throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+                    if (failed == null) failed = e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+                    if (cancel.get()) break;
                 }
             }
         } finally {
-            pool.shutdownNow();
+            stopPool(pool);
         }
+        if (failed != null) throw failed;
         JSONArray list = new JSONArray();
         for (String f : files) list.put(f);
         synchronized (task) { task.put("pages", list); }
@@ -409,24 +572,30 @@ final class Downloader {
         }
     }
 
+    /** Nothing of this try may still be writing when the next one starts. */
+    private static void stopPool(ExecutorService pool) {
+        pool.shutdownNow();
+        try { pool.awaitTermination(50, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
     private static byte[] readAll(File f) throws IOException {
         byte[] b = new byte[(int) f.length()];
         try (DataInputStream in = new DataInputStream(new FileInputStream(f))) { in.readFully(b); }
         return b;
     }
 
-    private void downloadHls(JSONObject task, String url, Map<String, String> headers, File dir, AtomicBoolean cancel) throws Exception {
-        String base = url;
-        String text = fetchText(url, headers);
-        String variant = Hls.bestVariant(text, url, task.optInt("maxHeight"));
-        if (variant != null) {
-            base = variant;
-            text = fetchText(base, headers);
-        }
+    private void downloadHls(JSONObject task, JSONObject stream, File dir, AtomicBoolean cancel) throws Exception {
+        Map<String, String> headers = headersOf(stream);
+        String[] top = fetchPlaylist(stream.getString("url"), headers, cancel);
+        String variant = Hls.bestVariant(top[0], top[1], task.optInt("maxHeight"));
+        String[] video = variant != null ? fetchPlaylist(variant, headers, cancel) : top;
+        // Sound in its own playlist (next to the picture) has to come along, or the episode would be silent.
+        String soundUrl = variant != null ? Hls.soundOf(top[0], top[1], variant, task.optString("audio")) : null;
+        String[] sound = soundUrl != null ? fetchPlaylist(soundUrl, headers, cancel) : null;
         final List<String[]> jobs = new ArrayList<>();
         final Map<String, String> seen = new HashMap<>();
         final int[] n = {0};
-        String playlist = Hls.rewrite(text, base, (abs, kind) -> {
+        Hls.Mapper local = (abs, kind) -> {
             String known = seen.get(abs);
             if (known != null) return known;
             String path = new java.net.URL(abs).getPath();
@@ -436,24 +605,45 @@ final class Downloader {
             seen.put(abs, file);
             jobs.add(new String[]{abs, file});
             return file;
-        });
+        };
+        String playlist = Hls.rewrite(video[0], video[1], local);
+        String soundList = sound != null ? Hls.rewrite(sound[0], sound[1], local) : null;
         if (jobs.isEmpty()) throw new IOException("Playlist has no segments");
-        resetIfChanged(task, dir, jobs.size() + ":" + new java.net.URL(base).getPath(), true);
+        // Fresh links of the same video carry on with what is saved (their addresses differ every time); another
+        // server or quality cuts the video differently, so it starts clean.
+        double secs = 0;
+        java.util.regex.Matcher dm = java.util.regex.Pattern.compile("#EXTINF:([\\d.]+)").matcher(video[0]);
+        while (dm.find()) try { secs += Double.parseDouble(dm.group(1)); } catch (NumberFormatException ignored) { }
+        resetIfChanged(task, dir, jobs.size() + ":" + Math.round(secs) + ":" + stream.optString("quality") + ":" + Hls.variantSize(top[0], top[1], variant), true);
+        // New links can come with new keys; pieces saved with the old ones would be unreadable.
+        for (String[] job : jobs) {
+            File f = new File(dir, job[1]);
+            if (!job[1].startsWith("key") || !f.exists()) continue;
+            byte[] old = readAll(f);
+            f.delete();
+            downloadRetry(job[0], f, headers, cancel, () -> false, false, null);
+            if (Arrays.equals(old, readAll(f))) continue;
+            File[] kids = dir.listFiles();
+            if (kids != null) for (File k : kids) if (k.getName().matches("(seg|init|media|key).*")) k.delete();
+            synchronized (task) { task.put("bytes", 0); }
+            break;
+        }
         ExecutorService segPool = Executors.newFixedThreadPool(4);
         AtomicInteger done = new AtomicInteger();
+        // Set when one part fails for good, so the others stop too and the next server starts alone.
+        final AtomicBoolean stop = new AtomicBoolean(false);
         List<Future<?>> futures = new ArrayList<>();
         for (String[] job : jobs) {
             futures.add(segPool.submit(() -> {
-                for (int attempt = 0; ; attempt++) {
-                    try {
-                        long b = downloadFile(job[0], new File(dir, job[1]), headers, cancel, null);
-                        synchronized (task) { task.put("bytes", task.optLong("bytes") + b); task.put("progress", (double) done.incrementAndGet() / jobs.size()); }
-                        push(task, false);
-                        return null;
-                    } catch (Exception e) {
-                        if (cancel.get() || attempt >= 3) throw e;
-                        Thread.sleep(800L * (attempt + 1));
-                    }
+                if (stop.get()) return null;
+                try {
+                    long b = downloadRetry(job[0], new File(dir, job[1]), headers, cancel, () -> progressOf(task) > 0.05, !job[1].startsWith("key"), null);
+                    synchronized (task) { task.put("bytes", task.optLong("bytes") + b); task.put("progress", (double) done.incrementAndGet() / jobs.size()); }
+                    push(task, false);
+                    return null;
+                } catch (Exception e) {
+                    stop.set(true);
+                    throw e;
                 }
             }));
         }
@@ -464,8 +654,16 @@ final class Downloader {
                 }
             }
         } finally {
-            segPool.shutdownNow();
+            stopPool(segPool);
         }
-        try (OutputStream o = new FileOutputStream(new File(dir, "index.m3u8"))) { o.write(playlist.getBytes(StandardCharsets.UTF_8)); }
+        if (soundList != null) {
+            write(new File(dir, "video.m3u8"), playlist);
+            write(new File(dir, "sound.m3u8"), soundList);
+            write(new File(dir, "index.m3u8"), Hls.withSound(top[0], top[1], variant));
+        } else write(new File(dir, "index.m3u8"), playlist);
+    }
+
+    private static void write(File f, String text) throws IOException {
+        try (OutputStream o = new FileOutputStream(f)) { o.write(text.getBytes(StandardCharsets.UTF_8)); }
     }
 }

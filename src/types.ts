@@ -191,6 +191,8 @@ export interface DownloadRequest {
   totalEpisodes?: number | null;
   /** Video download. */
   stream?: ExtStream;
+  /** The episode's other servers (same audio), tried in this order when the first doesn't work. */
+  others?: ExtStream[];
   /** Chapter download. */
   pages?: ExtPageImage[];
   /** Chapter download: keep the pages exactly as the source sends them (no smaller JPEG copies). */
