@@ -6,8 +6,9 @@
 //   2. AniList with the query cleaned up (nicknames expanded, "manga", "season 4", "dub"… dropped),
 //   3. Kitsu, whose search is typo-tolerant, mapped back to AniList (and MyAnimeList) ids.
 // Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
-import { adultFilter, browse, seenMedia, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
+import { adultFilter, browse, seenMedia, clearAniSearches, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
 import { refreshTitleIndex, titleIndex } from './titleIndex';
+import { storyOf } from './seasons';
 import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, shikimoriSearch, type CatalogTitle } from './catalogs';
 
 type Page = { media: Media[]; pageInfo: { hasNextPage: boolean; total?: number }; extras?: CatalogTitle[] };
@@ -58,10 +59,11 @@ const norm = (t: string) =>
   t
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '')
+    .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
     .replace(/['’`]/g, '')
     .replace(/&/g, ' and ')
-    .replace(/[^a-z0-9぀-ヿ一-鿿가-힯]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ') // any script: 귀멸의 칼날, Атака титанов, ผ่าพิภพไททัน
     .trim();
 
 /** The query with nicknames expanded and noise / season words removed; '' if nothing changed. */
@@ -165,7 +167,7 @@ const kitsuCache = new Map<string, Promise<{ al: number[]; mal: number[] }>>();
 export function clearSearchCaches() {
   kitsuCache.clear();
   clearCatalogCache();
-  clearAniCache();
+  clearAniSearches();
 }
 /** Kitsu's typo-tolerant search → AniList and MyAnimeList ids, best match first. */
 export function kitsuIds(q: string, kind: 'anime' | 'manga'): Promise<{ al: number[]; mal: number[] }> {
@@ -233,7 +235,8 @@ const ASKS_SEQUEL = /\b(season|part|cour|movie|film|ova|final|s\d+|\d+(st|nd|rd|
  */
 export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => void): Promise<Page> {
   const q = (o.search ?? '').trim();
-  if (!q || (o.page ?? 1) > 1) return browse(o);
+  if (!q) return browse(o, onPartial); // a saved page at once, then the fresh one
+  if ((o.page ?? 1) > 1) return browse(o);
   const kind = o.kind === 'manga' ? 'manga' : 'anime';
   const cleaned = cleanQuery(q);
   const season = seasonOf(q);
@@ -313,8 +316,27 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8), ...shiki.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
   const fromKitsu =
     !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), got.length ? 4000 : 15_000, [] as Media[]) : [];
-  if (first instanceof Error) throw first;
-  return finish(first, kitsu, mal, mdx, shiki, wide, fromKitsu);
+  if (first instanceof Error) {
+    // AniList can't be reached: what the other catalogues found still opens on your sources.
+    const others = finish({ main: { media: [], pageInfo: { hasNextPage: false } }, alt: [], known: [] }, kitsu, mal, mdx, shiki, [], []);
+    if (!others.extras?.length) throw first;
+    return others;
+  }
+  const result = finish(first, kitsu, mal, mdx, shiki, wide, fromKitsu);
+  return season && kind === 'anime' ? await withTimeout(pickSeason(result, season), 6000, result) : result;
+
+  /** "dr stone season 4": the series itself says which entries are season 4, whatever they're called. */
+  async function pickSeason(page: Page, n: number): Promise<Page> {
+    const names = cleaned || q;
+    const top = [...page.media].filter((m) => matchScore(names, m) >= 0.7).sort((a, b) => (b.popularity ?? 0) - (a.popularity ?? 0))[0];
+    const story = top && (await storyOf(top.id));
+    const ids = story?.seasons.filter((s) => s.group === `Season ${n}`).map((s) => s.id) ?? [];
+    if (!ids.length) return page;
+    const missing = ids.filter((id) => !page.media.some((m) => m.id === id));
+    const all = [...page.media, ...(missing.length ? (await mediaByIds({ ...o, ids: missing })).filter(passes) : [])];
+    const lead = ids.flatMap((id) => all.find((m) => m.id === id) ?? []);
+    return { ...page, media: [...lead, ...all.filter((m) => !ids.includes(m.id))] };
+  }
 
   /** Merges and ranks whatever has answered so far. */
   function finish(
@@ -396,8 +418,10 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
     // Only when it is far better known and fits the words about as well: a new show with its own name stays first.
     if (top && lead && top !== lead && lead.match < 1 && top.match >= bestMatch - 0.2 && (top.m.popularity ?? 0) > 5 * (lead.m.popularity ?? 0)) top.s = best + 0.1;
   }
+  // What AniList's own search answers stays in the list (further down): it also knows names we aren't told.
+  const fromAni = new Set(rawList.map((m) => m.id));
   const ranked = scored
-    .filter((x) => x.match >= 0.5 || trusted.has(x.m.id))
+    .filter((x) => x.match >= 0.5 || trusted.has(x.m.id) || fromAni.has(x.m.id))
     .filter((x) => passes(x.m))
     .sort((a, b) => b.s - a.s)
     .map((x) => x.m);

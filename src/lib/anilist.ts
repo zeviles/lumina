@@ -82,6 +82,21 @@ export const MEDIA_FIELDS = `
   mediaListEntry { ${ENTRY_FIELDS} }
 `;
 
+/**
+ * What a card shows. Lists ask for only this: AniList answers about twice as fast without the descriptions, banners,
+ * trailers and studios, which a title's page or preview loads when it opens.
+ */
+export const CARD_FIELDS = `
+  id idMal
+  title { romaji english native userPreferred }
+  coverImage { extraLarge large color }
+  type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
+  tags { name isAdult }
+  startDate { year }
+  nextAiringEpisode { episode airingAt }
+  mediaListEntry { ${ENTRY_FIELDS} }
+`;
+
 const cache = new Map<string, { at: number; data: unknown }>();
 
 /** Thrown when AniList can't be reached at all (offline, DNS, blocked). */
@@ -123,7 +138,7 @@ function release() {
   waiting.shift()?.();
 }
 const FRESH_MS = 5 * 60_000;
-const KEEP_MS = 3 * 24 * 3600_000;
+const KEEP_MS = 14 * 24 * 3600_000;
 /** A saved answer this old is still shown at once (and refreshed behind it); older ones wait for AniList. */
 const STALE_OK_MS = 30 * 60_000;
 let pruned = false;
@@ -135,7 +150,7 @@ export interface GqlOptions<T = unknown> {
   /** Goes ahead of other waiting requests (the page the user just opened). */
   priority?: boolean;
   /**
-   * Answer at once from any saved copy (up to 3 days old) and call this with AniList's fresh answer when it
+   * Answer at once from any saved copy (up to two weeks old) and call this with AniList's fresh answer when it
    * arrives. For pages that can update in place.
    */
   onFresh?: (data: T) => void;
@@ -193,8 +208,14 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
     // (format, season, status…) as "match nothing". Mutations keep nulls, which clear a field.
     const sendable = isMutation ? variables : Object.fromEntries(Object.entries(variables).filter(([, v]) => v !== null && v !== undefined));
     let res: Response;
+    let text = '';
+    let lost = 0;
     for (let attempt = 0; ; attempt++) {
       await slot(priority);
+      // A request that gets no answer is given up and sent again: on a bad connection one lost packet would
+      // otherwise hold its place in the queue for minutes.
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), isMutation ? 30_000 : 12_000 + 10_000 * lost);
       try {
         res = await fetch(API, {
           method: 'POST',
@@ -204,16 +225,33 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
           body: JSON.stringify({ query, variables: sendable }),
+          signal: ctl.signal,
         });
+        clearTimeout(timer);
+        const slowBody = setTimeout(() => ctl.abort(), 60_000);
+        text = await res.text().finally(() => clearTimeout(slowBody));
       } catch {
-        throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+        if (isMutation || lost >= 3 || navigator.onLine === false) throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+        lost++;
+        attempt--;
+        res = null!;
       } finally {
+        clearTimeout(timer);
         release();
+      }
+      if (!res) {
+        await new Promise((r) => setTimeout(r, 600 * lost));
+        continue;
       }
       const rem = Number(res.headers.get('x-ratelimit-remaining'));
       if (Number.isFinite(rem) && res.headers.get('x-ratelimit-remaining') !== null) {
         remaining = rem;
         if (resetAt < Date.now()) resetAt = Date.now() + 60_000;
+      }
+      if (res.status >= 500 && !isMutation && lost < 3) {
+        lost++;
+        await new Promise((r) => setTimeout(r, 1000 * lost));
+        continue;
       }
       if (res.status !== 429) break;
       // Rate limited anyway: hold the whole queue as long as AniList asks, then try again (up to 3 times).
@@ -223,7 +261,12 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
       resetAt = pausedUntil + 60_000;
       if (attempt >= 2) throw new Error('AniList is busy right now. Try again in a minute.');
     }
-    const json = await res.json();
+    let json: { data?: any; errors?: { message?: string }[] };
+    try {
+      json = JSON.parse(text);
+    } catch {
+      throw new Error('AniList is having trouble right now. Try again in a minute.');
+    }
     if (json.errors?.length) {
       const msg = String(json.errors[0].message ?? 'AniList error');
       if (res.status === 401 || /invalid token/i.test(msg)) {
@@ -259,7 +302,7 @@ function remember(data: unknown, depth = 0) {
     return;
   }
   const o = data as Record<string, unknown>;
-  if (typeof o.id === 'number' && o.title && o.coverImage && 'format' in o) {
+  if (typeof o.id === 'number' && o.title && o.coverImage && 'format' in o && 'genres' in o) {
     const cur = previews.get(o.id);
     previews.delete(o.id);
     previews.set(o.id, cur ? { ...cur, ...(o as unknown as Media) } : (o as unknown as Media));
@@ -269,6 +312,11 @@ function remember(data: unknown, depth = 0) {
 }
 /** What's already known about a title (from any list it appeared in), or null. */
 export const peekMedia = (id: number): Media | null => previews.get(id) ?? null;
+
+/** Forgets search answers only (new titles came out). Everything else keeps showing at once from this device. */
+export function clearAniSearches() {
+  for (const k of cache.keys()) if (/"(?:search|alt)":"/.test(k)) cache.delete(k);
+}
 
 export function clearAniCache() {
   previews.clear();
@@ -364,19 +412,19 @@ async function fetchHomeRaw(kind: MediaKind) {
   const type = kindToType(kind);
   const seasonQ =
     kind === 'anime'
-      ? `season: Page(perPage: 24) { media(type: ANIME, sort: POPULARITY_DESC, season: $season, seasonYear: $year, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`
-      : `season: Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, status: RELEASING, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`;
+      ? `season: Page(perPage: 24) { media(type: ANIME, sort: POPULARITY_DESC, season: $season, seasonYear: $year, isAdult: $isAdult) { ${CARD_FIELDS} } }`
+      : `season: Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, status: RELEASING, isAdult: $isAdult) { ${CARD_FIELDS} } }`;
   const extra =
     kind === 'anime'
-      ? `upcoming: Page(perPage: 20) { media(type: ANIME, sort: POPULARITY_DESC, status: NOT_YET_RELEASED, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
-    movies: Page(perPage: 20) { media(type: ANIME, format: MOVIE, sort: TRENDING_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`
+      ? `upcoming: Page(perPage: 20) { media(type: ANIME, sort: POPULARITY_DESC, status: NOT_YET_RELEASED, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    movies: Page(perPage: 20) { media(type: ANIME, format: MOVIE, sort: TRENDING_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }`
       : '';
   const q = `query ($isAdult: Boolean${kind === 'anime' ? ', $season: MediaSeason, $year: Int' : ''}) {
     trending: Page(perPage: 24) { media(type: ${type}, sort: TRENDING_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
     ${seasonQ}
-    popular: Page(perPage: 24) { media(type: ${type}, sort: POPULARITY_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
-    top: Page(perPage: 24) { media(type: ${type}, sort: SCORE_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
-    gems: Page(perPage: 20) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
+    popular: Page(perPage: 24) { media(type: ${type}, sort: POPULARITY_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    top: Page(perPage: 24) { media(type: ${type}, sort: SCORE_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    gems: Page(perPage: 20) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${CARD_FIELDS} } }
     ${extra}
   }`;
   type P = { media: Media[] };
@@ -422,12 +470,12 @@ function extraVars(o: BrowseOptions) {
   };
 }
 
-export async function browse(o: BrowseOptions) {
+export async function browse(o: BrowseOptions, onFresh?: (p: { pageInfo: { hasNextPage: boolean; total?: number }; media: Media[] }) => void) {
   const type = kindToType(o.kind ?? 'anime');
   const q = `query ($page: Int, $search: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $sort: [MediaSort], $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
     Page(page: $page, perPage: ${o.search ? 30 : 42}) {
       pageInfo { hasNextPage total }
-      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} }
+      media(type: ${type}, search: $search, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: $sort, isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}) { ${CARD_FIELDS} }
     }
   }`;
   const data = await gql<{ Page: { pageInfo: { hasNextPage: boolean; total?: number }; media: Media[] } }>(q, {
@@ -442,7 +490,8 @@ export async function browse(o: BrowseOptions) {
     sort: [o.sort || (o.search ? 'SEARCH_MATCH' : 'POPULARITY_DESC')],
     isAdult: adultFilter(o.adult),
     country: o.country || null,
-  });
+    // You're looking at this page: ahead of what loads behind it. A saved copy shows at once, whatever its age.
+  }, { priority: true, onFresh: onFresh && ((d) => onFresh(d.Page)) });
   return data.Page;
 }
 
@@ -454,9 +503,9 @@ export async function browseWithAlt(o: BrowseOptions, alt: string, ids: number[]
   const type = kindToType(o.kind ?? 'anime');
   const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}`;
   const q = `query ($search: String, ${alt ? '$alt: String, ' : ''}${ids.length ? '$ids: [Int], ' : ''}$genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
-    main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${MEDIA_FIELDS} } }
-    ${alt ? `alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }` : ''}
-    ${ids.length ? `known: Page(page: 1, perPage: 20) { media(id_in: $ids, ${args}) { ${MEDIA_FIELDS} } }` : ''}
+    main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${CARD_FIELDS} } }
+    ${alt ? `alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${CARD_FIELDS} } }` : ''}
+    ${ids.length ? `known: Page(page: 1, perPage: 20) { media(id_in: $ids, ${args}) { ${CARD_FIELDS} } }` : ''}
   }`;
   const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt?: { media: Media[] }; known?: { media: Media[] } }>(q, {
     ...extraVars(o),
@@ -475,12 +524,21 @@ export async function browseWithAlt(o: BrowseOptions, alt: string, ids: number[]
   return { main: data.main, alt: data.alt?.media ?? [], known: data.known?.media ?? [] };
 }
 
+/** A title from a list with the rest of what a preview shows (description, banner, trailer, studio). */
+export async function fullMedia(m: Media): Promise<Media> {
+  const known = previews.get(m.id);
+  if (m.description !== undefined) return m;
+  if (known?.description !== undefined) return { ...m, ...known };
+  const d = await gql<{ Media: Media }>(`query ($id: Int) { Media(id: $id) { ${MEDIA_FIELDS} } }`, { id: m.id }, { priority: true, anon: !!m.isAdult });
+  return { ...m, ...d.Media, mediaListEntry: m.mediaListEntry ?? d.Media.mediaListEntry };
+}
+
 export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaDetail) => void) {
   const q = `query ($id: Int) { Media(id: $id) {
     ${MEDIA_FIELDS}
     staff(perPage: 4, sort: RELEVANCE) { edges { role node { name { full } } } }
-    relations { edges { relationType(version: 2) node { ${MEDIA_FIELDS} } } }
-    recommendations(perPage: 16, sort: RATING_DESC) { nodes { mediaRecommendation { ${MEDIA_FIELDS} } } }
+    relations { edges { relationType(version: 2) node { ${CARD_FIELDS} } } }
+    recommendations(perPage: 16, sort: RATING_DESC) { nodes { mediaRecommendation { ${CARD_FIELDS} } } }
   } }`;
   // Apply changes still waiting in the offline queue.
   const withPending = (m: MediaDetail) => {
@@ -519,8 +577,8 @@ export async function mediaByIds(o: BrowseOptions & { ids?: number[]; malIds?: n
   if (!ids && !malIds) return [];
   const type = kindToType(o.kind ?? 'anime');
   const q = `query ($ids: [Int], $malIds: [Int], $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, ${EXTRA_DEFS}) {
-    a: Page(perPage: 30) { media(type: ${type}, id_in: $ids, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} } }
-    b: Page(perPage: 30) { media(type: ${type}, idMal_in: $malIds, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${MEDIA_FIELDS} } }
+    a: Page(perPage: 30) { media(type: ${type}, id_in: $ids, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${CARD_FIELDS} } }
+    b: Page(perPage: 30) { media(type: ${type}, idMal_in: $malIds, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, isAdult: $isAdult, ${EXTRA_ARGS}) { ${CARD_FIELDS} } }
   }`;
   const data = await gql<{ a: { media: Media[] }; b: { media: Media[] } }>(q, {
     ...extraVars(o),
@@ -569,7 +627,7 @@ export async function fetchLibrary(kind: MediaKind = 'anime', status?: ListStatu
   if (!user) return [];
   const q = `query ($userId: Int, $status: MediaListStatus) {
     MediaListCollection(userId: $userId, type: ${kindToType(kind)}, status: $status, sort: UPDATED_TIME_DESC) {
-      lists { name isCustomList entries { id progress score(format: POINT_10_DECIMAL) status updatedAt media { ${MEDIA_FIELDS} } } }
+      lists { name isCustomList entries { id progress score(format: POINT_10_DECIMAL) status updatedAt media { ${CARD_FIELDS} } } }
     }
   }`;
   type E = Omit<LibraryEntry, 'lists'>;

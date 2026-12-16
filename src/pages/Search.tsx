@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
-import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
+import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
+import { Cover } from '../components/Cover';
 import { rankByTitle, smartBrowse } from '../lib/smartSearch';
 import { searchSourcePage, usableExtensions } from '../lib/extensions';
 import { navigate } from '../nav';
@@ -9,7 +10,8 @@ import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
 import { IGrid, IMenu, IShuffle, ISearch, ISliders, IStar, IX } from '../components/icons';
 import { cx } from '../lib/util';
-import { updateSettings, useAppState, type MediaKind } from '../state';
+import { coverSteps, slowLine } from '../lib/images';
+import { getState, updateSettings, useAppState, type MediaKind } from '../state';
 import { usePersisted } from '../lib/persist';
 import type { CatalogTitle } from '../lib/catalogs';
 
@@ -35,6 +37,31 @@ const STATUSES = (manga: boolean): [string, string][] => [
   ['NOT_YET_RELEASED', 'Upcoming'],
 ];
 const cap = (s: string) => s[0] + s.slice(1).toLowerCase();
+
+/** The list with a fresh first page: its titles first, then the rest of what was already loaded. */
+function mergeFresh(shown: Media[], fresh: Media[]): Media[] {
+  if (shown.length <= fresh.length) return fresh;
+  const ids = new Set(fresh.map((m) => m.id));
+  return [...fresh, ...shown.slice(fresh.length).filter((m) => !ids.has(m.id))];
+}
+
+const keptChoice = (key: string, initial: string): string => {
+  try {
+    return JSON.parse(localStorage.getItem('lumina.ui.' + key) ?? 'null') ?? initial;
+  } catch {
+    return initial;
+  }
+};
+/** Loads Discover's first page ahead of time, so it's there when you open it. */
+export function warmDiscover() {
+  const { showAdult, kind } = getState().settings;
+  const adult = showAdult ? (keptChoice('discover.adult', 'safe') as 'safe' | 'all' | 'only') : 'safe';
+  void browse({ kind, sort: keptChoice('discover.sort', 'POPULARITY_DESC'), adult, country: kind === 'manga' ? keptChoice('discover.country', '') : '' }).then(
+    // The first covers too, unless that would get in the way on a slow connection.
+    (p) => !slowLine() && p.media.filter(visible).slice(0, 18).forEach((m) => (new Image().src = coverSteps(m.coverImage.extraLarge ?? '', 100)[0] ?? '')),
+    () => {},
+  );
+}
 
 export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?: string; initialGenre?: string }) {
   const showAdult = useAppState((s) => s.settings.showAdult);
@@ -64,6 +91,8 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const reqId = useRef(0);
+  /** The request that started the list on screen (its later pages have their own). */
+  const listId = useRef(0);
 
   useEffect(() => setQ(initialQuery), [initialQuery]);
   useEffect(() => {
@@ -86,6 +115,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
 
   const run = (p: number) => {
     const id = ++reqId.current;
+    if (p === 1) listId.current = id;
     setLoading(true);
     setError('');
     smartBrowse({
@@ -105,9 +135,10 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       page: p,
     }, (r) => {
       // AniList's answer, shown at once while the other catalogues are still looking.
-      if (id !== reqId.current || p !== 1) return;
-      setResults(r.media);
-      setExtras([]);
+      // Without a search: the fresh page, after the saved one was already up (later pages stay in place).
+      if (p !== 1 || (q.trim() ? id !== reqId.current : id !== listId.current)) return;
+      setResults((prev) => (q.trim() ? r.media : mergeFresh(prev, r.media)));
+      if (q.trim()) setExtras([]);
     })
       .then((r) => {
         if (id !== reqId.current) return;
@@ -139,7 +170,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   useEffect(() => {
     const el = more.current;
     if (!el) return;
-    const io = new IntersectionObserver((e) => e[0].isIntersecting && next.current(), { rootMargin: '900px 0px' });
+    const io = new IntersectionObserver((e) => e[0].isIntersecting && next.current(), { rootMargin: '1500px 0px' });
     io.observe(el);
     return () => io.disconnect();
   }, []);
@@ -151,7 +182,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     const el = more.current;
     if (!el) return;
     const t = setTimeout(() => {
-      if (el.getBoundingClientRect().top < window.innerHeight + 900) next.current();
+      if (el.getBoundingClientRect().top < window.innerHeight + 1500) next.current();
     }, 150);
     return () => clearTimeout(t);
   }, [loading, hasNext, error, results]);
@@ -179,7 +210,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
 
   const manga = kind === 'manga';
   const formats = manga ? MANGA_FORMAT_LABEL : FORMAT_LABEL;
-  const years = Array.from({ length: 40 }, (_, i) => thisSeason.year + 1 - i);
+  const years = Array.from({ length: thisSeason.year + 2 - 1940 }, (_, i) => thisSeason.year + 1 - i);
   const allGenres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
   // What's narrowing the results, as removable chips.
   const chips: { key: string; label: string; off: () => void; neg?: boolean }[] = [
@@ -446,7 +477,7 @@ function ListRow({ m }: { m: Media }) {
   const entry = m.mediaListEntry;
   return (
     <button className="disc-row" onClick={() => navigate({ name: 'anime', id: m.id })}>
-      <img src={m.coverImage.large ?? m.coverImage.extraLarge ?? ''} alt="" loading="lazy" />
+      <Cover media={m} wide={60} loading="lazy" decoding="async" />
       <div className="dr-main">
         <div className="dr-title">{titleOf(m)}</div>
         <div className="dr-facts muted small">{facts.join(' · ')}</div>

@@ -20,9 +20,8 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, gatherSearch, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, SURE, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
-import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
 import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { useActiveArt } from '../lib/backdrop';
@@ -36,6 +35,7 @@ import { TrailerPlayer } from '../components/TrailerPlayer';
 import { dropTrailer, useTrailers } from '../lib/trailers';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
+import { SeriesSection, useStory } from '../components/SeriesSection';
 import { SeriesDialog } from '../components/SeriesDialog';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
 import { Cover } from '../components/Cover';
@@ -55,7 +55,8 @@ export function AnimePage({ id }: { id: number }) {
   const [libOpen, setLibOpen] = useState(false);
   const [dlOpen, setDlOpen] = useState(false);
   useEffect(() => setDlOpen(false), [id]);
-  const trailers = useTrailers(media);
+  const trailers = useTrailers(media && media.description !== undefined ? media : null);
+  const story = useStory(id);
   const [trailerAt, setTrailerAt] = useState(0);
   useEffect(() => (setShowTrailer(false), setTrailerAt(0)), [id]);
   const auth = useAppState((s) => s.auth);
@@ -117,7 +118,10 @@ export function AnimePage({ id }: { id: number }) {
   const kind: MediaKind = manga ? 'manga' : 'anime';
   const total = unitCount(media);
   const desc = cleanDescription(media.description);
-  const relations = media.relations.edges.filter((e) => visible(e.node));
+  // Seasons, films and the rest of the story have their own section above.
+  const main = story?.entries.filter((e) => e.main) ?? [];
+  const inStory = new Set(main.length > 1 ? main.map((e) => e.id) : []);
+  const relations = media.relations.edges.filter((e) => visible(e.node) && !inStory.has(e.node.id));
   const recs = media.recommendations.nodes.map((n) => n.mediaRecommendation).filter((m): m is NonNullable<typeof m> => !!m && visible(m));
   const trailer = trailers[trailerAt] ?? trailers[0];
   const key = alKey(media.id);
@@ -129,12 +133,13 @@ export function AnimePage({ id }: { id: number }) {
   return (
     <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? undefined }}>
       <div className="anime-banner">
-        {media.bannerImage ? <img src={media.bannerImage} alt="" /> : <img className="blur" src={media.coverImage.extraLarge ?? ''} alt="" />}
+        <img className="blur" src={media.coverImage.large ?? media.coverImage.extraLarge ?? ''} alt="" />
+        {media.bannerImage && <img className="banner-img" key={media.bannerImage} src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
         <div className="hero-fade" />
       </div>
 
       <div className="anime-head glass strong">
-        <Cover className="anime-cover" media={media} />
+        <Cover className="anime-cover" media={media} wide={230} />
         <div className="anime-info">
           <h1>{titleOf(media)}</h1>
           {media.title.native && <div className="muted">{media.title.native}</div>}
@@ -167,7 +172,7 @@ export function AnimePage({ id }: { id: number }) {
             ))}
           </div>
           <p className={cx('desc', expanded && 'open')} onClick={() => setExpanded(!expanded)}>
-            {desc || 'No description available.'}
+            {desc || (media.description === undefined ? 'Loading…' : 'No description available.')}
           </p>
           <div className="anime-actions">
             {trailer && (
@@ -193,7 +198,7 @@ export function AnimePage({ id }: { id: number }) {
 
       {auth && <Tracker media={media} entry={entry} onChange={setEntry} kind={kind} />}
 
-      {!manga && <SeasonPicker id={media.id} />}
+      <SeriesSection id={media.id} manga={manga} story={story} progress={progress} />
 
       <SourcesPanel media={media} kind={kind} progress={progress} />
 
@@ -266,91 +271,6 @@ export function AnimePage({ id }: { id: number }) {
         />
       )}
     </div>
-  );
-}
-
-// ───────────── Seasons ─────────────
-/** One show, every season: "Season 1 · Season 2 · …". Switching keeps you on the same page (no extra Back step). */
-function SeasonPicker({ id }: { id: number }) {
-  const [seasons, setSeasons] = useState<Season[]>([]);
-  const showAdult = useAppState((s) => s.settings.showAdult);
-  const rowRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    let alive = true;
-    seasonsOf(id).then((s) => alive && setSeasons(s), () => {});
-    return () => {
-      alive = false;
-    };
-  }, [id]);
-  // Bring the current season into view when the list is long (phones).
-  useEffect(() => {
-    rowRef.current?.querySelector<HTMLElement>('.season-tab.on')?.scrollIntoView({ block: 'nearest', inline: 'center' });
-  }, [seasons]);
-  const list = seasons.filter((s) => showAdult || !s.isAdult);
-  // Parts of one season (AniList's "Season 3" + "Season 3 Part 2") are one tab; the parts show only for the
-  // season you're on, and only when it is split.
-  const groups: { name: string; items: Season[] }[] = [];
-  for (const s of list) {
-    const last = groups[groups.length - 1];
-    if (last && s.part && s.part > 1 && last.name === s.group) last.items.push(s);
-    else groups.push({ name: s.group ?? s.label, items: [s] });
-  }
-  if (list.length < 2) return null;
-  const current = groups.find((g) => g.items.some((s) => s.id === id));
-  const go = (to: number) => to !== id && navigate({ name: 'anime', id: to }, true);
-  const info = (items: Season[]) => {
-    const year = items[0].year;
-    const known = items.every((s) => s.episodes);
-    const eps = known ? items.reduce((n, s) => n + (s.episodes ?? 0), 0) : 0;
-    const last = items[items.length - 1];
-    return [year, eps ? `${eps} eps` : last.status === 'NOT_YET_RELEASED' ? 'Upcoming' : last.status === 'RELEASING' ? 'Airing' : null].filter(Boolean).join(' · ');
-  };
-  return (
-    <section className="seasons glass" aria-label="Seasons">
-      <div className="seasons-head">
-        <h3>Seasons</h3>
-        <span className="muted small">{groups.length > 1 ? `${groups.length} seasons` : `${list.length} parts`}</span>
-      </div>
-      {groups.length > 1 && (
-        <div className="season-tabs" ref={rowRef} role="tablist">
-          {groups.map((g) => {
-            const on = g === current;
-            return (
-              <button
-                key={g.items[0].id}
-                role="tab"
-                aria-selected={on}
-                className={cx('season-tab', on && 'on')}
-                title={g.items.map((s) => s.title).join('\n')}
-                onPointerEnter={() => !on && void fetchMedia(g.items[0].id).catch(() => {})}
-                onClick={() => !on && go(g.items[0].id)}
-              >
-                <b>{g.items.length > 1 ? g.name : g.items[0].label}</b>
-                <small>{info(g.items)}</small>
-              </button>
-            );
-          })}
-        </div>
-      )}
-      {current && current.items.length > 1 && (
-        <div className="season-parts" role="tablist" aria-label={`${current.name} parts`}>
-          {current.items.map((s, i) => (
-            <button
-              key={s.id}
-              role="tab"
-              aria-selected={s.id === id}
-              className={cx('pill', s.id === id && 'on')}
-              title={s.title}
-              onPointerEnter={() => s.id !== id && void fetchMedia(s.id).catch(() => {})}
-              onClick={() => go(s.id)}
-            >
-              Part {s.part ?? i + 1}
-              {s.episodes ? <span className="muted"> · {s.episodes} eps</span> : null}
-            </button>
-          ))}
-        </div>
-      )}
-    </section>
   );
 }
 
@@ -918,18 +838,32 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     const here = sources.filter((o) => o.id === extId);
     const sliceHere = kind !== 'manga' && here.length ? findSeasonSlice(media, here).catch(() => null) : Promise.resolve(null);
     (async () => {
-      // All titles are searched at once; the first one (English, then romaji, …) with a close match wins.
+      // All its names are searched at once, and a sure match is taken as soon as one of them brings it.
       let lastError = '';
       const pool = new Map<string, ExtSearchItem>();
-      const searches = searchQueries(media)
-        .slice(0, 5)
-        .map((q) => searchSource(extId, q).then((r) => ({ r }), (e) => ({ r: [] as ExtSearchItem[], e: String(e?.message ?? e) })));
-      for (const s of searches) {
-        const { r, e } = (await s) as { r: ExtSearchItem[]; e?: string };
-        if (!alive) return;
-        if (e) lastError = e;
-        for (const x of r) pool.set(x.id, x);
-        const hit = autoMatch(r, media, getState().settings.audio);
+      const st1 = getState();
+      const audioNow = st1.settings.audio;
+      const own = gatherSearch(extId, searchQueries(media).slice(0, 5), (l) => {
+        const best = rankMatches(l, media, audioNow)[0];
+        return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
+      });
+      // A source you didn't pick yourself that takes long gives way to another one that already has it (for
+      // reading: one in a language that fits as well).
+      const slow = Symbol('slow');
+      const quicker =
+        st1.preferredSource[media.id] === extId
+          ? new Promise<never>(() => {})
+          : Promise.all([elsewhere, new Promise((r) => setTimeout(r, 3500))]).then(([f]) => {
+              const cur = sources.find((o) => o.id === extId);
+              const fits = f && (kind !== 'manga' || !cur || langRank(f.ext, st1.settings.mangaLang, media.countryOfOrigin) <= langRank(cur, st1.settings.mangaLang, media.countryOfOrigin));
+              return fits ? slow : new Promise<never>(() => {});
+            });
+      const got = await Promise.race([own, quicker]);
+      if (!alive) return;
+      if (typeof got !== 'symbol') {
+        lastError = got.error;
+        for (const x of got.pool) pool.set(x.id, x);
+        const hit = autoMatch(got.pool, media, audioNow);
         if (hit) {
           saveMapping(hit);
           setAutoState('idle');
@@ -939,7 +873,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       // Not under its own name on this source: a season or part that this source lists inside an earlier entry
       // (one "Season 3" holding Part 1 and Part 2, or every season numbered on) is cut out of it. Your chosen
       // source first, also when you switch to it yourself, before anything else is tried.
-      {
+      if (typeof got !== 'symbol') {
         const slice = await sliceHere;
         if (!alive) return;
         if (slice) {

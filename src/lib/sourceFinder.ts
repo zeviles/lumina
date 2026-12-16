@@ -1,7 +1,7 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchQueries, searchSource, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { autoMatch, baseItemId, findMapping, gatherSearch, healthOf, isSliced, joinItemId, joinedIds, rankMatches, searchQueries, searchSource, SURE, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
@@ -42,12 +42,11 @@ export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, lat
 /** Looks for the title on one source: the first few names it goes by, at once. */
 export async function matchOn(extId: string, media: Media, queries = 3): Promise<ExtSearchItem | null> {
   const audio = getState().settings.audio;
-  const hits = await Promise.all(
-    searchQueries(media)
-      .slice(0, queries)
-      .map((q) => searchSource(extId, q).then((r) => autoMatch(r, media, audio) ?? null, () => null)),
-  );
-  return hits.find(Boolean) ?? null;
+  const { pool } = await gatherSearch(extId, searchQueries(media).slice(0, queries), (l) => {
+    const best = rankMatches(l, media, audio)[0];
+    return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
+  });
+  return autoMatch(pool, media, audio) ?? null;
 }
 
 /** Whether a source's entry really has episodes (anime) or chapters (manga): a title alone isn't enough. */

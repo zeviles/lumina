@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { slowLine } from '../lib/images';
 import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
@@ -9,7 +10,7 @@ import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceF
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
 import { splitAudio } from '../lib/audio';
 import { useActiveArt } from '../lib/backdrop';
-import { seasonsOf, type Season } from '../lib/seasons';
+import { nextInStory, storyOf, type Season, type Story } from '../lib/seasons';
 import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
@@ -20,7 +21,7 @@ import { downloadAhead } from '../lib/downloads';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
-import { attachPartyPlayer, getParty, partyLocalAction, partyResync, usePartyState } from '../lib/party';
+import { attachPartyPlayer, getParty, partyLocalAction, partySeeking, partyResync, usePartyState } from '../lib/party';
 import { PartyPanel } from '../components/PartyPanel';
 
 interface SubTrack {
@@ -284,45 +285,25 @@ export function Player(props: PlayerProps) {
   /** The season (or everything the source has) is watched: the end screen is up. */
   const [finished, setFinished] = useState(false);
   const mirrorSaved = useRef('');
-  const [sequel, setSequel] = useState<{ id: number; title: string } | null>(null);
-  /** Where this entry sits in the show ("Season 3", Part 1) and the entry after it, for the end screen. */
-  const [place, setPlace] = useState<{ here: Season; next: Season | null } | null>(null);
+  /** Where this entry sits in the show ("Season 3", Part 1), for what comes after it on the end screen. */
+  const [place, setPlace] = useState<{ here: Season | null; story: Story } | null>(null);
   useEffect(() => {
     setPlace(null);
     if (mediaId <= 0) return;
     let alive = true;
-    seasonsOf(mediaId)
-      .then((list) => {
-        const at = list.findIndex((x) => x.id === mediaId);
-        if (alive && at >= 0) setPlace({ here: list[at], next: list[at + 1] ?? null });
-      })
-      .catch(() => {});
+    const set = (story: Story | null) => alive && story && setPlace({ here: story.seasons.find((x) => x.id === mediaId) ?? null, story });
+    storyOf(mediaId, set).then(set, () => {});
     return () => {
       alive = false;
     };
   }, [mediaId]);
   useEffect(() => setFinished(false), [epNumber, mediaId]);
-  // Find the next season while the last episode plays, so the end screen can offer it straight away.
-  useEffect(() => {
-    if (!online || hasNext && !seasonEnd || mediaId <= 0) return setSequel(null);
-    let alive = true;
-    fetchMedia(mediaId)
-      .then((m) => {
-        const e = m.relations?.edges.find((x) => x.relationType === 'SEQUEL' && x.node.type === 'ANIME' && ['TV', 'TV_SHORT', 'ONA', 'OVA', 'MOVIE', 'SPECIAL'].includes(x.node.format ?? ''));
-        if (alive) setSequel(e ? { id: e.node.id, title: e.node.title.english || e.node.title.romaji || 'Next season' } : null);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mediaId, epNumber, hasNext, seasonEnd]);
-  // What comes next in the show: the next part of this season, or the next season (adult entries only if shown).
+  // What comes next in the story, whatever it's called: the next part, season, or a film in between
+  // (adult entries only if shown).
   const showAdultPlace = useAppState((st) => st.settings.showAdult);
-  const nextUp =
-    place?.next && (showAdultPlace || !place.next.isAdult) && place.next.status !== 'NOT_YET_RELEASED'
-      ? { season: place.next, samePart: !!place.next.part && place.next.group === place.here.group }
-      : null;
+  const nextEntry = place ? nextInStory(place.story, mediaId, (e) => showAdultPlace || !e.isAdult) : null;
+  const nextSeason = place?.story.seasons.find((x) => x.id === nextEntry?.id);
+  const samePart = !!nextSeason?.part && nextSeason.group === place?.here?.group;
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
   const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch' | 'audio' | 'repos'>('streams');
@@ -893,7 +874,13 @@ export function Player(props: PlayerProps) {
         let frags = 0;
         /** When the quality was last capped for stalling (0: never), and when the cap was last eased. */
         let cappedAt = 0;
+        pieceAt.current = 0;
+        // On a line known to be slow, a server that answers gets the time one piece takes (see the watchdog).
+        hls.once(Hls.Events.LEVEL_LOADED, () => {
+          if (!pieceAt.current && (slowLine() || (remembered && remembered < 1_500_000))) pieceAt.current = Date.now();
+        });
         hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          pieceAt.current = Date.now();
           netRetries = 0;
           // A cap from stalling isn't for the whole episode: after a few calm minutes, allow one step higher
           // again (ABR still only climbs if the connection really carries it).
@@ -1121,6 +1108,8 @@ export function Player(props: PlayerProps) {
       .catch(() => {});
   };
 
+  /** When the last piece of this stream came in (on a slow line: or when its playlist did). */
+  const pieceAt = useRef(0);
   // Watches whether the video really moves. After 1.5 s without video the other servers are measured, and at 5 s
   // the best one takes over at the same spot (sooner if this one has been stopping). If every server is as slow as
   // this one, it's the connection: switching wouldn't help, so the quality goes down a step instead.
@@ -1212,7 +1201,7 @@ export function Player(props: PlayerProps) {
           stop();
           return switchTo(next, rank.streams);
         }
-        if (speed(cur) === 0) {
+        if (speed(cur) === 0 && now - pieceAt.current > 30_000) {
           // This server is gone, and so are the others here.
           stop();
           return failover(started ? 'This stream stopped.' : 'This stream did not start.');
@@ -1221,7 +1210,7 @@ export function Player(props: PlayerProps) {
           stop();
           return void takeStandby();
         }
-      } else if (check?.done) {
+      } else if (check?.done && now - pieceAt.current > 30_000) {
         stop();
         return failover('This stream stopped.');
       }
@@ -1230,10 +1219,12 @@ export function Player(props: PlayerProps) {
         kicked = true;
         if (!rank || !cur || (rank.speeds.get(cur) ?? 0) < 1.3) ease();
         hlsRef.current?.startLoad(v.currentTime || -1);
-        if (started) findStandby();
+        if (started || !slowLine()) findStandby();
       }
-      // Still nothing: whatever the measurements say, this isn't working.
-      if (still >= (started ? 12_000 : 15_000)) {
+      // Still nothing: whatever the measurements say, this isn't working. A stream that does send pieces, only slowly
+      // (a weak connection), gets longer: giving up would start the loading all over.
+      const trickles = now - pieceAt.current < 30_000 || (!!rank && !!cur && (rank.speeds.get(cur) ?? 0) > 0);
+      if (still >= (trickles ? 45_000 : started ? 12_000 : 15_000)) {
         stop();
         failover(started ? 'This stream kept stopping.' : 'This stream did not start.');
       }
@@ -1438,6 +1429,7 @@ export function Player(props: PlayerProps) {
   useEffect(() => {
     const v = videoRef.current;
     if (party.status !== 'live' || !v) return;
+    const expected = { play: 0, pause: 0, ratechange: 0 };
     attachPartyPlayer({
       info: () => ({
         mediaId,
@@ -1473,39 +1465,87 @@ export function Player(props: PlayerProps) {
         // Mid-swap or mid-seek counts as stuck; otherwise only when there's nothing left to play.
         return !!swapRef.current || el.seeking || el.readyState < 3;
       },
+      ahead: () => {
+        const el = videoRef.current;
+        if (!el) return 0;
+        for (let i = 0; i < el.buffered.length; i++)
+          if (el.buffered.start(i) <= el.currentTime + 0.5 && el.buffered.end(i) > el.currentTime) return el.buffered.end(i) >= el.duration - 1 ? 999 : el.buffered.end(i) - el.currentTime;
+        return 0;
+      },
+      has: (pos) => {
+        const el = videoRef.current;
+        if (!el || swapRef.current) return false;
+        for (let i = 0; i < el.buffered.length; i++) if (el.buffered.start(i) <= pos && el.buffered.end(i) >= Math.min(el.duration, pos + 3) - 0.2) return true;
+        return false;
+      },
       ease: () => void ease(),
       apply: ({ pos, paused, rate }) => {
         const el = videoRef.current;
         if (!el) return;
-        partyRemote.current = Date.now() + 1200; // the events this causes aren't the user's
         if (swapRef.current) {
           // Still loading the other audio: remember what the host wants, it's applied once the stream is ready.
           swapRef.current = { pos, paused, at: Date.now() };
           return;
         }
+        // Streams often start a fraction after 0:00 (or after a gap): a paused video waits forever on the empty bit before it.
+        for (let i = 0; i < el.buffered.length; i++) {
+          const from = el.buffered.start(i);
+          if (pos < from && from - pos < 1) pos = from + 0.05;
+        }
         if (!el.duration) pendingSeek.current = pos;
         else if (Math.abs(el.currentTime - pos) > 1.5) {
-          // The 'seeked' this causes can arrive late (a slow network): it must not be taken for the user's.
+          // The 'seeking' this causes must not be taken for the user's.
           remoteSeek.current = true;
           el.currentTime = pos;
         }
-        if (Math.abs(el.playbackRate - rate) > 0.01) el.playbackRate = rate;
-        if (paused && !el.paused) el.pause();
-        else if (!paused && el.paused) el.play().catch(() => {});
+        // The events this causes aren't the user's (only these: a pause of yours right after a correction still counts).
+        const soon = Date.now() + 1200;
+        if (Math.abs(el.playbackRate - rate) > 0.01) (expected.ratechange = soon), (el.playbackRate = rate);
+        if (paused && !el.paused) (expected.pause = soon), el.pause();
+        else if (!paused && el.paused) (expected.play = soon), void el.play().catch(() => {});
       },
     });
-    const local = (a: 'play' | 'pause' | 'seek' | 'rate') => () => {
-      if (a === 'seek' && remoteSeek.current) {
-        remoteSeek.current = false;
-        return;
-      }
-      if (Date.now() < partyRemote.current || v.ended || swapRef.current) return;
+    // The player moves the video by itself, too: to its place when a stream has loaded, and a little over small gaps.
+    // Sent on as "skipped to 0:00", that threw the whole party back and made everyone load again.
+    let begun = !v.paused && v.readyState >= 3 && v.currentTime > 0;
+    let wasAt = v.currentTime;
+    let seekSend: number | undefined;
+    const onPlaying = () => void (begun = true);
+    const onEmptied = () => void (begun = false);
+    const onTime = () => {
+      if (!v.seeking) wasAt = v.currentTime;
+    };
+    const guest = () => getParty().role === 'guest';
+    const local = (a: 'play' | 'pause' | 'rate', e: keyof typeof expected) => () => {
+      if (Date.now() < expected[e]) return void (expected[e] = 0);
+      if (Date.now() < partyRemote.current || v.ended || swapRef.current || (guest() && !begun)) return;
       partyLocalAction(a);
     };
-    const handlers = { play: local('play'), pause: local('pause'), seeked: local('seek'), ratechange: local('rate') };
+    // Told when it starts, not when it has loaded: on a slow line that took so long that the next word from the host
+    // had already undone it.
+    const onSeeking = () => {
+      const from = wasAt;
+      wasAt = v.currentTime;
+      if (remoteSeek.current) return void (remoteSeek.current = false);
+      if (Date.now() < partyRemote.current || v.ended || swapRef.current) return;
+      if (guest() && (!begun || Math.abs(v.currentTime - from) < 2)) return;
+      partySeeking();
+      clearTimeout(seekSend); // dragging along the bar: only where it ends
+      seekSend = window.setTimeout(() => partyLocalAction('seek'), 200);
+    };
+    const handlers: Record<string, () => void> = {
+      play: local('play', 'play'),
+      pause: local('pause', 'pause'),
+      ratechange: local('rate', 'ratechange'),
+      seeking: onSeeking,
+      playing: onPlaying,
+      emptied: onEmptied,
+      timeupdate: onTime,
+    };
     for (const [e, f] of Object.entries(handlers)) v.addEventListener(e, f);
     return () => {
       for (const [e, f] of Object.entries(handlers)) v.removeEventListener(e, f);
+      clearTimeout(seekSend);
       attachPartyPlayer(null);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1805,13 +1845,14 @@ export function Player(props: PlayerProps) {
         onWaiting={() => setLoading(true)}
         onPlaying={() => {
           setLoading(false);
+          setError(''); // given up on, but it came through after all
           const cur = streams?.[streamIdx];
           if (cur && props.kind === 'online' && mediaId > 0 && mirrorSaved.current !== cur.url) {
             mirrorSaved.current = cur.url;
             rememberMirror(mediaId, props.extId, cur);
           }
         }}
-        onCanPlay={() => setLoading(false)}
+        onCanPlay={() => (setLoading(false), setError(''))}
         onLoadedMetadata={onLoadedMetadata}
         onTimeUpdate={onTimeUpdate}
         onEnded={onEnded}
@@ -1922,9 +1963,9 @@ export function Player(props: PlayerProps) {
           <div className="season-end glass strong" role="dialog" aria-label="Season finished">
             <span className="season-end-badge">
               {seasonEnd
-                ? place?.here.part
+                ? place?.here?.part
                   ? `${place.here.group} · Part ${place.here.part} finished`
-                  : `${place?.here.label ?? 'Season'} finished`
+                  : `${place?.here?.label ?? 'Season'} finished`
                 : totalEpisodes && epNumber < totalEpisodes
                   ? 'End of this source'
                   : "You're all caught up"}
@@ -1932,28 +1973,24 @@ export function Player(props: PlayerProps) {
             <b className="season-end-title">{title}</b>
             <span className="muted small">
               {seasonEnd
-                ? `You've watched all ${totalEpisodes} episodes${place?.here.part ? ` of Part ${place.here.part}` : ''}.${
-                    nextUp ? (nextUp.samePart ? ` ${place!.here.group} carries on in Part ${nextUp.season.part}.` : '') : sequel ? '' : ' Nothing comes after this yet.'
+                ? `You've watched all ${totalEpisodes} episodes${place?.here?.part ? ` of Part ${place.here.part}` : ''}.${
+                    nextEntry ? (samePart ? ` ${nextSeason!.group} carries on in Part ${nextSeason!.part}.` : '') : ' Nothing comes after this yet.'
                   }`
                 : totalEpisodes && epNumber < totalEpisodes
                   ? `This source stops at episode ${epNumber} of ${totalEpisodes}. Pick another source on the show's page for the rest.`
                   : `Episode ${epNumber} is the newest one out. New episodes show up in your library when they're released.`}
             </span>
             <div className="season-end-actions">
-              {(seasonEnd || !totalEpisodes) && (nextUp || sequel) && (
+              {(seasonEnd || !totalEpisodes) && nextEntry && (
                 <button
                   className="btn primary"
                   onClick={() => {
                     close();
-                    navigate({ name: 'anime', id: nextUp ? nextUp.season.id : sequel!.id });
+                    navigate({ name: 'anime', id: nextEntry.id });
                   }}
                 >
                   <INext size={16} />{' '}
-                  {nextUp
-                    ? nextUp.samePart
-                      ? `Continue: ${place!.here.group} Part ${nextUp.season.part}`
-                      : `Next: ${nextUp.season.part ? `${nextUp.season.group} Part ${nextUp.season.part}` : nextUp.season.label}`
-                    : `Next season: ${sequel!.title}`}
+                  {samePart ? `Continue: ${nextSeason!.label}` : `Next: ${nextSeason ? [...new Set([nextSeason.label, nextSeason.arc])].filter(Boolean).join(' · ') : nextEntry.title}`}
                 </button>
               )}
               {hasNext && seasonEnd && (

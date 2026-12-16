@@ -176,8 +176,8 @@ export function englishCover(m: Media): Promise<string> {
 }
 
 /** The cover to show for a title: the English edition's cover for manga when the language switch is on English. */
-export function useCover(m: Media, size: 'extraLarge' | 'large' = 'extraLarge'): string {
-  const original = (size === 'extraLarge' ? m.coverImage.extraLarge ?? m.coverImage.large : m.coverImage.large ?? m.coverImage.extraLarge) ?? '';
+export function useCover(m: Media): string {
+  const original = m.coverImage.extraLarge ?? m.coverImage.large ?? '';
   const wantEn = useAppState((s) => s.settings.mangaLang) === 'english' && isManga(m);
   const [en, setEn] = useState<string | undefined>(() => (wantEn ? cachedEnglishCover(m.id) : undefined));
   useEffect(() => {

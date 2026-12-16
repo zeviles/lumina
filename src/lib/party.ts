@@ -19,6 +19,7 @@ import { getState, subscribeState, updateSettings } from '../state';
 import { openPlayer, navigate } from '../nav';
 import { findMapping, sourceEpisodes } from './extensions';
 import { toast } from './toast';
+import { hostMoved, nextMove } from './partySync';
 import { Relay, RelayConn, relayTopics, wrap } from './relay';
 
 /** A link to another person: a direct WebRTC connection, or the relay when a direct one isn't possible. */
@@ -258,6 +259,10 @@ export interface PartyPlayerHandle {
   ready?(seconds?: number): boolean;
   /** Playing but not moving: out of video to show (a real stall, not just a short buffer). */
   stuck?(): boolean;
+  /** Seconds loaded after the current spot. */
+  ahead?(): number;
+  /** Whether that spot (and a few seconds after it) is already loaded. */
+  has?(pos: number): boolean;
   /** The connection can't keep up: use a lower quality from here on. */
   ease?(): void;
 }
@@ -363,9 +368,11 @@ function gateTick() {
   if (!player || !info || !r || `${info.mediaId}:${info.ep}` !== gate.key) return closeGate();
   if (!r.paused) player.apply({ pos: r.pos, paused: true, rate: r.rate }); // hold at the start meanwhile
   const members = [...guests.entries()].filter(([, g]) => g.member).map(([id]) => id);
-  const everyone = members.every((id) => gate!.ready.has(id)) && (player.ready?.() ?? true);
+  const everyone = members.every((id) => gate!.ready.has(id)) && loadedEnough(gate.openedAt);
   if (everyone || Date.now() > gate.until) startTogether(!everyone);
 }
+/** A good start: ten seconds loaded, or what there is after a while. */
+const loadedEnough = (since: number) => player?.ready?.(Date.now() - since > 9000 ? 4 : 10) ?? true;
 const LEAD_MS = 1200;
 function startTogether(someoneLate: boolean) {
   const g = gate;
@@ -392,23 +399,29 @@ let holdTimer: number | undefined;
 /** Longest the party waits for one person: after this it goes on, and they catch up on their own. */
 const HOLD_MAX_MS = 20_000;
 /** One person holding the party up this often (within STALL_WINDOW_MS) has a slow link: the party plays on. */
-const STALL_LIMIT = 4;
-const STALL_WINDOW_MS = 180_000;
+const STALL_LIMIT = 2;
+const STALL_WINDOW_MS = 10 * 60_000;
 const stallHistory = new Map<string, number[]>();
 const toldSlow = new Set<string>();
+/** Who has had which episode ready at all: `${id}|${key}`. */
+const loaded = new Set<string>();
 const curKey = () => {
   const i = player?.info();
   return i ? `${i.mediaId}:${i.ep}` : '';
 };
-function hostStall(id: string, name: string, key: string) {
+function hostStall(id: string, name: string, key: string, at?: number) {
   if (snap.role !== 'host' || gate || key !== curKey() || !player) return;
+  // Never got this episode going yet: the start was already held for them, they come in once it plays.
+  if (id !== 'host' && !loaded.has(`${id}|${key}`)) return;
   // Pausing everyone again and again for one slow connection is worse than letting that person catch up.
   const now = Date.now();
   const past = (stallHistory.get(id) ?? []).filter((t) => now - t < STALL_WINDOW_MS);
-  if (past.length >= STALL_LIMIT) {
+  // (The host's own stalls are waited for more often: the others follow its position, which isn't moving anyway.)
+  if (past.length >= (id === 'host' ? 6 : STALL_LIMIT)) {
+    if (id === 'host') return;
     if (!toldSlow.has(id)) {
       toldSlow.add(id);
-      const text = id === 'host' ? "The host's connection is slow: the party keeps playing." : `${name}'s connection is slow: the party keeps playing and they catch up.`;
+      const text = `${name}'s connection is slow: the party keeps playing and they catch up.`;
       system(text);
       void broadcast({ t: 'note', text });
     }
@@ -419,7 +432,10 @@ function hostStall(id: string, name: string, key: string) {
   const r = player.read();
   if (holding || !r || r.paused) return;
   holding = true;
-  player.apply({ pos: r.pos, paused: true, rate: r.rate });
+  // Wait where the person who is loading stopped, not further on: going back a few seconds costs the others nothing
+  // (it's still loaded), while moving them ahead would throw away what they're loading.
+  const spot = at !== undefined && at < r.pos - 1.5 && at > r.pos - 20 && player.has?.(at) ? at : r.pos;
+  player.apply({ pos: spot, paused: true, rate: r.rate });
   const text = id === 'host' ? 'Waiting for the host to load…' : `Waiting for ${name} to load…`;
   system(text);
   void broadcast({ t: 'note', text });
@@ -467,7 +483,22 @@ let stallSent = '';
 const STALL_REPORT_MS = 1200;
 /** When this device stalled lately: each time it waits for more video before going on, so it stops happening. */
 let myStalls: number[] = [];
-const needAhead = () => Math.min(20, 4 + 4 * Math.max(0, myStalls.length - 1));
+/**
+ * A guest that ran out of video stays paused, only here, until a good stretch is loaded. Going on with the first
+ * second that arrives means stopping again right after.
+ */
+let cushion = '';
+function endCushion() {
+  if (!cushion) return;
+  cushion = '';
+  const r = player?.read();
+  if (!player || !r || snap.role !== 'guest' || !snap.playing || snap.playing.paused) return;
+  player.apply({ pos: r.pos, paused: false, rate: r.rate });
+  applyToPlayer(snap.playing, Math.max(0, Date.now() - heardFrom));
+}
+const needAhead = () => Math.min(14, 4 + 4 * Math.max(1, myStalls.length));
+/** After this long, enough to play at all is enough. */
+const PATIENCE_MS = 12_000;
 function watchStalls() {
   clearInterval(stallWatch);
   stallSince = 0;
@@ -477,24 +508,32 @@ function watchStalls() {
     const r = player?.read();
     const key = curKey();
     if (!player || !r || !key || gate) return;
-    if (stallSent && stallSent !== key) stallSent = ''; // a new episode: the old stall is over
+    if (stallSent && stallSent !== key) stallSent = cushion = ''; // a new episode: the old stall is over
     if (!stallSent) {
       const stuck = !r.paused && (player.stuck ? player.stuck() : !(player.ready?.() ?? true));
       if (!stuck) return void (stallSince = 0);
       if (!stallSince) stallSince = Date.now();
-      if (Date.now() - stallSince < STALL_REPORT_MS) return;
+      // Loading right after a jump is the jump: the others only wait if it really takes long.
+      if (Date.now() - stallSince < (Date.now() - lastJump < 8000 ? 5000 : STALL_REPORT_MS)) return;
       stallSent = key;
       const now = Date.now();
       myStalls = [...myStalls.filter((t) => now - t < 5 * 60_000), now];
-      if (myStalls.length > 1) player.ease?.();
+      player.ease?.();
       if (snap.role === 'host') hostStall('host', 'the host', key);
-      else if (hostConn) sendReliable(hostConn, { t: 'stall', key });
-    } else if (player.ready?.(needAhead()) ?? true) {
+      else if (hostConn) {
+        sendReliable(hostConn, { t: 'stall', key, pos: r.pos });
+        cushion = key;
+        player.apply({ pos: r.pos, paused: true, rate: r.rate });
+      }
+    } else if (player.ready?.(Date.now() - stallSince > PATIENCE_MS ? 4 : needAhead()) ?? true) {
       const k = stallSent;
       stallSent = '';
       stallSince = 0;
       if (snap.role === 'host') hostUnstall('host');
-      else if (hostConn) sendReliable(hostConn, { t: 'unstall', key: k });
+      else {
+        if (hostConn) sendReliable(hostConn, { t: 'unstall', key: k });
+        endCushion();
+      }
     }
   }, 400);
 }
@@ -504,11 +543,12 @@ let readyPoll: number | undefined;
 let readySent = '';
 function watchReady() {
   clearInterval(readyPoll);
+  const since = Date.now();
   readyPoll = window.setInterval(() => {
     const info = player?.info();
     if (!player || !info || snap.role !== 'guest') return clearInterval(readyPoll);
     const key = `${info.mediaId}:${info.ep}`;
-    if (readySent === key || !(player.ready?.() ?? true)) return;
+    if (readySent === key || !loadedEnough(since)) return;
     readySent = key;
     if (hostConn) sendReliable(hostConn, { t: 'ready', key });
     clearInterval(readyPoll);
@@ -519,6 +559,7 @@ function onGo(m: any) {
   const info = player?.info();
   if (!player || !info || `${info.mediaId}:${info.ep}` !== str(m.key, 200)) return;
   const rate = Math.min(4, Math.max(0.25, num(m.rate, 1)));
+  if (cushion) return; // still loading here: goes on by itself when enough is there, then catches up
   const wait = num(m.startAt) - hostNow();
   const pos = Math.max(0, num(m.pos));
   if (wait > 0) {
@@ -534,7 +575,14 @@ function onGo(m: any) {
 export function partyResync() {
   if (snap.status !== 'live' || !player) return;
   if (snap.role === 'host') void hostBroadcastNow();
-  else if (snap.playing) applyToPlayer(snap.playing);
+  // The host has moved on since its last message.
+  else if (snap.playing) applyToPlayer(snap.playing, heardFrom ? Math.max(0, Date.now() - heardFrom) : undefined);
+}
+
+/** This person is skipping somewhere: what the host said before it knew doesn't pull them back. */
+let ownSeek = 0;
+export function partySeeking() {
+  ownSeek = Date.now();
 }
 
 /** The local user played/paused/seeked. Host: tell everyone. Guest: ask the host. */
@@ -542,7 +590,10 @@ export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
   if (snap.status !== 'live' || !player) return;
   const r = player.read();
   if (!r) return;
-  if (action === 'play' || action === 'pause') endHold();
+  if (action === 'play' || action === 'pause') {
+    endHold();
+    cushion = '';
+  }
   if (snap.role === 'host') {
     // Pressing play while everyone is loading: start now.
     // (The first seconds are the player starting by itself: that is held, not a press.)
@@ -551,20 +602,19 @@ export function partyLocalAction(action: 'play' | 'pause' | 'seek' | 'rate') {
       return;
     }
     void hostBroadcastNow();
-  } else if (hostConn) sendReliable(hostConn, { t: 'cmd', action, pos: r.pos, paused: r.paused, rate: r.rate });
+  } else if (hostConn) sendReliable(hostConn, { t: 'cmd', action, pos: r.pos, paused: r.paused, rate: action === 'rate' ? r.rate : (snap.playing?.rate ?? r.rate) }); // not the speed used to catch up
 }
 
 let rttMs = 120;
 let nudgeTimer: number | undefined;
 /** Direction of the speed-up / slow-down in progress (0: none). */
 let nudging = 0;
-/** No second jump within this long of the last one (a jump makes the video buffer, which looks like drift). */
 let lastJump = 0;
-const JUMP_COOLDOWN_MS = 8000;
-/** Further off than this: jump. Less: catch up by playing slightly faster or slower. */
-const JUMP_S = 3;
-/** Closer than this counts as together (nothing is done). */
-const TOGETHER_S = 0.3;
+/** Jumps to spots that weren't loaded, lately: each makes the next one wait longer (see partySync.ts). */
+let hardJumps: number[] = [];
+/** When (our clock) the host was at the position in `snap.playing`. */
+let heardFrom = 0;
+let lastHost: { key: string; pos: number; at: number; paused: boolean; rate: number } | null = null;
 /** How long this device takes to show video after a jump (measured): jumps land that much ahead. */
 let jumpCost = 0.6;
 let jumpPoll: number | undefined;
@@ -594,36 +644,53 @@ function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
   // Account for the time the message spent travelling.
   const pos = p.paused ? p.pos : p.pos + (travelMs / 1000) * p.rate;
   const r = player.read();
+  if (r && ownSeek) {
+    if (Date.now() - ownSeek < 4000 && Math.abs(pos - r.pos) > 3) return;
+    ownSeek = 0;
+  }
+  const moved = hostMoved(lastHost?.key === `${p.mediaId}:${p.ep}` ? lastHost : null, p.pos, Date.now() - travelMs);
+  if (cushion) {
+    if (!p.paused && !moved) return void (lastHost = { key: cushion, pos: p.pos, at: Date.now() - travelMs, paused: false, rate: p.rate });
+    if (moved) cushion = '';
+  }
   if (!r || p.paused || r.paused) {
     // Pause, play and the spot to start from: follow exactly.
+    lastHost = { key: `${p.mediaId}:${p.ep}`, pos: p.pos, at: Date.now() - travelMs, paused: p.paused, rate: p.rate };
     endNudge(p.rate);
     if (r && !p.paused && r.paused) lastJump = Date.now();
     player.apply({ pos, paused: p.paused, rate: p.rate });
     return;
   }
-  const drift = pos - r.pos;
-  const off = Math.abs(drift);
-  // Still loading here: a jump would only make it load again (the stutter loop). Let it catch up by itself,
-  // unless it's far behind.
-  const loading = !(player.ready?.() ?? true);
-  if (loading && off < 10) return;
-  if (off <= TOGETHER_S) return endNudge(p.rate);
-  if (off <= JUMP_S || Date.now() - lastJump < JUMP_COOLDOWN_MS) {
-    // A little off: play 5% faster or slower until together, without jumping. A correction already running
-    // the right way is left alone (restarting it every heartbeat made the sound wobble).
-    const dir = drift > 0 ? 1 : -1;
-    if (nudging === dir) return;
+  const key = `${p.mediaId}:${p.ep}`;
+  const at = Date.now() - travelMs;
+  lastHost = { key, pos: p.pos, at, paused: p.paused, rate: p.rate };
+  const now = Date.now();
+  hardJumps = hardJumps.filter((t) => now - t < 5 * 60_000);
+  const move = nextMove({
+    drift: pos - r.pos,
+    ahead: player.ahead?.() ?? ((player.ready?.() ?? true) ? 10 : 0),
+    loaded: player.has?.(pos) ?? false,
+    stuck: player.stuck?.() ?? false,
+    moved,
+    sinceJump: now - lastJump,
+    jumps: hardJumps.length,
+  });
+  if (move.do === 'nothing') return;
+  if (move.do === 'normal') return endNudge(p.rate);
+  if (move.do === 'rate') {
+    // A correction already running the same way is left alone (restarting it every few seconds made the sound wobble).
+    if (nudging === move.by) return;
     clearTimeout(nudgeTimer);
-    nudging = dir;
-    // Small drift: 3% (hard to hear). Bigger: 6% to close it sooner.
-    const step = off < 1.5 ? 0.03 : 0.06;
-    player.apply({ pos: r.pos, paused: false, rate: p.rate * (1 + dir * step) });
-    nudgeTimer = window.setTimeout(() => endNudge(p.rate), Math.min(30_000, (off / step) * 1000 + 500));
+    nudging = move.by;
+    player.apply({ pos: r.pos, paused: false, rate: p.rate * (1 + move.by) });
+    nudgeTimer = window.setTimeout(() => endNudge(p.rate), Math.min(60_000, (Math.abs(pos - r.pos) / Math.abs(move.by)) * 1000 + 500));
     return;
   }
-  // Far off: jump once, then give the video time to settle before judging again.
   endNudge(p.rate);
-  lastJump = Date.now();
+  lastJump = now;
+  if (move.loaded) return player.apply({ pos, paused: false, rate: p.rate });
+  // It has to load there: land a bit ahead, by what loading takes on this device.
+  hardJumps.push(now);
   player.apply({ pos: pos + jumpCost * p.rate, paused: false, rate: p.rate });
   timeJump();
 }
@@ -755,6 +822,10 @@ function teardown(reason = '') {
   stallHistory.clear();
   toldSlow.clear();
   myStalls = [];
+  hardJumps = [];
+  cushion = '';
+  lastHost = null;
+  heardFrom = 0;
   endHold();
   stopAudio();
   dropLinks();
@@ -1153,10 +1224,11 @@ function acceptGuest(conn: Link) {
     if (!firstTime(conn, m)) return;
     switch (m.t) {
       case 'ready':
+        loaded.add(`${conn.peer}|${str(m.key, 200)}`);
         if (gate && str(m.key, 200) === gate.key) gate.ready.add(conn.peer);
         return;
       case 'stall':
-        return hostStall(conn.peer, g.member.name, str(m.key, 200));
+        return hostStall(conn.peer, g.member.name, str(m.key, 200), typeof m.pos === 'number' && Number.isFinite(m.pos) ? Math.max(0, m.pos) : undefined);
       case 'unstall':
         return hostUnstall(conn.peer);
       case 'leave':
@@ -1530,6 +1602,7 @@ let lastStateSent = 0;
 async function onRemotePlayback(p: PartyPlayback | null, travelMs?: number) {
   set({ playing: p });
   if (!p) return;
+  heardFrom = Date.now() - (travelMs ?? rttMs / 2);
   matchAudio(p.audio);
   const info = player?.info();
   if (info && info.mediaId === p.mediaId && info.ep === p.ep) return applyToPlayer(p, travelMs);

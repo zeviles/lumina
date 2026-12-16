@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { slowLine } from './images';
 import { getState } from '../state';
 import type {
   Audio,
@@ -202,7 +203,7 @@ export function warmExtensions() {
   setTimeout(() => {
     void next();
     void next();
-  }, 5000);
+  }, 2500);
 }
 // Searches are cached for 10 minutes, so the manual finder and a second visit reuse the automatic search.
 const searchCache = new Map<string, { at: number; p: Promise<ExtSearchItem[]> }>();
@@ -589,6 +590,7 @@ export interface Measured extends Probe {
 }
 /** Enough of one piece of video to tell its speed, without using up a phone's data. */
 const SAMPLE = 900_000;
+const SAMPLE_SLOW = 250_000;
 /**
  * Downloads part of a piece of the video and compares the speed with what watching it needs. A server that sends
  * its first bytes and then crawls looks fine to a simple check, but never gets an episode going.
@@ -597,6 +599,8 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
   const started = performance.now();
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
+  // On a slow connection a smaller piece says as much, and leaves room for the other sources.
+  const sample = slowLine() ? SAMPLE_SLOW : SAMPLE;
   try {
     let at = await playableUrl(s.url, s.headers);
     let secs = 0;
@@ -619,7 +623,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
     }
     const asked = performance.now();
     // A range request goes around the read-ahead, so checking a mirror doesn't download the next pieces too.
-    let res = await fetch(at, { signal: ctl.signal, headers: { Range: `bytes=0-${SAMPLE - 1}` } });
+    let res = await fetch(at, { signal: ctl.signal, headers: { Range: `bytes=0-${sample - 1}` } });
     if (!res.ok && res.status !== 206) res = await fetch(at, { signal: ctl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     if (/text\/html|application\/json/i.test(res.headers.get('content-type') ?? '')) throw new Error('not a video');
@@ -628,7 +632,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
     const first = performance.now();
     let bytes = 0;
     try {
-      while (reader && bytes < SAMPLE) {
+      while (reader && bytes < sample) {
         const { done, value } = await reader.read();
         if (done) break;
         bytes += value.length;
@@ -643,7 +647,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
     const rate = bytes / Math.max(0.02, (now - first) / 1000);
     const size = total || bytes;
     // What a second of video takes: from this piece, else the playlist's own figure, else a usual 1080p.
-    const perSec = secs > 0 && (total || bytes < SAMPLE) ? size / secs : bits ? bits / 8 : 500_000;
+    const perSec = secs > 0 && (total || bytes < sample) ? size / secs : bits ? bits / 8 : 500_000;
     const whole = (first - asked) / 1000 + (perSec * (secs || 6)) / rate;
     return { ms: now - started, height, langs, speed: (secs || 6) / Math.max(0.001, whole), rate };
   } finally {
@@ -897,6 +901,37 @@ export function rankMatches(results: ExtSearchItem[], media: Media, audio?: Audi
     out.push({ item: r, score: s + (rightAudio && audio && media.type !== 'MANGA' ? 0.06 : 0), fit: s });
   }
   return out.sort((x, y) => y.score - x.score);
+}
+
+/** A match close enough that waiting for the same search under other names can't improve on it. */
+export const SURE = 0.97;
+/**
+ * Asks a source under several names at once and hands over each round of results as it arrives. Stops waiting as soon
+ * as `good` says the results will do: one name that a site answers slowly (or never) doesn't hold up the rest.
+ */
+export function gatherSearch(id: string, queries: string[], good: (pool: ExtSearchItem[]) => 'now' | 'soon' | undefined, soonMs = 900): Promise<{ pool: ExtSearchItem[]; error: string }> {
+  return new Promise((resolve) => {
+    const pool = new Map<string, ExtSearchItem>();
+    let left = queries.length;
+    let error = '';
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const done = () => {
+      clearTimeout(timer);
+      resolve({ pool: [...pool.values()], error });
+    };
+    if (!left) return done();
+    for (const q of queries)
+      void searchSource(id, q)
+        .then(
+          (r) => r.forEach((x) => pool.set(x.id, x)),
+          (e) => (error = String(e?.message ?? e)),
+        )
+        .then(() => {
+          const verdict = good([...pool.values()]);
+          if (--left <= 0 || verdict === 'now') done();
+          else if (verdict === 'soon') timer ??= setTimeout(done, soonMs);
+        });
+  });
 }
 
 /** Best result for this show, or undefined if nothing is close enough to pick without asking. */

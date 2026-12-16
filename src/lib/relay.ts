@@ -144,7 +144,7 @@ class Broker {
   constructor(
     readonly url: string,
     private topics: () => string[],
-    private onPublish: (topic: string, payload: Uint8Array) => void,
+    private onPublish: (topic: string, payload: Uint8Array, kept: boolean) => void,
     private onReady: () => void = () => {},
   ) {
     this.connect();
@@ -236,7 +236,8 @@ class Broker {
       const topic = dec.decode(body.subarray(2, 2 + tl));
       const qos = (head >> 1) & 3;
       const start = 2 + tl + (qos ? 2 : 0);
-      this.onPublish(topic, body.subarray(start));
+      // The last bit says it's one the relay had kept, not one that was just sent.
+      this.onPublish(topic, body.subarray(start), (head & 1) === 1);
     }
   }
   /** Connected on paper, but nothing heard for 25 s (pings are answered every 10 s). */
@@ -272,6 +273,11 @@ class Broker {
     const id = this.pid++ & 0xffff || 1;
     this.ws.send(packet(0x82, [...u16(id), ...mstr(topic), 0]));
   }
+  unsubscribe(topic: string) {
+    if (!this.ready || this.ws?.readyState !== 1) return;
+    const id = this.pid++ & 0xffff || 1;
+    this.ws.send(packet(0xa2, [...u16(id), ...mstr(topic)]));
+  }
   /** `keep`: the relay holds on to it (one per topic) and gives it to whoever subscribes later. */
   publish(topic: string, payload: Uint8Array, keep = false) {
     if (!this.ready || this.ws?.readyState !== 1 || this.stale()) return false;
@@ -296,6 +302,7 @@ export class Relay {
   private handlers = new Map<string, Handler>();
   /** The latest of each message to keep, for relays that connect later. */
   private kept = new Map<string, Uint8Array>();
+  private checks = new Set<{ topic: string; id: string; yes: () => void }>();
   private seen = new Map<string, number>();
   /** Messages sent through each broker on a topic we listen to, waiting for it to bring them back. */
   private waiting = new Map<Broker, Map<string, number>>();
@@ -346,7 +353,7 @@ export class Relay {
         const b: Broker = new Broker(
           u,
           () => [...this.handlers.keys()],
-          (t, p) => this.deliver(t, p, b),
+          (t, p, kept) => this.deliver(t, p, b, kept),
           () => {
             // It connected after these were left on the others: it gets them too.
             for (const [topic, bytes] of this.kept) b.publish(topic, bytes, true);
@@ -424,6 +431,37 @@ export class Relay {
     for (const b of this.brokers) any = b.publish(topic, bytes, true) || any;
     return any;
   }
+  /**
+   * Whether a relay really holds a message left with `keep`. Some take it, say nothing and forget it (the EMQX ones do),
+   * and then a device that comes later finds nothing. So it's asked for again, like that device would.
+   * True as soon as one relay has given it back; relays that connect within `ms` count too.
+   */
+  isKept(topic: string, text: string, ms = 8000): Promise<boolean> {
+    const id = String(JSON.parse(text).i);
+    const asked = new Map<Broker, number>();
+    return new Promise((res) => {
+      const t0 = Date.now();
+      const end = (ok: boolean) => {
+        clearInterval(timer);
+        this.checks.delete(check);
+        if (!this.handlers.has(topic)) for (const b of asked.keys()) b.unsubscribe(topic);
+        res(ok);
+      };
+      const check = { topic, id, yes: () => end(true) };
+      this.checks.add(check);
+      const ask = () => {
+        if (Date.now() - t0 > ms) return end(false);
+        for (const b of this.brokers) {
+          // Again after a while: it may have connected, or the first answer got lost.
+          if (!b.ready || Date.now() - (asked.get(b) ?? 0) < 4000) continue;
+          asked.set(b, Date.now());
+          b.subscribe(topic);
+        }
+      };
+      const timer = setInterval(ask, 200);
+      ask();
+    });
+  }
   /** Takes a kept message off the relays. */
   clear(topic: string) {
     const none = new Uint8Array(0);
@@ -437,7 +475,12 @@ export class Relay {
   urls() {
     return this.brokers.map((b) => b.url);
   }
-  private deliver(topic: string, payload: Uint8Array, from?: Broker) {
+  private deliver(topic: string, payload: Uint8Array, from?: Broker, kept = false) {
+    if (kept && this.checks.size) {
+      // The envelope starts with the message's id (see `wrap`).
+      const head = dec.decode(payload.subarray(0, 40));
+      for (const c of [...this.checks]) if (c.topic === topic && head.startsWith(`{"i":"${c.id}"`)) c.yes();
+    }
     const h = this.handlers.get(topic);
     if (!h) return;
     let m: any;

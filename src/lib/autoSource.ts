@@ -1,8 +1,9 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions, withoutChecks } from './extensions';
+import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, gatherSearch, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
+import { slowLine } from './images';
 import { findSeasonSlice } from './sourceFinder';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
@@ -66,10 +67,13 @@ export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: Ext
 export async function candidatesOn(extId: string, media: Media, audio: Audio): Promise<ExtSearchItem[]> {
   const queries = searchQueries(media).slice(0, 4);
   if (audio === 'dub' && queries[0]) queries.push(`${queries[0]} Dub`);
-  const lists = await Promise.all(queries.map((q) => searchSource(extId, q).catch(() => [] as ExtSearchItem[])));
-  const pool = new Map<string, ExtSearchItem>();
-  for (const l of lists) for (const r of l) pool.set(r.id, r);
-  const good = rankMatches([...pool.values()], media, audio).filter((x) => x.fit >= 0.85).map((x) => x.item);
+  const fitting = (l: ExtSearchItem[]) => rankMatches(l, media, audio).filter((x) => x.fit >= 0.85);
+  const { pool } = await gatherSearch(extId, queries, (l) => {
+    const fit = fitting(l).filter((x) => isDubTitle(x.item.title) === (audio === 'dub'));
+    if (!fit.length) return fitting(l).length ? 'soon' : undefined;
+    return fit[0].fit >= SURE ? 'now' : 'soon';
+  });
+  const good = fitting(pool).map((x) => x.item);
   const dubbed = good.find((x) => isDubTitle(x.title));
   const plain = good.find((x) => !isDubTitle(x.title));
   return (audio === 'dub' ? [dubbed, plain] : [plain]).filter((x): x is ExtSearchItem => !!x);
@@ -122,19 +126,59 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
   const saved = findMapping(getState().mappings, media.id, ext.id, audio, 'anime');
   const viaSaved = saved ? await attempt(saved.itemId, saved.title) : null;
   if (viaSaved) return viaSaved;
-  const cands = await candidatesOn(ext.id, media, audio);
+  // A season the source keeps inside an earlier entry is looked for while a slow search is still going.
+  let slicing: ReturnType<typeof findSeasonSlice> | undefined;
+  const slice = () => (slicing ??= findSeasonSlice(media, [ext]).catch(() => null));
+  const early = setTimeout(slice, 1200);
+  const cands = await candidatesOn(ext.id, media, audio).finally(() => clearTimeout(early));
   for (const c of cands) {
     const r = await attempt(c.id, c.title);
     if (r) return r;
   }
   if (cands.length) return null;
-  const slice = await findSeasonSlice(media, [ext]).catch(() => null);
-  return slice ? attempt(slice.itemId, slice.hit.title) : null;
+  const cut = await slice();
+  return cut ? attempt(cut.itemId, cut.hit.title) : null;
 }
 
 const PER_SOURCE_MS = 30_000;
 /** After the first source that plays: how long a better quality may still come in. */
 const BETTER_MS = 1800;
+
+// How each source did before: how long it took and the quality it had. The quick, good ones are asked first, and
+// nobody waits for a source that has never had better than what's already found.
+const RECORD_KEY = 'lumina.sourceRecord.v1';
+interface SourceRecord {
+  ms: number;
+  quality: number;
+  /** Found something, out of the last few tries (0–1). */
+  hit: number;
+}
+let records: Record<string, SourceRecord> = {};
+try {
+  records = JSON.parse(localStorage.getItem(RECORD_KEY) ?? '{}');
+} catch {
+  records = {};
+}
+function noteSource(id: string, audio: Audio, ms: number, f: FoundSource | null) {
+  const key = `${id}:${audio}`;
+  const r = records[key];
+  const mix = (a: number | undefined, b: number) => (a === undefined ? b : a * 0.7 + b * 0.3);
+  records[key] = { ms: Math.round(mix(r?.ms, f ? ms : Math.max(ms, 8000))), quality: Math.max(f?.quality ?? 0, (r?.quality ?? 0) * (f ? 0.9 : 1)), hit: mix(r?.hit, f ? 1 : 0) };
+  try {
+    localStorage.setItem(RECORD_KEY, JSON.stringify(records));
+  } catch {
+    /* only a hint */
+  }
+}
+const recordOf = (id: string, audio: Audio): SourceRecord | undefined => records[`${id}:${audio}`];
+/** Low = likely to have it soon. A source never asked before counts as average. */
+const expect = (id: string, audio: Audio) => {
+  const r = recordOf(id, audio);
+  return r ? r.ms / Math.max(0.1, r.hit) : 6000;
+};
+/** Asked right away; the others follow a moment later, so the likely ones have the connection to themselves. */
+const FIRST_FEW = 4;
+const REST_MS = 900;
 const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<null>((r) => setTimeout(() => r(null), ms))]);
 
 /**
@@ -151,27 +195,58 @@ async function askSources(media: Media, epNumber: number, audio: Audio, opt: { s
       let left = list.length;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let slowTimer: ReturnType<typeof setTimeout> | undefined;
+      let stopper = () => {};
       const finish = () => {
+        stopper();
         clearTimeout(timer);
         clearTimeout(slowTimer);
         resolve(found.sort((a, b) => Number(b.smooth) - Number(a.smooth) || b.quality - a.quality || a.ms - b.ms)[0] ?? null);
       };
       if (!left) return finish();
-      for (const ext of list) {
+      const order = [...list].sort((a, b) => expect(a.id, audio) - expect(b.id, audio));
+      const slow = slowLine();
+      const few = slow ? 2 : FIRST_FEW;
+      const pending = new Set(order.map((e) => e.id));
+      let over = false;
+      let begun = 0;
+      let restTimer: ReturnType<typeof setTimeout> | undefined;
+      const start = (ext: ExtMeta) => {
+        const t = performance.now();
         void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f)), perSource)
           .catch(() => null)
           .then((r) => {
             left--;
+            pending.delete(ext.id);
+            noteSource(ext.id, audio, performance.now() - t, r);
+            if (over) return;
+            if (!r) more(1); // nothing here: the next one right away
             if (r) {
               found.push(r);
               if (r.quality >= 1080 && r.smooth) return finish();
+              // Nobody still looking is known to do better.
+              if (r.smooth && [...pending].every((id) => (recordOf(id, audio)?.quality ?? 9999) <= r.quality)) return finish();
               // One that's too slow to watch leaves the others more time.
               if (r.smooth) timer ??= setTimeout(finish, BETTER_MS);
               else slowTimer ??= setTimeout(finish, BETTER_MS * 5);
             }
             if (!left || !alive()) finish();
           });
-      }
+      };
+      const more = (n: number) => {
+        while (n-- > 0 && begun < order.length) start(order[begun++]);
+      };
+      more(few);
+      const rest = () => {
+        if (over || begun >= order.length) return;
+        more(slow ? 2 : order.length);
+        restTimer = setTimeout(rest, REST_MS * 4);
+      };
+      restTimer = setTimeout(rest, slow ? REST_MS * 4 : REST_MS);
+      const stop = () => {
+        over = true;
+        clearTimeout(restTimer);
+      };
+      stopper = stop;
     });
   const all = videoSources(media);
   const keep = (e: ExtMeta) => !opt.skip?.includes(e.id);
@@ -203,7 +278,7 @@ export function setManualSource(mediaId: number, manual: boolean) {
 
 // What Auto last chose, so opening a title again doesn't ask every source again.
 const PICK_KEY = 'lumina.autoPick.v1';
-const PICK_MS = 12 * 3600_000;
+const PICK_MS = 48 * 3600_000;
 type Pick_ = { at: number; extId: string; quality: number };
 const picks = (): Record<string, Pick_> => {
   try {

@@ -7,7 +7,7 @@ import { IPlay, IStar } from '../components/icons';
 import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { cap } from '../lib/util';
-import { continueList, continueNow, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
+import { continueList, continueNow, findNext, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
 
@@ -54,9 +54,13 @@ export function Home() {
     let alive = true;
     // What this device already knows first (instant, offline too), then AniList's answer.
     setCont(continueNow(kind, current));
-    continueList(kind, current).then((c) => alive && setCont(c), () => {});
+    const fill = () => continueList(kind, current).then((c) => alive && setCont(c), () => {});
+    // Then the next season of what you finished, a moment later so it doesn't hold up the page.
+    const t = window.setTimeout(() => void findNext(kind).then((changed) => changed && fill(), () => {}), 1500);
+    void fill();
     return () => {
       alive = false;
+      clearTimeout(t);
     };
   }, [kind, current, history]);
 
@@ -88,7 +92,7 @@ export function Home() {
   const contRow = cont.length > 0 && (
     <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
       {cont.map((c) => (
-        <AnimeCard key={c.media.id} media={c.media} progress={c.progress} />
+        <AnimeCard key={c.media.id} media={c.media} progress={c.next ? undefined : c.progress} badge={c.next ? `Next: ${c.next}` : undefined} />
       ))}
     </Row>
   );
@@ -149,11 +153,18 @@ function Hero({ items }: { items: Media[] }) {
     const t = setInterval(() => setI((x) => (x + 1) % items.length), 9000);
     return () => clearInterval(t);
   }, [items.length]);
+  // Only the banner on screen and the next one are loaded, so the covers below don't wait for all of them.
+  const [reach, setReach] = useState(0);
+  useEffect(() => {
+    setReach((r) => Math.max(r, i));
+    const t = setTimeout(() => setReach((r) => Math.max(r, i + 1)), 4000);
+    return () => clearTimeout(t);
+  }, [i]);
   const m = items[i];
   return (
     <section className="hero" style={{ ['--accent' as any]: m.coverImage.color ?? '#8b7bff' }}>
       {items.map((it, j) => (
-        <img key={it.id} className={j === i ? 'on' : ''} src={it.bannerImage!} alt="" />
+        <img key={it.id} className={j === i ? 'on' : ''} src={j <= reach ? it.bannerImage! : undefined} alt="" />
       ))}
       <div className="hero-fade" />
       <div className="hero-panel glass strong">

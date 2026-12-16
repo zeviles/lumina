@@ -16,6 +16,8 @@ import { bestVariant, rewritePlaylist, srtToVtt } from './hls';
 import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
+// Room for covers and icons, so ones seen before show without the internet (Chromium's own limit is much lower).
+app.commandLine.appendSwitch('disk-cache-size', String(1024 * 1024 * 1024));
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'lumina-media',
@@ -2335,6 +2337,7 @@ function createWindow() {
   });
   const w = win;
   let flushed = false;
+  let waiting = false;
   w.on('close', (e) => {
     if (flushed || w.webContents.isDestroyed() || w.webContents.isCrashed()) return;
     e.preventDefault();
@@ -2344,17 +2347,28 @@ function createWindow() {
       w.hide();
       return;
     }
-    // Let device sync send the last changes first. A few seconds at most; the window is already gone.
+    // Let device sync leave the last changes on a relay first (a slow one can take a while); the window is already gone.
+    if (waiting) return;
+    waiting = true;
     w.hide();
     const go = () => {
       if (flushed) return;
       flushed = true;
       clearTimeout(timer);
       ipcMain.off('app:closing-done', go);
+      w.off('show', stay);
       if (!w.isDestroyed()) w.close();
       if (quitting) app.quit();
     };
-    const timer = setTimeout(go, 4000);
+    // Lumina was opened again meanwhile: it stays.
+    const stay = () => {
+      if (quitting) return;
+      waiting = false;
+      clearTimeout(timer);
+      ipcMain.off('app:closing-done', go);
+    };
+    w.once('show', stay);
+    const timer = setTimeout(go, quitting ? 4000 : 10_000);
     ipcMain.on('app:closing-done', go);
     w.webContents.send('app:closing');
   });

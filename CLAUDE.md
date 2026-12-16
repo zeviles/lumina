@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.0 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.1 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -21,8 +21,9 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 ## Sync
 - **Device sync** (Settings → Your devices, `src/lib/devices.ts` + `relay.ts`): a pairing code (both devices open) or a one-day invite (the other may be off) links devices. Messages go through public MQTT relays, sealed with the group key.
 - **Store and forward**: each device leaves its latest sealed snapshot (`…/s/<device>/<piece>`) and the member list (`…/r`) as retained MQTT messages. Not every public broker keeps them, so they go to all; `Relay.kept` re-sends them to brokers that connect late. Removed device ids stay in `gone`; never reuse one.
+- **Not every relay keeps messages** (measured: both EMQX names take a retained message and forget it; HiveMQ and test.mosquitto.org hold it). A snapshot or invite only counts as left once `Relay.isKept` got it back from a relay; until then it is retried every minute and at the next start. `SyncWorker.java` checks the same way.
 - **What syncs**: every setting except those in `DEVICE_SETTINGS` (`state.ts`: text size, sidebar, background file, AniList client ID, update source), plus Auto/Manual per title. A changed switch goes out at once as a small `{t:'set'}` message. The newest change wins (stamps in `state.ts`), undoing included. 18+ isn't switched on from outside on a device with a PIN the sender doesn't know.
-- **Background**: Android `SyncWorker.java` (WorkManager, 15 min, plus once on leaving the app) only carries sealed bytes. Desktop: `closeToTray`, and closing waits up to 4 s for the last send (`app:closing`).
+- **Background**: Android `SyncWorker.java` (WorkManager, 15 min, plus once on leaving the app) only carries sealed bytes. Desktop: `closeToTray`, and closing waits up to 10 s (window hidden) until a relay holds the last copy (`app:closing`).
 - **Relay list**: `relays.json` on GitHub `main` (raw.githubusercontent.com, jsDelivr as backup) lists the sync relays. Every copy re-reads it hourly, so a dead relay is replaced by editing that file, with no app release. `scripts/check-release.mjs --online` checks it.
 - **AniList** (Settings → Log in with AniList): watch and read progress live on AniList. Offline changes queue and send when back online. Use the same Client ID on each device.
 
@@ -38,9 +39,17 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 ## Watch parties (`src/lib/party.ts`)
 - People keep a `seat` and the join `order`. The leader leaving hands over to the next in order; a leader silent for 20 s is replaced by the next one that is provably online (its own relay messages come back). Every change of leader raises `epoch`; the higher epoch wins, so an old leader coming back becomes a guest. Only "End party" ends it.
 - Guests reconnect by themselves; their place is kept 3 minutes.
+- **Only a person's actions are sent** (`attachPartyPlayer` in `Player.tsx`): the player also seeks by itself (after loading, over gaps). Sent on, those threw the whole party back to 0:00 and made everyone load again.
+- **Catching up** (`partySync.ts`, pure and testable): jump only to what is already loaded, else play slightly faster; a jump that must load again is a last resort and waits longer each time. A guest that runs dry stays paused, only there, until a good stretch is loaded (`cushion` in `party.ts`).
+
+## Series, covers and search
+- **Seasons and watch order** (`story.ts`, loaded by `seasons.ts`): built from AniList's relations, never from "Season 2" in a name. Anything that shows a series uses `storyOf` / `nextInStory`.
+- **AniList allows about 30 requests a minute**: lists use `CARD_FIELDS`, saved answers show first and are refreshed after.
+- **Covers** go small to large (`images.ts`, `Cover.tsx`) and retry when the connection is back.
+- **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better.
 
 ## Playback
-- **5-second rule** (watchdog in `Player.tsx`): other mirrors are measured as the buffer runs low; a dead server is left in about a second once another is known to be fast, and at 5 s at the latest. If all are equally slow it is the connection: quality goes down instead. A second source is looked for while playing when this one has no spare mirror.
+- **5-second rule** (watchdog in `Player.tsx`): other mirrors are measured as the buffer runs low; a dead server is left in about a second once another is known to be fast, and at 5 s at the latest. If all are equally slow it is the connection: quality goes down instead, and a stream that still sends pieces gets up to 45 s. A second source is looked for while playing when this one has no spare mirror.
 - **Read-ahead**: desktop in `electron/main.ts`, Android in `SegAhead.java`.
 - **Trailers** (`src/lib/trailers.ts`): AniList's if it's still up, else Kitsu by AniList id, else a YouTube search scored by name, season, length and channel (fan-made trailers are common, so only known publishers count). YouTube refuses quick repeated searches: keep them queued, only from a title's page, with the pause after a refusal.
 - `src/lib/autoSource.ts` asks every installed source at once, checks that the video really plays and takes the best quality; Manual (`manualSource`) keeps the user's pick.

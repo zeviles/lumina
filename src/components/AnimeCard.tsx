@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { cleanDescription, formatLabel, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
+import { cleanDescription, formatLabel, fullMedia, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
 import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
@@ -33,8 +33,7 @@ function warmYouTube() {
 
 const trailersOn = () => getState().settings.trailerPreviews;
 
-/** Phones show cards about 110 px wide: AniList's "large" cover (230 px) is plenty there and a fraction of the
- * data of the full-size one, so lists scroll smoother and use less mobile data. */
+/** Phones show cards about 110 px wide (see coverSteps for the size that gets loaded). */
 const SMALL_SCREEN = typeof window !== 'undefined' && Math.min(window.screen?.width ?? 9999, window.innerWidth) < 600;
 
 export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; progress?: number; badge?: string; typeTag?: boolean }) {
@@ -98,7 +97,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       }}
     >
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        <Cover media={media} size={SMALL_SCREEN ? 'large' : 'extraLarge'} loading="lazy" decoding="async" draggable={false} />
+        <Cover media={media} wide={SMALL_SCREEN ? 112 : 175} loading="lazy" decoding="async" draggable={false} />
         <div className="card-shine" />
         {media.averageScore ? (
           <span className="chip score">
@@ -132,11 +131,23 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   );
 }
 
-function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | null; onOpen?: () => void }) {
+function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRect | null; onOpen?: () => void }) {
+  // Lists only carry what a card shows; the rest is fetched when the preview opens.
+  const [full, setFull] = useState<Media | null>(null);
+  useEffect(() => {
+    let alive = true;
+    setFull(null);
+    fullMedia(card).then((m) => alive && setFull(m), () => alive && setFull({ ...card, description: null }));
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [card.id]);
+  const media = full ?? card;
   const trailersOn = useAppState((s) => s.settings.trailerPreviews);
   const [showTrailer, setShowTrailer] = useState(false);
   const [loaded, setLoaded] = useState(false);
-  const yt = useTrailers(media, trailersOn, false)[0]?.id ?? null;
+  const yt = useTrailers(full, trailersOn, false)[0]?.id ?? null;
 
   useEffect(() => {
     if (!loaded) return;
@@ -164,7 +175,8 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
       onClick={(e) => e.stopPropagation()}
     >
       <div className="hp-media">
-        <img src={media.bannerImage ?? media.coverImage.extraLarge ?? ''} alt="" />
+        <img src={media.coverImage.large ?? media.coverImage.extraLarge ?? ''} alt="" />
+        {media.bannerImage && <img className="hp-banner" src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
         {trailersOn && yt && (
           <iframe
             key={yt}
@@ -203,7 +215,7 @@ function HoverPreview({ media, rect, onOpen }: { media: Media; rect: DOMRect | n
             {statusLabel(entry.status, isManga(media) ? 'manga' : 'anime')} · {entry.progress}/{unitCount(media) ?? '?'}
           </div>
         )}
-        <p className="hp-desc">{desc || 'No description available.'}</p>
+        <p className="hp-desc">{desc || (full ? 'No description available.' : ' ')}</p>
         <div className="hp-genres">
           {media.genres.slice(0, 4).map((g) => (
             <span key={g} className="pill">

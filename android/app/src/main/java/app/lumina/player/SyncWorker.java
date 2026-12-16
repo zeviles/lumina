@@ -136,11 +136,13 @@ public class SyncWorker extends Worker {
             for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch));
             long end = System.currentTimeMillis() + 30_000;
             boolean any = false;
+            boolean kept = false;
             Map<String, Set<String>> got = new LinkedHashMap<>();
             for (Link l : links) {
                 l.done.await(Math.max(0, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
                 l.stop();
                 any |= l.sent;
+                kept |= l.kept;
                 synchronized (l.got) {
                     for (Map.Entry<String, String> e : l.got.entrySet()) got.computeIfAbsent(e.getKey(), k -> new HashSet<>()).add(e.getValue());
                 }
@@ -150,7 +152,7 @@ public class SyncWorker extends Worker {
 
             synchronized (FILES) {
                 // Only if the app hasn't handed in something newer meanwhile.
-                if (due && sendText.equals(read(ctx, "send"))) write(ctx, "send", send.put("at", System.currentTimeMillis()).toString());
+                if (due && kept && sendText.equals(read(ctx, "send"))) write(ctx, "send", send.put("at", System.currentTimeMillis()).toString());
                 // Pieces in the order asked for: the first one tells the app which others belong to it.
                 JSONArray all = new JSONArray();
                 int size = 0;
@@ -165,7 +167,8 @@ public class SyncWorker extends Worker {
                 }
                 if (all.length() > 0 && file(ctx, "job").exists()) write(ctx, "got", all.toString());
             }
-            return Result.success();
+            // Some relays take a message and forget it: only one that gives it back counts.
+            return due && out.length() > 0 && !kept ? Result.retry() : Result.success();
         } catch (Exception e) {
             return Result.retry();
         }
@@ -176,6 +179,8 @@ public class SyncWorker extends Worker {
         final CountDownLatch done = new CountDownLatch(1);
         final Map<String, String> got = new LinkedHashMap<>();
         volatile boolean sent = false;
+        /** This relay gave our own last piece back, so it's there for the other devices. */
+        volatile boolean kept = false;
         private final JSONArray out;
         private final JSONArray fetch;
         private final WebSocket ws;
@@ -253,14 +258,29 @@ public class SyncWorker extends Worker {
                     }
                     s.send(packet(0x82, p.toByteArray()));
                 }
+                if (out.length() > 0) {
+                    ByteArrayOutputStream p = new ByteArrayOutputStream();
+                    p.write(0);
+                    p.write(2);
+                    str(p, out.optJSONObject(out.length() - 1).optString("topic"));
+                    p.write(0);
+                    s.send(packet(0x82, p.toByteArray()));
+                }
                 // Answered in order, so this ping's answer comes after everything above was read by the relay.
                 s.send(packet(0xc0, new byte[0]));
             } else if (type == 3 && body.length > 2) {
                 int tl = ((body[0] & 255) << 8) | (body[1] & 255);
                 int start = 2 + tl + (((head >> 1) & 3) != 0 ? 2 : 0);
                 if (start >= body.length) return;
+                String topic = new String(body, 2, tl, StandardCharsets.UTF_8);
+                String text = new String(body, start, body.length - start, StandardCharsets.UTF_8);
+                JSONObject mine = out.length() > 0 ? out.optJSONObject(out.length() - 1) : null;
+                if (mine != null && topic.equals(mine.optString("topic"))) {
+                    if ((head & 1) == 1 && text.equals(mine.optString("text"))) kept = true;
+                    return;
+                }
                 synchronized (got) {
-                    got.put(new String(body, 2, tl, StandardCharsets.UTF_8), new String(body, start, body.length - start, StandardCharsets.UTF_8));
+                    got.put(topic, text);
                 }
             } else if (type == 13) {
                 // Kept messages can trail the ping's answer a little.

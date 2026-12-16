@@ -10,13 +10,16 @@
 //   - each candidate is scored by how many of your seeds point at it (and how strongly), plus how well
 //     its genres match your taste; anything you've already seen or listed is left out.
 // Incognito activity never reaches History, so it never shapes this.
-import { fetchLibrary, gql, isManga, mediaByIds, MEDIA_FIELDS, titleOf, visible, type LibraryEntry, type Media } from './anilist';
-import { getState, type HistoryItem, type MediaKind } from '../state';
+import { fetchLibrary, gql, isManga, mediaByIds, CARD_FIELDS, titleOf, visible, type LibraryEntry, type Media } from './anilist';
+import { nextInStory, peekStory, storyOf } from './seasons';
+import { getState, watchedUpTo, type HistoryItem, type MediaKind } from '../state';
 
 export interface ContinueItem {
   media: Media;
   progress: number;
   at: number;
+  /** You finished what comes before it: "Season 3", "Movie"… */
+  next?: string;
 }
 
 const DAY = 86400_000;
@@ -98,7 +101,7 @@ function stubMedia(h: HistoryItem): Media {
  * saved last time). continueList then fills in anything missing from AniList.
  */
 export function continueNow(kind: MediaKind, current: LibraryEntry[]): ContinueItem[] {
-  return mergeContinue(kind, current, savedMedia(), true);
+  return withNext(kind, mergeContinue(kind, current, savedMedia(), true), keptNext(kind));
 }
 
 export async function continueList(kind: MediaKind, current: LibraryEntry[]): Promise<ContinueItem[]> {
@@ -111,7 +114,77 @@ export async function continueList(kind: MediaKind, current: LibraryEntry[]): Pr
   keepMedia([...fetched, ...current.map((e) => e.media)]);
   const all = { ...saved };
   for (const m of fetched) all[m.id] = m;
-  return mergeContinue(kind, current, all, true);
+  return withNext(kind, mergeContinue(kind, current, all, true), keptNext(kind));
+}
+
+// ── The next season ──
+// When you finish a season, what follows it in the story takes its place in the row, whatever it's called.
+interface NextUp {
+  id: number;
+  /** The entry you finished. */
+  after: number;
+  at: number;
+  label: string;
+}
+const NEXT_KEY = (kind: MediaKind) => `lumina.next.v1.${kind}`;
+function keptNext(kind: MediaKind): NextUp[] {
+  try {
+    return JSON.parse(localStorage.getItem(NEXT_KEY(kind)) ?? '[]');
+  } catch {
+    return [];
+  }
+}
+function withNext(kind: MediaKind, list: ContinueItem[], next: NextUp[]): ContinueItem[] {
+  if (!next.length) return list;
+  const saved = savedMedia();
+  const there = new Set([...list.map((c) => c.media.id), ...historyOf(kind).map((h) => h.mediaId)]);
+  const more = next.flatMap((n) => {
+    const media = saved[n.id];
+    if (!media || there.has(n.id) || !visible(media)) return [];
+    return [{ media, progress: 0, at: n.at, next: n.label }];
+  });
+  return [...list, ...more].sort((a, b) => b.at - a.at);
+}
+
+const NEXT_AGE = 180 * DAY;
+/** Looks up what follows the titles you finished lately. Resolves true when the row changes. */
+export async function findNext(kind: MediaKind): Promise<boolean> {
+  const s = getState();
+  const saved = savedMedia();
+  const now = Date.now();
+  const done = new Map<number, number>();
+  const skip = new Set<number>();
+  for (const h of historyOf(kind)) {
+    const m = saved[h.mediaId];
+    const total = m && (isManga(m) ? m.chapters : m.episodes);
+    const at = kind === 'anime' ? Math.max(watchedUpTo(s, h.mediaId), finishedHere(h) ? Math.floor(h.number) : 0) : Math.floor(h.number);
+    if (total && at >= total) done.set(h.mediaId, h.at);
+    skip.add(h.mediaId);
+  }
+  if (s.auth)
+    for (const e of await fetchLibrary(kind).catch(() => [] as LibraryEntry[])) {
+      if (e.status === 'COMPLETED') done.set(e.media.id, Math.max(done.get(e.media.id) ?? 0, (e.updatedAt ?? 0) * 1000));
+      if (e.status !== 'PLANNING') skip.add(e.media.id);
+    }
+  const recent = [...done].filter(([, at]) => now - at < NEXT_AGE).sort((a, b) => b[1] - a[1]).slice(0, 16);
+  const out: NextUp[] = [];
+  let asked = 0;
+  for (const [id, at] of recent) {
+    // A few new series per visit: the rest are known from before, or come next time.
+    const story = peekStory(id) ?? (asked++ < 5 ? await storyOf(id).catch(() => null) : null);
+    const next = story && nextInStory(story, id, (e) => s.settings.showAdult || !e.isAdult);
+    if (next && !skip.has(next.id) && !out.some((x) => x.id === next.id)) out.push({ id: next.id, after: id, at, label: next.label });
+  }
+  const missing = out.filter((n) => !saved[n.id]).map((n) => n.id);
+  if (missing.length) keepMedia(await mediaByIds({ ids: missing, kind, adult: 'all' }).catch(() => [] as Media[]));
+  const text = JSON.stringify(out);
+  if (text === JSON.stringify(keptNext(kind)) && !missing.length) return false;
+  try {
+    localStorage.setItem(NEXT_KEY(kind), text);
+  } catch {
+    /* only a cache */
+  }
+  return true;
 }
 
 /** The last episode/chapter of this History entry was seen to the end (from the saved position). */
@@ -263,7 +336,7 @@ export async function recommendFor(kind: MediaKind, fresh = false): Promise<Reco
   const q = `query { ${ids
     .map(
       (id, i) =>
-        `s${i}: Media(id: ${id}) { id genres recommendations(perPage: 14, sort: RATING_DESC) { nodes { rating mediaRecommendation { ${MEDIA_FIELDS} } } } }`,
+        `s${i}: Media(id: ${id}) { id genres recommendations(perPage: 14, sort: RATING_DESC) { nodes { rating mediaRecommendation { ${CARD_FIELDS} } } } }`,
     )
     .join('\n')} }`;
   type R = { id: number; genres: string[]; recommendations: { nodes: { rating: number; mediaRecommendation: Media | null }[] } } | null;
@@ -312,7 +385,7 @@ export async function recommendFor(kind: MediaKind, fresh = false): Promise<Reco
   if (topGenres.length) {
     const type = kind === 'manga' ? 'MANGA' : 'ANIME';
     const gq = `query ($isAdult: Boolean) { ${topGenres
-      .map((g, i) => `g${i}: Page(perPage: 30) { media(type: ${type}, genre: ${JSON.stringify(g)}, sort: [SCORE_DESC, POPULARITY_DESC], popularity_greater: 8000, isAdult: $isAdult) { ${MEDIA_FIELDS} } }`)
+      .map((g, i) => `g${i}: Page(perPage: 30) { media(type: ${type}, genre: ${JSON.stringify(g)}, sort: [SCORE_DESC, POPULARITY_DESC], popularity_greater: 8000, isAdult: $isAdult) { ${CARD_FIELDS} } }`)
       .join(' ')} }`;
     const gd = await gql<Record<string, { media: Media[] }>>(gq, { isAdult: getState().settings.showAdult ? null : false }).catch(() => ({}) as Record<string, { media: Media[] }>);
     const used = new Set(ranked.map((c) => c.m.id));

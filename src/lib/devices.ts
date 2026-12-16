@@ -907,7 +907,14 @@ export async function createInvite(): Promise<string> {
   const s = st();
   const exp = Date.now() + INVITE_MS;
   const sealed = await seal(await codeKey(token), { t: 'invite', exp, g: s.g, k: s.k, gone: s.gone, peers: { ...s.peers, [s.me]: { name: s.name, seen: Date.now() - ONLINE_MS } }, name: s.name });
-  if (!relay.keep(await inviteTopic(token), wrap({ f: s.me, x: sealed }))) throw new Error('The sync relay is unreachable right now. Try again in a moment.');
+  const topic = await inviteTopic(token);
+  const text = wrap({ f: s.me, x: sealed });
+  relay.keep(topic, text);
+  // It has to be there after this device is turned off.
+  if (!(await relay.isKept(topic, text, 15_000))) {
+    relay.clear(topic);
+    throw new Error('The relays that hold invites are unreachable right now. Try again in a moment.');
+  }
   save({ ...st(), invite: { token, exp } });
   await pushSnapshot(true);
   return token;
@@ -976,6 +983,8 @@ function saveSnap(p: Partial<SnapState>) {
 }
 /** Public relays may forget: an unchanged snapshot is left again after this long. */
 const SNAP_RENEW_MS = 6 * 3600_000;
+/** The last one wasn't kept by any relay: when to try again. */
+let snapRetry: number | undefined;
 let pushing: Promise<void> | null = null;
 let pushNext: Promise<void> | null = null;
 /** Leaves this device's latest library, progress and settings on the relays, sealed. Replaces its last one. */
@@ -1006,11 +1015,20 @@ async function pushOnce(force: boolean) {
   const out = Array.from({ length: n }, (_, i) => ({ topic: topics!.snap(s.me, i), text: wrap({ f: s.me, c: { id, n, i, d: sealed.slice(i * CHUNK, (i + 1) * CHUNK) } }) }));
   // Android finishes the job on its own if the screen locks before it's through.
   handToSystem(out);
-  if (!relay?.isUp()) return;
-  let ok = true;
-  for (const m of out) ok = relay.keep(m.topic, m.text) && ok;
-  for (let i = n; i < cur.n; i++) relay.clear(topics.snap(s.me, i));
-  if (!ok) return;
+  const r = relay;
+  if (!r) return;
+  // Relays that aren't connected yet get it as soon as they are.
+  for (const m of out) r.keep(m.topic, m.text);
+  for (let i = n; i < cur.n; i++) r.clear(topics.snap(s.me, i));
+  // Until a relay is known to hold it, it doesn't count as left: the next start (or a minute from now) tries again.
+  saveSnap({ sig: '', n: Math.max(n, cur.n) });
+  const last = out[out.length - 1];
+  clearTimeout(snapRetry);
+  if (!(await r.isKept(last.topic, last.text))) {
+    if (relay === r) snapRetry = window.setTimeout(() => void pushSnapshot(), 60_000);
+    return;
+  }
+  if (st().g !== s.g || relay !== r) return;
   saveSnap({ sig, at, n });
   emit();
 }
@@ -1296,6 +1314,7 @@ function stop(keepRelay = false) {
   clearTimeout(soon);
   clearTimeout(switchSoon);
   clearTimeout(snapTimer);
+  clearTimeout(snapRetry);
   snapDue = 0;
   if (keepRelay) relay?.unlistenAll();
   else relay?.close();
@@ -1347,7 +1366,8 @@ export function startDevices(): () => void {
   // Desktop: the window waits a moment for this before it closes.
   const offClosing = beforeClose(async () => {
     if (!gKey || !Object.keys(st().peers).length) return;
-    await relay?.whenReady(2500, 4);
+    await relay?.whenReady(1500);
+    // The copy for devices that are off is what matters: this waits until a relay is known to hold it.
     await Promise.all([tickNow(), pushSnapshot()]);
     await new Promise((r) => setTimeout(r, 200));
   });

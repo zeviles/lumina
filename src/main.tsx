@@ -3,8 +3,10 @@ import { App } from './App';
 import { initState } from './state';
 import './styles.css';
 import { startDiagnostics } from './lib/diagnostics';
+import { startImageRetry } from './lib/images';
 
 startDiagnostics();
+startImageRetry();
 
 async function boot() {
   // Electron's preload defines window.lumina; on Android we install the native bridge.

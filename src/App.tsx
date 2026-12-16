@@ -205,6 +205,7 @@ function useBackgroundJobs() {
     // The relay list on GitHub (device sync and parties): read now, then hourly and when back in front.
     startRelayList();
     warmExtensions();
+    const discover = setTimeout(() => void pages.search().then((m) => m.warmDiscover(), () => {}), 3500);
     const offParty = beforeClose(partyClosing);
     // Lumina closed in the middle of a watch party (a crash, the phone clearing memory): offer the way back.
     const back = lastParty();
@@ -220,6 +221,7 @@ function useBackgroundJobs() {
       window.removeEventListener('online', flush);
       clearInterval(syncTimer);
       clearTimeout(indexFirst);
+      clearTimeout(discover);
       clearInterval(indexTimer);
       clearInterval(extTimer);
       clearTimeout(first);

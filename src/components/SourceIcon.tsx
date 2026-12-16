@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { idbGet, idbSet } from '../lib/idb';
+import { slowLine } from '../lib/images';
 import type { ExtMeta } from '../types';
 import { cx } from '../lib/util';
 
@@ -96,22 +98,108 @@ export function repoIconCandidates(url: string, icon?: string): string[] {
  * An extension's or repository's own icon. It tries each candidate image in turn and ends on a
  * coloured monogram, so a missing or blocked icon never shows as a broken image.
  */
-/** Which candidate worked (or that none did) per icon, so lists don't try the broken ones again on every visit. */
-const found = new Map<string, number>();
+/** Which picture worked per icon, kept on the device so the broken ones aren't tried again on every start. */
+const FOUND_KEY = 'lumina.icons.v1';
+let found: Record<string, string> = {};
+try {
+  found = JSON.parse(localStorage.getItem(FOUND_KEY) || '{}');
+} catch {
+  found = {};
+}
+let saveTimer = 0;
+function remember(key: string, url: string) {
+  if (found[key] === url) return;
+  delete found[key];
+  found[key] = url;
+  const keys = Object.keys(found);
+  for (const k of keys.slice(0, Math.max(0, keys.length - 500))) delete found[k];
+  clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    try {
+      localStorage.setItem(FOUND_KEY, JSON.stringify(found));
+    } catch {
+      /* only a cache */
+    }
+  }, 800);
+}
+/** Icons none of whose pictures worked, for this session. Not kept: it may have been the connection. */
+const none = new Set<string>();
 const ICON_SERVICE = /icons\.duckduckgo\.com|google\.com\/s2\/favicons/;
+/** A site that doesn't answer is left for the next picture after this long. */
+const PATIENCE_MS = 9000;
+
+// The picture itself is kept too, so icons show at once, and without a connection.
+const kept = new Map<string, string>();
+async function keepPicture(url: string) {
+  if (kept.has(url) || !/^https:/.test(url) || slowLine()) return;
+  kept.set(url, '');
+  try {
+    const r = await fetch(url, { referrerPolicy: 'no-referrer' });
+    const b = r.ok ? await r.blob() : null;
+    if (!b || !b.type.startsWith('image/') || b.size > 80_000) return;
+    const data = await new Promise<string>((res, rej) => {
+      const f = new FileReader();
+      f.onload = () => res(String(f.result));
+      f.onerror = rej;
+      f.readAsDataURL(b);
+    });
+    await idbSet(`icon:${url}`, { at: Date.now(), data });
+  } catch {
+    /* the site doesn't let its picture be read: the browser's own cache has it */
+  }
+}
 
 export function SourceIcon({ name, candidates, size = 42, className }: { name: string; candidates: string[]; size?: number; className?: string }) {
   const key = candidates.join('|');
-  const [i, setI] = useState(() => found.get(key) ?? 0);
+  const first = () => Math.max(0, none.has(key) ? candidates.length : candidates.indexOf(found[key]));
+  const [i, setI] = useState(first);
   const [loaded, setLoaded] = useState(false);
+  const [round, setRound] = useState(0);
   useEffect(() => {
-    setI(found.get(key) ?? 0);
+    setI(first());
     setLoaded(false);
-  }, [key]);
+    // Back online: an icon that had nothing to show gets another chance.
+    const again = () => {
+      none.delete(key);
+      setRound((r) => r + 1);
+    };
+    window.addEventListener('online', again);
+    return () => window.removeEventListener('online', again);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, round]);
+  const url = candidates[i];
+  const [saved, setSaved] = useState<{ url: string; data: string } | null>(null);
   useEffect(() => {
-    if (i >= candidates.length) found.set(key, i);
-  }, [i, key, candidates.length]);
-  const src = candidates[i];
+    if (!url) {
+      if (candidates.length && navigator.onLine !== false) none.add(key);
+      return;
+    }
+    let alive = true;
+    const data = kept.get(url);
+    if (data) setSaved({ url, data });
+    else
+      void idbGet<{ data: string }>(`icon:${url}`).then((d) => {
+        if (!d?.data) return;
+        kept.set(url, d.data);
+        if (alive) setSaved({ url, data: d.data });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [url, key, candidates.length]);
+  const src = url && saved?.url === url ? saved.data : url;
+  const box = useRef<HTMLImageElement>(null);
+  const next = () => navigator.onLine !== false && setI((x) => (x === i ? x + 1 : x));
+  useEffect(() => {
+    if (loaded || !src || i >= candidates.length - 1 || found[key] === url) return;
+    const t = setTimeout(() => {
+      // Only one that has been asked for: an icon further down the page hasn't started (lazy loading).
+      const el = box.current;
+      if (el && !el.complete && el.getBoundingClientRect().top < window.innerHeight + 600) next();
+    }, slowLine() ? PATIENCE_MS * 2 : PATIENCE_MS);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src, loaded, i, key]);
   const hue = hueOf(name);
   return (
     <div
@@ -122,8 +210,10 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
       <span className="src-mono" aria-hidden>{initials(name)}</span>
       {src && (
         <img
-          key={src}
+          key={`${url}|${round}`}
+          ref={box}
           src={src}
+          data-noretry={i < candidates.length - 1 ? '' : undefined}
           alt=""
           loading="lazy"
           decoding="async"
@@ -132,13 +222,14 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
             // Tiny or blank favicons (1×1 trackers, empty placeholders) look worse than the monogram.
             // Icon services answer unknown sites with a small generic globe.
             const w = ev.currentTarget.naturalWidth || 0;
-            if (w < 8 || (ICON_SERVICE.test(src) && w < 24)) setI((x) => x + 1);
+            if (w < 8 || (ICON_SERVICE.test(url) && w < 24)) next();
             else {
-              found.set(key, i);
+              remember(key, url);
               setLoaded(true);
+              void keepPicture(url);
             }
           }}
-          onError={() => setI((x) => x + 1)}
+          onError={next}
         />
       )}
     </div>
