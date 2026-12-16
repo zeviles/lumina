@@ -74,6 +74,10 @@ contextBridge.exposeInMainWorld('lumina', {
     },
     cancel: () => ipcRenderer.send('cf:cancel'),
   },
+  checks: {
+    watching: (on: boolean) => ipcRenderer.send('cf:watching', on),
+    allow: () => ipcRenderer.send('cf:allow'),
+  },
   openExternal: (url: string) => invoke('shell:open', url),
   /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */
   coverApi: (url: string) => invoke('covers:get', url),

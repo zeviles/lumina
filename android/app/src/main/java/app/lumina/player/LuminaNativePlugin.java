@@ -122,11 +122,20 @@ public class LuminaNativePlugin extends Plugin {
             boolean ok = app.lumina.apkhost.CfSolver.INSTANCE.solve(getContext(), url, userAgent, new HashMap<>(), call.getString("old", null));
             JSObject r = new JSObject();
             r.put("ok", ok);
+            r.put("later", !ok && app.lumina.apkhost.CfSolver.INSTANCE.wantsTap(url));
             r.put("userAgent", userAgent);
             String c = CookieManager.getInstance().getCookie(url);
             r.put("cookie", c == null ? "" : c);
             call.resolve(r);
         });
+    }
+
+    /** Whether a check may be shown: while watching or reading, or for a minute after Retry. */
+    @PluginMethod
+    public void cfMayShow(PluginCall call) {
+        if (call.hasOption("watching")) app.lumina.apkhost.CfSolver.INSTANCE.setWatching(Boolean.TRUE.equals(call.getBoolean("watching", false)));
+        else app.lumina.apkhost.CfSolver.INSTANCE.setAllowUntil(System.currentTimeMillis() + 60_000L);
+        call.resolve();
     }
 
     @PluginMethod

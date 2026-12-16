@@ -71,6 +71,8 @@ declare global {
       takeOpen?(): Promise<string>;
       /** Android: send a stream to another app (a cast app or another player), with its headers. */
       castVideo?(url: string, headers: Record<string, string> | undefined, title: string, hls: boolean): Promise<void>;
+      /** Whether a site's check may be shown: while a video or chapter is open (watching), or for a minute after Retry (allow). */
+      checks?: { watching(on: boolean): void; allow(): void };
       /** Desktop: a site's Cloudflare check, shown inside Lumina when it wants a click. */
       cf?: {
         on(cb: (ev: { type: 'show' | 'frame' | 'close'; host?: string; jpeg?: string; width?: number; height?: number }) => void): () => void;

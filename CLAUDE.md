@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (0.9.9 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (0.9.10 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -38,10 +38,10 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.
 - **Audio lock**: `src/lib/audio.ts` labels streams. When Dub is selected nothing may fall back to Sub on its own (or the other way round); the player says there is no Dub and offers the switch.
 - Extensions marked 18+ by their repository can be ordinary sites (AnimeKai): don't treat `nsfw` as "adult only".
-- Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick.
+- Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick. The panel may only show while the player or reader is open, or for a minute after Retry (`setWatching` / `allowChecks` in `extensions.ts`); searches skip such a site. Keep Electron current: an outdated engine is the likely reason ticks were refused in 0.9.9 (Electron 33).
 
 ## Testing the desktop app
-- `LUMINA_USER_DATA=<folder>` with `npx electron . --remote-debugging-port=<port>` runs a separate copy with its own data next to an installed Lumina. Never test on the real profile: it is logged in to AniList.
+- Only an unpackaged run reads `LUMINA_USER_DATA`: a packaged build (`release/win-unpacked`) always opens the real profile. `LUMINA_USER_DATA=<folder>` with `npx electron . --remote-debugging-port=<port>` runs a separate copy with its own data next to an installed Lumina. Never test on the real profile: it is logged in to AniList.
 
 ## Conventions
 - Pre-release checks: `npm run lint` and `npm run build` must pass (`tsc --noEmit`, `vite build`, bundle the main process).

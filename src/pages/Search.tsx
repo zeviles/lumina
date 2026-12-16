@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
 import { ADULT_GENRES, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
-import { smartBrowse } from '../lib/smartSearch';
+import { rankByTitle, smartBrowse } from '../lib/smartSearch';
 import { searchSourcePage, usableExtensions } from '../lib/extensions';
 import { navigate } from '../nav';
 import type { ExtSearchItem } from '../types';
@@ -103,6 +103,11 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       sort: q.trim() ? 'SEARCH_MATCH' : sort,
       adult,
       page: p,
+    }, (r) => {
+      // AniList's answer, shown at once while the other catalogues are still looking.
+      if (id !== reqId.current || p !== 1) return;
+      setResults(r.media);
+      setExtras([]);
     })
       .then((r) => {
         if (id !== reqId.current) return;
@@ -121,7 +126,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
 
   const filterKey = JSON.stringify([genres, notGenres, format, season, year, status, minScore, notOnList && loggedIn]);
   useEffect(() => {
-    const t = setTimeout(() => run(1), q ? 450 : 0);
+    const t = setTimeout(() => run(1), q ? 280 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [q, filterKey, sort, adult, showAdult, kind, country]);
@@ -482,7 +487,7 @@ function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
     setFound(Object.fromEntries(sources.map((s) => [s.id, null])));
     for (const s of sources) {
       searchSourcePage(s.id, settled, 1).then(
-        (r) => alive && setFound((f) => ({ ...f, [s.id]: r.items.filter((i) => showAdult || !i.nsfw) })),
+        (r) => alive && setFound((f) => ({ ...f, [s.id]: rankByTitle(settled, r.items.filter((i) => showAdult || !i.nsfw)) })),
         () => alive && setFound((f) => ({ ...f, [s.id]: [] })),
       );
     }

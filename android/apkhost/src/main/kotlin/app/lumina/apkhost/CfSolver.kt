@@ -33,6 +33,18 @@ object CfSolver {
     /** The activity on screen (set by Lumina's plugin): checks that want a click show over it. */
     @Volatile var activity: WeakReference<Activity>? = null
 
+    /** A video or chapter is open, or Retry was just pressed on a source: only then may a check be shown. */
+    @Volatile var watching = false
+    @Volatile var allowUntil = 0L
+    private fun mayShow() = watching || System.currentTimeMillis() < allowUntil
+    /** Hosts whose check wants a tap, found while nothing was being watched: skipped at once for a while. */
+    private val wantsTap = ConcurrentHashMap<String, Long>()
+    private const val LATER_MS = 600_000L
+    fun wantsTap(url: String): Boolean {
+        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return false
+        return System.currentTimeMillis() - (wantsTap[host] ?: return false) < LATER_MS
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val locks = ConcurrentHashMap<String, Any>()
     private const val QUIET_MS = 7_000L
@@ -63,6 +75,7 @@ object CfSolver {
         synchronized(locks.getOrPut(host) { Any() }) {
             val now = clearance(url)
             if (now != null && now != old) return true
+            if (wantsTap(url) && !mayShow()) return false
             // The pass that just failed: drop it, so only a fresh one counts.
             if (now != null) forget(host)
             return run(context, url, host, userAgent, headers)
@@ -124,6 +137,12 @@ object CfSolver {
                     }
                     // Still on the check after a few seconds: it wants you. Show it inside Lumina.
                     if (dialog == null && waited > QUIET_MS) {
+                        // Searches and lists never put a check in front of you.
+                        wantsTap[host] = System.currentTimeMillis()
+                        if (!mayShow()) {
+                            done.countDown()
+                            return
+                        }
                         val a = activity?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
                         if (a == null || wv.context !is Activity) {
                             done.countDown()
@@ -138,6 +157,7 @@ object CfSolver {
         }
         done.await(QUIET_MS + CLICK_MS, TimeUnit.MILLISECONDS)
         done.countDown()
+        if (passed) wantsTap.remove(host)
         main.post {
             runCatching { dialog?.setOnDismissListener(null); dialog?.dismiss() }
             webView?.run {

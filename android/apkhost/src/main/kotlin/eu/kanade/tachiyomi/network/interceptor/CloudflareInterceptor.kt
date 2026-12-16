@@ -36,6 +36,7 @@ class CloudflareInterceptor(
         val headers = request.headers.toMultimap().mapValues { it.value.joinToString(",") }
         val ua = request.header("User-Agent") ?: defaultUserAgentProvider()
         if (!CfSolver.solve(context, url, ua, headers, old)) {
+            if (CfSolver.wantsTap(url)) throw IOException("${request.url.host} needs a quick check first.")
             throw IOException("${request.url.host}'s Cloudflare check wasn't passed. Try again, and tick the box if it asks.")
         }
         return chain.proceed(request)

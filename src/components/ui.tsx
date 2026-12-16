@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { getState, updateSettings, useAppState } from '../state';
 import type { Audio } from '../types';
 import type { MangaLang } from '../state';
+import { allowChecks, NEEDS_CHECK } from '../lib/extensions';
 import { cx } from '../lib/util';
 
 export function Segmented<T extends string>({
@@ -153,8 +154,14 @@ export function ErrorBox({ error, onRetry }: { error: string; onRetry?: () => vo
     <div className="error-box glass">
       <span>{error}</span>
       {onRetry && (
-        <button className="btn sm" onClick={onRetry}>
-          Retry
+        <button
+          className="btn sm"
+          onClick={() => {
+            if (NEEDS_CHECK.test(error)) allowChecks();
+            onRetry();
+          }}
+        >
+          {NEEDS_CHECK.test(error) ? 'Do the check' : 'Retry'}
         </button>
       )}
     </div>

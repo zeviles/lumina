@@ -250,6 +250,8 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
 // Every title any list or search returned, so its page can show the title, cover, score and your list status
 // the moment it's opened, while the rest (related titles, recommendations) loads.
 const previews = new Map<number, Media>();
+/** Every title seen since Lumina started (Home, Discover, your lists…), for instant search matches. */
+export const seenMedia = (): Media[] => [...previews.values()];
 function remember(data: unknown, depth = 0) {
   if (!data || typeof data !== 'object' || depth > 8) return;
   if (Array.isArray(data)) {
@@ -444,18 +446,23 @@ export async function browse(o: BrowseOptions) {
   return data.Page;
 }
 
-/** browse() for the query as typed plus a second spelling of it, in one request (AniList limits requests per minute). */
-export async function browseWithAlt(o: BrowseOptions, alt: string) {
+/**
+ * browse() for the query as typed, a second spelling of it (optional) and titles known by id, in one request
+ * (AniList limits requests per minute).
+ */
+export async function browseWithAlt(o: BrowseOptions, alt: string, ids: number[] = []) {
   const type = kindToType(o.kind ?? 'anime');
   const args = `type: ${type}, genre: $genre, format: $format, season: $season, seasonYear: $seasonYear, status: $status, sort: [SEARCH_MATCH], isAdult: $isAdult, countryOfOrigin: $country, ${EXTRA_ARGS}`;
-  const q = `query ($search: String, $alt: String, $genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
+  const q = `query ($search: String, ${alt ? '$alt: String, ' : ''}${ids.length ? '$ids: [Int], ' : ''}$genre: String, $format: MediaFormat, $season: MediaSeason, $seasonYear: Int, $status: MediaStatus, $isAdult: Boolean, $country: CountryCode, ${EXTRA_DEFS}) {
     main: Page(page: 1, perPage: 30) { pageInfo { hasNextPage } media(search: $search, ${args}) { ${MEDIA_FIELDS} } }
-    alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }
+    ${alt ? `alt: Page(page: 1, perPage: 20) { media(search: $alt, ${args}) { ${MEDIA_FIELDS} } }` : ''}
+    ${ids.length ? `known: Page(page: 1, perPage: 20) { media(id_in: $ids, ${args}) { ${MEDIA_FIELDS} } }` : ''}
   }`;
-  const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt: { media: Media[] } }>(q, {
+  const data = await gql<{ main: { pageInfo: { hasNextPage: boolean }; media: Media[] }; alt?: { media: Media[] }; known?: { media: Media[] } }>(q, {
     ...extraVars(o),
     search: o.search || null,
-    alt,
+    ...(alt ? { alt } : {}),
+    ...(ids.length ? { ids } : {}),
     country: o.country || null,
     genre: o.genre || null,
     format: o.format || null,
@@ -463,8 +470,9 @@ export async function browseWithAlt(o: BrowseOptions, alt: string) {
     seasonYear: o.seasonYear || null,
     status: o.status || null,
     isAdult: adultFilter(o.adult),
-  });
-  return { main: data.main, alt: data.alt.media };
+    // You're waiting for this one: ahead of the rows and lists loading behind it.
+  }, { priority: true });
+  return { main: data.main, alt: data.alt?.media ?? [], known: data.known?.media ?? [] };
 }
 
 export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaDetail) => void) {

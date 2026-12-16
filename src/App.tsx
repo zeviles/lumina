@@ -1,5 +1,5 @@
 import { useProfilePic } from './lib/profile';
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
 import { accentIsLight, ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
@@ -65,7 +65,7 @@ const Player = lazy(() => loadPlayer().then((m) => ({ default: m.Player })));
 const Reader = lazy(() => loadReader().then((m) => ({ default: m.Reader })));
 setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
 import { KindToggle, Spinner } from './components/ui';
-import { warmExtensions } from './lib/extensions';
+import { setWatching, warmExtensions } from './lib/extensions';
 import { retryFailed } from './lib/downloads';
 import { startCloudSync } from './lib/cloudSync';
 import { startDevices } from './lib/devices';
@@ -229,6 +229,9 @@ export function App() {
   const canBack = useCanGoBack();
   const player = usePlayer();
   const reader = useReader();
+  // A site's Cloudflare check may only be shown while something is open to watch or read (set before it loads).
+  const watchingNow = !!player || !!reader;
+  useLayoutEffect(() => setWatching(watchingNow), [watchingNow]);
   const auth = useAppState((s) => s.auth);
   const pic = useProfilePic();
   const showAdult = useAppState((s) => s.settings.showAdult);

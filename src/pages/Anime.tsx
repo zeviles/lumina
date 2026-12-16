@@ -20,7 +20,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { seasonsOf, type Season } from '../lib/seasons';
 import { toast } from '../lib/toast';
@@ -1103,7 +1103,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         )}
         {!mapping && autoState === 'failed' && autoError && (
           <button className="btn sm glass" onClick={() => (clearSourceDown(extId), setAutoRetry((x) => x + 1))}>
-            <IRefresh size={14} /> Retry
+            <IRefresh size={14} /> {NEEDS_CHECK.test(autoError) ? 'Do the check' : 'Retry'}
           </button>
         )}
         <button className="btn sm glass" onClick={() => setMatcher(true)}>

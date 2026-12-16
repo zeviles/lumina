@@ -66,7 +66,7 @@ let outcomes: Record<string, boolean[]> = (() => {
   }
 })();
 const healthListeners = new Set<() => void>();
-const NOT_AN_OUTAGE = /has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required/i;
+const NOT_AN_OUTAGE = /has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required|needs a quick check first/i;
 function recordOutcome(id: string, ok: boolean) {
   const prev = outcomes[id] ?? [];
   // Avoid re-rendering on every successful call of a healthy source.
@@ -93,6 +93,29 @@ export const useExtHealth = (id: string) =>
     () => healthOf(id),
   );
 
+// ───────────── Cloudflare checks ─────────────
+/** A site's check that wants a click is only shown while you watch or read, or right after Retry. Never in searches. */
+export const NEEDS_CHECK = /needs a quick check first/i;
+export const allowChecks = () => window.lumina.checks?.allow();
+let watching = false;
+let quiet = 0;
+const tellChecks = () => window.lumina.checks?.watching(watching && !quiet);
+export function setWatching(on: boolean) {
+  watching = on;
+  tellChecks();
+}
+/** Runs a search over many sources: none of them may put a check in front of you meanwhile. */
+export async function withoutChecks<T>(run: () => Promise<T>): Promise<T> {
+  quiet++;
+  tellChecks();
+  try {
+    return await run();
+  } finally {
+    quiet--;
+    tellChecks();
+  }
+}
+
 // ───────────── Calls ─────────────
 export async function callExt<T>(id: string, method: string, args: unknown[], audio?: Audio): Promise<T> {
   const tracked = !method.startsWith('__');
@@ -101,7 +124,8 @@ export async function callExt<T>(id: string, method: string, args: unknown[], au
     if (tracked) recordOutcome(id, true);
     return r;
   } catch (e: any) {
-    const msg = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+    const raw = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+    const msg = /[\w.-]+ needs a quick check first.*/i.exec(raw)?.[0] ?? raw;
     logError(id, method, args, msg);
     // Being offline, a feature the source doesn't have, or a setting you haven't filled in isn't an outage.
     if (tracked && navigator.onLine !== false && !NOT_AN_OUTAGE.test(msg)) recordOutcome(id, false);
@@ -133,6 +157,7 @@ export function sourceDown(id: string): string | null {
 }
 /** Forget that a source was down (the user pressed Retry). */
 export function clearSourceDown(id: string) {
+  allowChecks();
   downUntil.delete(id);
   dropShared(id);
   for (const k of [...searchPageCache.keys()]) if (k.startsWith(id + '\u0000')) searchPageCache.delete(k);

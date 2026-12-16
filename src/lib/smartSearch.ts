@@ -6,7 +6,7 @@
 //   2. AniList with the query cleaned up (nicknames expanded, "manga", "season 4", "dub"… dropped),
 //   3. Kitsu, whose search is typo-tolerant, mapped back to AniList (and MyAnimeList) ids.
 // Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
-import { adultFilter, browse, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
+import { adultFilter, browse, seenMedia, clearAniCache, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
 import { refreshTitleIndex, titleIndex } from './titleIndex';
 import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, shikimoriSearch, type CatalogTitle } from './catalogs';
 
@@ -224,8 +224,14 @@ export function localMatches(q: string, kind: 'anime' | 'manga', adult: BrowseOp
   return out.sort((a, b) => b.score - a.score || b.start - a.start).slice(0, 8);
 }
 
-export async function smartBrowse(o: BrowseOptions): Promise<Page> {
-  void refreshTitleIndex(); // no-op unless the index is a few hours old
+/** The query names a season, part, film or number itself, so a sequel may well be what's meant. */
+const ASKS_SEQUEL = /\b(season|part|cour|movie|film|ova|final|s\d+|\d+(st|nd|rd|th)?|ii|iii|iv)\b/;
+
+/**
+ * The search. AniList's answer is handed to `onPartial` as soon as it is there (about half a second); the other
+ * catalogues then add what it missed, and the promise resolves with the complete list.
+ */
+export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => void): Promise<Page> {
   const q = (o.search ?? '').trim();
   if (!q || (o.page ?? 1) > 1) return browse(o);
   const kind = o.kind === 'manga' ? 'manga' : 'anime';
@@ -267,28 +273,61 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   const broad: Promise<Media[]> = filtered
     ? Promise.all([1, 2].map((page) => withTimeout(browse({ ...plain, page }).then((r) => r.media), 6000, [] as Media[]))).then((p) => p.flat())
     : Promise.resolve([]);
-  const [first, kitsu, mal, mdx, shiki, wide] = await Promise.all([
-    (cleaned ? browseWithAlt(o, cleaned) : browse(o).then((main) => ({ main, alt: [] as Media[] }))).catch((e) => e as Error),
-    withTimeout(kitsuIds(kq, kind), 4000, { al: [] as number[], mal: [] as number[] }),
-    // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read; Shikimori,
-    // whose typo-tolerant search knows fan shorthand). A slow one is left behind rather than waited for.
-    withTimeout(jikanSearch(kq, kind, allowAdult), 4000, NO_HITS),
-    kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 3500, NO_HITS) : Promise.resolve(NO_HITS),
-    withTimeout(shikimoriSearch(kq, kind, allowAdult), 3500, NO_HITS),
-    broad,
-  ]);
-  const rawList = first instanceof Error ? [] : first.main.media;
-  const clean = first instanceof Error ? [] : first.alt;
-  const have = new Set([...rawList, ...clean].map((m) => m.id));
-  const haveMal = new Set([...rawList, ...clean].map((m) => m.idMal).filter(Boolean));
+  // New and upcoming titles known on this device are asked for in the same request, not in a second one afterwards.
   const local = localMatches(cleaned || q, kind, o.adult);
   if (cleaned) for (const l of localMatches(q, kind, o.adult)) if (!local.some((x) => x.id === l.id)) local.push(l);
+  const localScore = new Map(local.map((l) => [l.id, l.score]));
+  const main = browseWithAlt(o, cleaned, local.map((l) => l.id)).catch((e) => e as Error);
+  const none = { al: [] as number[], mal: [] as number[] };
+  // After the search, not before it (no-op unless the index is old).
+  void main.then(() => refreshTitleIndex());
+  let answered = false;
+  if (onPartial) {
+    // Titles Lumina has already seen show at once, before anything is asked.
+    const type = kind === 'manga' ? 'MANGA' : 'ANIME';
+    const seen = seenMedia()
+      .filter((m) => m.type === type && passes(m))
+      .map((m) => ({ m, s: Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) }))
+      .filter((x) => x.s >= 0.7)
+      .sort((a, b) => b.s - a.s || (b.m.popularity ?? 0) - (a.m.popularity ?? 0));
+    if (seen.length) queueMicrotask(() => !answered && onPartial({ media: seen.slice(0, 20).map((x) => x.m), pageInfo: { hasNextPage: false } }));
+    void main.then((r) => {
+      answered = true;
+      if (!(r instanceof Error) && r.main.media.length + r.alt.length + r.known.length) onPartial(finish(r, none, NO_HITS, NO_HITS, NO_HITS, [], []));
+    });
+  }
+  const [first, kitsu, mal, mdx, shiki, wide] = await Promise.all([
+    main,
+    withTimeout(kitsuIds(kq, kind), 2500, { al: [] as number[], mal: [] as number[] }),
+    // More catalogues, for niche titles and other names (MyAnimeList; MangaDex for things to read; Shikimori,
+    // whose typo-tolerant search knows fan shorthand). A slow one is left behind rather than waited for.
+    withTimeout(jikanSearch(kq, kind, allowAdult), 2500, NO_HITS),
+    kind === 'manga' ? withTimeout(mangadexSearch(kq, allowAdult), 2500, NO_HITS) : Promise.resolve(NO_HITS),
+    withTimeout(shikimoriSearch(kq, kind, allowAdult), 2500, NO_HITS),
+    broad,
+  ]);
+  const got = first instanceof Error ? [] : [...first.main.media, ...first.alt, ...first.known];
+  const have = new Set(got.map((m) => m.id));
+  const haveMal = new Set(got.map((m) => m.idMal).filter(Boolean));
   const needAl = [...new Set([...kitsu.al, ...mdx.al.slice(0, 8), ...local.map((l) => l.id)])].filter((id) => !have.has(id));
   const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8), ...shiki.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
   const fromKitsu =
-    !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), 6000, [] as Media[]) : [];
-  if (first instanceof Error && !fromKitsu.length) throw first;
-  const localScore = new Map(local.map((l) => [l.id, l.score]));
+    !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), got.length ? 4000 : 15_000, [] as Media[]) : [];
+  if (first instanceof Error) throw first;
+  return finish(first, kitsu, mal, mdx, shiki, wide, fromKitsu);
+
+  /** Merges and ranks whatever has answered so far. */
+  function finish(
+    first: Awaited<ReturnType<typeof browseWithAlt>>,
+    kitsu: { al: number[]; mal: number[] },
+    mal: typeof NO_HITS,
+    mdx: typeof NO_HITS,
+    shiki: typeof NO_HITS,
+    wide: Media[],
+    fromKitsu: Media[],
+  ): Page {
+  const rawList = first.main.media;
+  const clean = first.alt;
 
   const kRank = (m: Media) => {
     const i = kitsu.al.indexOf(m.id);
@@ -308,7 +347,7 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
   rawList.forEach((m, i) => add(m, 0.6 * (1 - i / 30), i < 8));
   clean.forEach((m, i) => add(m, 0.4 * (1 - i / 20), i < 3));
   wide.filter(passes).forEach((m, i) => !media.has(m.id) && add(m, 0.5 * Math.max(0, 1 - i / 30), false));
-  fromKitsu.forEach((m) => add(m, 0.6 * Math.max(0, 1 - kRank(m) / 10), (localScore.get(m.id) ?? 0) >= 0.6));
+  [...first.known, ...fromKitsu].forEach((m) => !media.has(m.id) && add(m, 0.6 * Math.max(0, 1 - kRank(m) / 10), (localScore.get(m.id) ?? 0) >= 0.6));
   // New and upcoming titles have little popularity to rank by: a local-index hit makes up for it.
   for (const m of media.values()) {
     const l = localScore.get(m.id);
@@ -340,12 +379,24 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     if (season && namesSeason(m, season)) bonus.set(m.id, (bonus.get(m.id) ?? 0) + 1.2);
   }
 
-  const ranked = [...media.values()]
-    .map((m) => {
-      const match = Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0);
-      const pop = Math.log10((m.popularity ?? 0) + 1);
-      return { m, match, s: 3 * match + 0.25 * pop + (bonus.get(m.id) ?? 0) };
-    })
+  const scored = [...media.values()].map((m) => {
+    const match = Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0);
+    const pop = Math.log10((m.popularity ?? 0) + 1);
+    return { m, match, s: 3 * match + 0.25 * pop + (bonus.get(m.id) ?? 0) };
+  });
+  // Just the show's name means the show: an unreleased sequel or a spin-off that also carries the name comes right
+  // after it, not before. (With "season 3", "movie"… in the query the sequel keeps its place.)
+  const plainName = !season && !ASKS_SEQUEL.test(norm(q));
+  if (plainName && scored.length > 1) {
+    const good = scored.filter((x) => x.match >= 0.6);
+    const top = good.sort((a, b) => (b.m.popularity ?? 0) - (a.m.popularity ?? 0))[0];
+    const best = Math.max(...scored.map((x) => x.s));
+    const bestMatch = Math.max(...good.map((x) => x.match), 0);
+    const lead = scored.find((x) => x.s === best);
+    // Only when it is far better known and fits the words about as well: a new show with its own name stays first.
+    if (top && lead && top !== lead && lead.match < 1 && top.match >= bestMatch - 0.2 && (top.m.popularity ?? 0) > 5 * (lead.m.popularity ?? 0)) top.s = best + 0.1;
+  }
+  const ranked = scored
     .filter((x) => x.match >= 0.5 || trusted.has(x.m.id))
     .filter((x) => passes(x.m))
     .sort((a, b) => b.s - a.s)
@@ -370,5 +421,15 @@ export async function smartBrowse(o: BrowseOptions): Promise<Page> {
     if (t.mal) knownMal.add(t.mal);
     extras.push(t);
   }
-  return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first instanceof Error ? false : first.main.pageInfo.hasNextPage } };
+  return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first.main.pageInfo.hasNextPage } };
+  }
+}
+
+/** A source's own results with the closest titles first; when some really fit, the unrelated ones are left out. */
+export function rankByTitle<T extends { title: string }>(q: string, items: T[]): T[] {
+  const all = norm(q).split(' ').filter(Boolean);
+  const words = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
+  if (!words.length) return items;
+  const scored = items.map((it, i) => ({ it, i, s: titleScore(words, it.title) })).sort((a, b) => b.s - a.s || a.i - b.i);
+  return (scored[0]?.s >= 0.6 ? scored.filter((x) => x.s >= 0.35) : scored).map((x) => x.it);
 }

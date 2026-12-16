@@ -1,7 +1,7 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions } from './extensions';
+import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, searchSource, sourceDown, sourceEpisodes, sourceStreams, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { findSeasonSlice } from './sourceFinder';
 import { getState, setState } from '../state';
@@ -141,7 +141,8 @@ const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<nu
  * Asks every source at once. A 1080p (or better) one is taken as soon as it has been checked; a lower one waits
  * a moment for something better. Less likely sources (18+, recently failing) are only asked if the rest has nothing.
  */
-export async function findBestSource(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
+export const findBestSource = (...a: Parameters<typeof askSources>): Promise<SourceSearch> => withoutChecks(() => askSources(...a));
+async function askSources(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
   let spare: FoundSource | null = null;
   const alive = opt.alive ?? (() => true);
   const wave = (list: ExtMeta[], perSource: number) =>

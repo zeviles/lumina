@@ -10,7 +10,8 @@ import { handleBack } from '../nav';
 import { getState } from '../state';
 
 interface NativePlugin {
-  cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; userAgent: string; cookie: string }>;
+  cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; later?: boolean; userAgent: string; cookie: string }>;
+  cfMayShow(o: { watching?: boolean }): Promise<void>;
   startServer(): Promise<{ port: number }>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
@@ -246,12 +247,16 @@ function solveCf(url: string, ua: string | undefined): Promise<CfPass | null> {
     const old = cfPass[origin] ? cfClearance(cfPass[origin].cookie) : undefined;
     job = Native.cfSolve({ url, userAgent: ua, old })
       .then((r) => {
+        if (r.later) throw new Error(`${new URL(url).hostname} needs a quick check first.`);
         if (!r.ok) return null;
         cfPass[origin] = { ua: r.userAgent, cookie: r.cookie };
         localStorage.setItem(CF_KEY, JSON.stringify(cfPass));
         return cfPass[origin];
       })
-      .catch(() => null)
+      .catch((e) => {
+        if (/needs a quick check first/.test(String(e?.message))) throw e;
+        return null;
+      })
       .finally(() => setTimeout(() => cfRunning.delete(origin), 1500));
     cfRunning.set(origin, job);
   }
@@ -464,6 +469,10 @@ export async function installAndroidBridge() {
     castVideo: (url, headers, title, hls) => Native.openVideo({ url, headers: headers ?? {}, title, hls }),
     anilistLogout: () => Native.clearCookies(),
     repos: { fetch: (urls) => Promise.all(urls.map(fetchRepo)) },
+    checks: {
+      watching: (on) => void Native.cfMayShow({ watching: on }).catch(() => {}),
+      allow: () => void Native.cfMayShow({}).catch(() => {}),
+    },
     ext: {
       install: async (meta) => {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');

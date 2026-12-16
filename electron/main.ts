@@ -374,7 +374,7 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
         cfBlockedAt.set(cfUrl.origin, Date.now());
         throw cfBlockError(cfUrl.hostname);
       }
-      if (!/in the background/.test((e as Error).message)) cfFailedAt.set(cfUrl.origin, Date.now());
+      if (!/in the background/.test((e as Error).message) && !CF_LATER.test((e as Error).message)) cfFailedAt.set(cfUrl.origin, Date.now());
       throw e;
     }
     send({
@@ -472,6 +472,15 @@ const cfOrigins = new Set<string>();
 const cfFailedAt = new Map<string, number>();
 /** Origins that answered with Cloudflare's "you have been blocked" page: no window, a clear error instead. */
 const cfBlockedAt = new Map<string, number>();
+/** Origins whose check wants a click, found while you weren't watching: nothing is shown until you are. */
+const cfWantsClick = new Map<string, number>();
+/** A video or chapter is open (set by the UI), or you just pressed Retry on a source: only then may a check be shown. */
+let cfWatching = false;
+let cfAllowUntil = 0;
+const cfMayShow = () => cfWatching || Date.now() < cfAllowUntil;
+/** The UI looks for this wording (NEEDS_CHECK in extensions.ts). */
+const cfLaterError = (host: string) => new Error(`${host} needs a quick check first.`);
+const CF_LATER = /needs a quick check first/;
 /** A failed or closed check isn't retried (no new window) for this long. */
 const CF_RETRY_MS = 10 * 60_000;
 const CF_BLOCK_MS = 30 * 60_000;
@@ -530,6 +539,7 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
       cfBlockedAt.set(origin, Date.now());
       throw cfBlockError(host);
     }
+    if (CF_LATER.test((e as Error).message)) throw e;
     if (!/in the background/.test((e as Error).message)) cfFailedAt.set(origin, Date.now());
     throw new Error(`${host} is behind a Cloudflare check that wasn't passed (${(e as Error).message})`);
   }
@@ -643,15 +653,27 @@ function showInApp(host: string, control: InAppControl) {
 /**
  * Passes a site's Cloudflare check, always inside Lumina: no other browser or window is opened. First silently, in
  * Lumina's own hidden browser (most checks pass by themselves there in a few seconds). One that wants a click
- * opens in the check panel, for you to tick.
+ * opens in the check panel, for you to tick, but only while you're watching or reading (or pressed Retry). Searches
+ * and lists never open it: that site is skipped with a clear message, at once for the next 10 minutes.
  */
 function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cookie[]> {
   const origin = new URL(url).origin;
   const running = cfSolving.get(origin);
   if (running) return running;
-  const job = solveInWindow(url, userAgent)
-    .catch((e: Error) => (e.message === CF_NEEDS_CLICK ? solveInPanel(url, userAgent) : Promise.reject(e)))
+  const host = new URL(url).hostname;
+  const asked = cfWantsClick.get(origin);
+  const known = !!asked && Date.now() - asked < CF_RETRY_MS;
+  if (known && !cfMayShow()) return Promise.reject(cfLaterError(host));
+  // Already known to want a click: straight to the panel instead of another hidden try.
+  const job = (known ? Promise.reject(new Error(CF_NEEDS_CLICK)) : solveInWindow(url, userAgent))
+    .catch((e: Error) => {
+      if (e.message !== CF_NEEDS_CLICK) throw e;
+      cfWantsClick.set(origin, Date.now());
+      if (!cfMayShow()) throw cfLaterError(host);
+      return solveInPanel(url, userAgent);
+    })
     .then((cookies) => {
+      cfWantsClick.delete(origin);
       forgetPassUa(url);
       return cookies;
     });
@@ -676,7 +698,7 @@ const CF_NEEDS_CLICK = 'cf-needs-click';
 /** How a check is going: passed, still on Cloudflare's page, or refused outright. */
 async function checkState(wc: Electron.WebContents, url: string): Promise<'passed' | 'open' | 'waiting' | 'blocked'> {
   const ask = <T>(code: string, none: T) =>
-    Promise.race([wc.executeJavaScript(code, true).catch(() => none) as Promise<T>, new Promise<T>((r) => setTimeout(() => r(none), 1500))]);
+    Promise.race([wc.executeJavaScript(code).catch(() => none) as Promise<T>, new Promise<T>((r) => setTimeout(() => r(none), 1500))]);
   const title = wc.getTitle();
   // Don't copy the pass while Cloudflare's page is still working: two passes at once can send it round again.
   const cleared = await hasClearance(url);
@@ -1996,6 +2018,12 @@ function registerIpc() {
     inApp.control.place({ x: r.x * z, y: r.y * z, width: r.width * z, height: r.height * z });
   });
   ipcMain.on('cf:cancel', () => inApp?.control.cancel());
+  ipcMain.on('cf:watching', (_e, on: boolean) => (cfWatching = !!on));
+  // Retry on a source: its check may be shown, also if it failed or was closed a moment ago.
+  ipcMain.on('cf:allow', () => {
+    cfAllowUntil = Date.now() + 60_000;
+    cfFailedAt.clear();
+  });
   ipcMain.handle('ext:call', (_e, id: string, method: string, args: unknown[], ctx: Record<string, unknown>) =>
     callExtension(id, method, args, ctx),
   );
@@ -2349,7 +2377,7 @@ function updateInstalling(): boolean {
 
 // One Lumina at a time: opening it again (it may be in the tray) brings back the one that's running. Two would
 // write over each other's library.
-const firstCopy = !!process.env.LUMINA_USER_DATA || app.requestSingleInstanceLock();
+const firstCopy = (!app.isPackaged && !!process.env.LUMINA_USER_DATA) || app.requestSingleInstanceLock();
 if (!firstCopy) app.quit();
 app.on('second-instance', () => openFromTray());
 
