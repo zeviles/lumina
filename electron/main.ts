@@ -12,6 +12,7 @@ import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { isPbUrl } from '../src/lib/pbRepo';
+import { getWithFallback } from '../src/lib/netFallback';
 import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, srtToVtt } from './hls';
 import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
@@ -116,17 +117,22 @@ function resolveRepoUrl(u: string): string {
 
 async function readText(url: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<string> {
   if (url.startsWith('file:')) return fsp.readFile(fileURLToPath(url), 'utf8');
-  const r = await cfFetch(url, headers, { signal });
-  if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
-  return r.text();
+  // GitHub files fall back to jsDelivr's mirror when raw.githubusercontent.com can't be found (see netFallback.ts).
+  return getWithFallback(url, async (u) => {
+    const r = await cfFetch(u, headers, { signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status} for ${u}`);
+    return r.text();
+  });
 }
 
 async function readBytes(url: string): Promise<Uint8Array> {
   if (url.startsWith('file:')) return new Uint8Array(await fsp.readFile(fileURLToPath(url)));
   // Through the Cloudflare path too: .pb repositories and extension files can sit behind a check.
-  const r = await cfFetch(url, {}, {});
-  if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
-  return new Uint8Array(await r.arrayBuffer());
+  return getWithFallback(url, async (u) => {
+    const r = await cfFetch(u, {}, {});
+    if (!r.ok) throw new Error(`HTTP ${r.status} for ${u}`);
+    return new Uint8Array(await r.arrayBuffer());
+  });
 }
 
 async function fetchRepo(url: string): Promise<RepoResult> {
@@ -147,8 +153,9 @@ function friendlyNetError(e: unknown, url: string): string {
     /* not a URL */
   }
   const where = host || 'the site';
-  if (/NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED/.test(msg)) return `${where} doesn't exist (or your DNS can't find it). Check the link.`;
-  if (/INTERNET_DISCONNECTED|NETWORK_CHANGED/.test(msg)) return "You're offline. Check your connection and try again.";
+  if (/NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|ENOTFOUND|EAI_AGAIN/.test(msg))
+    return `Your network can't find ${where} right now (its name didn't resolve). If it keeps happening, your internet provider may be blocking it: a VPN or a different DNS (1.1.1.1) helps.`;
+  if (/INTERNET_DISCONNECTED|NETWORK_CHANGED|NETWORK_IO_SUSPENDED/.test(msg)) return "You're offline. Check your connection and try again.";
   if (/CONNECTION_REFUSED|CONNECTION_CLOSED|CONNECTION_RESET|HTTP2_PROTOCOL_ERROR|EMPTY_RESPONSE|SSL_PROTOCOL_ERROR|CONNECTION_ABORTED/.test(msg))
     return `${where} closed the connection. The site may be down, or blocked on your network (a VPN can help).`;
   if (/TIMED_OUT/.test(msg)) return `${where} took too long to answer. Try again later.`;
@@ -918,10 +925,12 @@ async function fetchToFile(url: string, dest: string) {
     await fsp.copyFile(fileURLToPath(url), dest);
     return;
   }
-  const r = await cfFetch(url, {}, {});
-  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} for ${url}`);
   const tmp = `${dest}.part`;
-  await pipeline(Readable.fromWeb(r.body as any), fs.createWriteStream(tmp));
+  await getWithFallback(url, async (u) => {
+    const r = await cfFetch(u, {}, {});
+    if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} for ${u}`);
+    await pipeline(Readable.fromWeb(r.body as any), fs.createWriteStream(tmp));
+  });
   await retryFs(() => fsp.rename(tmp, dest));
 }
 
@@ -1438,8 +1447,24 @@ const active = new Map<string, AbortController>();
 const MAX_PARALLEL_DOWNLOADS = 2;
 let running = 0;
 const waiters: (() => void)[] = [];
-async function acquireSlot() {
-  while (running >= MAX_PARALLEL_DOWNLOADS) await new Promise<void>((r) => waiters.push(r));
+/** Waits for one of the places. Paused while waiting: it leaves the line at once (rejects), taking no place. */
+async function acquireSlot(signal?: AbortSignal) {
+  while (running >= MAX_PARALLEL_DOWNLOADS) {
+    await new Promise<void>((resolve, reject) => {
+      const wake = () => {
+        signal?.removeEventListener('abort', leave);
+        resolve();
+      };
+      const leave = () => {
+        const i = waiters.indexOf(wake);
+        if (i >= 0) waiters.splice(i, 1);
+        reject(new Error('canceled'));
+      };
+      if (signal?.aborted) return leave();
+      waiters.push(wake);
+      signal?.addEventListener('abort', leave, { once: true });
+    });
+  }
   running++;
 }
 function releaseSlot() {
@@ -1884,7 +1909,16 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
   active.set(task.id, ac);
   const dir = path.join(dlDir(), task.id);
   const stream = req.stream ?? ({ url: '', type: 'mp4' } as ExtStream);
-  await acquireSlot();
+  try {
+    await acquireSlot(ac.signal);
+  } catch {
+    // Paused before its turn came.
+    task.status = 'canceled';
+    task.error = undefined;
+    active.delete(task.id);
+    pushTask(task, true);
+    return;
+  }
   try {
     if (ac.signal.aborted) throw new Error('canceled');
     await fsp.mkdir(dir, { recursive: true });
@@ -2326,6 +2360,14 @@ function registerIpc() {
   });
   ipcMain.handle('dl:cancel', (_e, id: string) => {
     active.get(id)?.abort();
+    // One still waiting for its turn is paused at once. It used to stay "queued" until a place came free, and if
+    // Lumina closed before then, the next start took it for an interrupted download and carried it on by itself.
+    const t = downloads().find((x) => x.id === id);
+    if (t && t.status === 'queued') {
+      t.status = 'canceled';
+      t.error = undefined;
+      pushTask(t, true);
+    }
   });
   ipcMain.handle('dl:remove', async (_e, id: string) => {
     active.get(id)?.abort();

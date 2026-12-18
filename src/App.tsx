@@ -153,9 +153,10 @@ function useBackgroundJobs() {
     const flush = () => void flushPendingSync();
     flush();
     window.addEventListener('online', flush);
-    // Back online after a drop: downloads that failed resume where they stopped (canceled ones stay canceled).
+    // Back online after a drop: downloads that failed resume where they stopped. Paused ones stay paused, unless
+    // "continue paused downloads by themselves" is on.
     const resumeDownloads = () =>
-      void retryFailed(undefined, true).then((r) => r.ok && toast(`Back online: resuming ${r.ok} download${r.ok > 1 ? 's' : ''}`, 'success'));
+      void retryFailed(undefined, !getState().settings.dlAutoResume).then((r) => r.ok && toast(`Back online: resuming ${r.ok} download${r.ok > 1 ? 's' : ''}`, 'success'));
     window.addEventListener('online', resumeDownloads);
     const stopCloud = startCloudSync();
     const stopLive = startDevices();

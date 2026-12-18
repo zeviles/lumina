@@ -3,6 +3,7 @@ import { idbGet, idbSet } from '../lib/idb';
 import { slowLine } from '../lib/images';
 import type { ExtMeta } from '../types';
 import { cx } from '../lib/util';
+import { withMirrors } from '../lib/netFallback';
 
 /** A steady hue per name, so the same extension or repo always gets the same colour. */
 function hueOf(s: string) {
@@ -49,7 +50,8 @@ export function extIconCandidates(e: ExtMeta, remote?: ExtMeta): string[] {
       ? [`https://raw.githubusercontent.com/yuzono/anime-repo/repo/icon/${pkg}.png`, `https://raw.githubusercontent.com/Kohi-den/extensions/main/icon/${pkg}.png`]
       : [`https://raw.githubusercontent.com/keiyoushi/extensions/repo/icon/${pkg}.png`]
     : [];
-  return [
+  // Each GitHub picture is followed by its jsDelivr copy: some providers' DNS can't find raw.githubusercontent.com.
+  return withMirrors([
     e.icon,
     remote?.icon,
     repoFolderIcon(e),
@@ -60,13 +62,13 @@ export function extIconCandidates(e: ExtMeta, remote?: ExtMeta): string[] {
     site && `https://${site}/favicon.ico`,
     site && `https://icons.duckduckgo.com/ip3/${site}.ico`,
     site && `https://www.google.com/s2/favicons?domain=${encodeURIComponent(site)}&sz=64`,
-  ].filter((u, i, a): u is string => !!u && a.indexOf(u) === i);
+  ]);
 }
 
 /** The owner's avatar for repositories hosted on GitHub, Codeberg/Gitea/Forgejo or GitLab. */
 export function repoIconCandidates(url: string, icon?: string): string[] {
   const out: string[] = [];
-  if (icon) out.push(icon);
+  if (icon) out.push(...withMirrors([icon]));
   let u: URL | null = null;
   try {
     u = new URL(url);
@@ -82,6 +84,8 @@ export function repoIconCandidates(url: string, icon?: string): string[] {
       if (/(^|\.)github(usercontent)?\.com$|^cdn\.jsdelivr\.net$|\.github\.io$/.test(host)) {
         const who = host.endsWith('.github.io') ? host.split('.')[0] : owner;
         out.push(`https://github.com/${who}.png?size=96`);
+        // The picture github.com sends you on to, for networks where that hop fails.
+        out.push(`https://avatars.githubusercontent.com/${who}?s=96`);
       } else if (/gitlab/.test(host)) {
         out.push(`https://${host}/${owner}.png`);
       } else {
@@ -122,11 +126,40 @@ function remember(key: string, url: string) {
     }
   }, 800);
 }
-/** Icons none of whose pictures worked, for this session. Not kept: it may have been the connection. */
-const none = new Set<string>();
+/** Icons none of whose pictures worked, and when. Tried again after a few minutes: it may have been the connection. */
+const none = new Map<string, number>();
+const NONE_FOR_MS = 5 * 60_000;
+const isNone = (key: string) => {
+  const at = none.get(key);
+  if (at === undefined) return false;
+  if (Date.now() - at < NONE_FOR_MS) return true;
+  none.delete(key);
+  return false;
+};
 const ICON_SERVICE = /icons\.duckduckgo\.com|google\.com\/s2\/favicons/;
 /** A site that doesn't answer is left for the next picture after this long. */
 const PATIENCE_MS = 9000;
+/**
+ * Icons whose picture is loading right now. A page of 200 extensions asks for 200 pictures at once, and the browser
+ * fetches only a few per site at a time: on a phone most of them were still queued when their 9 s ran out, so every
+ * picture was given up and only letters showed. The wait grows with the queue.
+ */
+const inFlight = new Map<string, { current: HTMLImageElement | null }>();
+/** Pictures asked for (near the screen) and not finished yet. */
+let queuedAt = 0;
+let queuedN = 0;
+const queued = () => {
+  // Counted at most once a second: a long list would otherwise measure every icon for every icon.
+  if (Date.now() - queuedAt < 1000) return queuedN;
+  let n = 0;
+  for (const ref of inFlight.values()) {
+    const el = ref.current;
+    if (el && !el.complete && el.getBoundingClientRect().top < window.innerHeight + 600) n++;
+  }
+  queuedAt = Date.now();
+  return (queuedN = n);
+};
+const patience = () => Math.min(90_000, (slowLine() ? PATIENCE_MS * 2 : PATIENCE_MS) + 400 * queued());
 
 // The picture itself is kept too, so icons show at once, and without a connection.
 const kept = new Map<string, string>();
@@ -151,7 +184,7 @@ async function keepPicture(url: string) {
 
 export function SourceIcon({ name, candidates, size = 42, className }: { name: string; candidates: string[]; size?: number; className?: string }) {
   const key = candidates.join('|');
-  const first = () => Math.max(0, none.has(key) ? candidates.length : candidates.indexOf(found[key]));
+  const first = () => Math.max(0, isNone(key) ? candidates.length : candidates.indexOf(found[key]));
   const [i, setI] = useState(first);
   const [loaded, setLoaded] = useState(false);
   const [round, setRound] = useState(0);
@@ -171,7 +204,7 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
   const [saved, setSaved] = useState<{ url: string; data: string } | null>(null);
   useEffect(() => {
     if (!url) {
-      if (candidates.length && navigator.onLine !== false) none.add(key);
+      if (candidates.length && navigator.onLine !== false) none.set(key, Date.now());
       return;
     }
     let alive = true;
@@ -191,13 +224,27 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
   const box = useRef<HTMLImageElement>(null);
   const next = () => navigator.onLine !== false && setI((x) => (x === i ? x + 1 : x));
   useEffect(() => {
-    if (loaded || !src || i >= candidates.length - 1 || found[key] === url) return;
-    const t = setTimeout(() => {
-      // Only one that has been asked for: an icon further down the page hasn't started (lazy loading).
+    if (loaded || !src) return;
+    const me = `${key}#${i}`;
+    inFlight.set(me, box);
+    if (i >= candidates.length - 1 || found[key] === url) return () => void inFlight.delete(me);
+    let t: ReturnType<typeof setTimeout>;
+    const started = Date.now();
+    const look = () => {
       const el = box.current;
-      if (el && !el.complete && el.getBoundingClientRect().top < window.innerHeight + 600) next();
-    }, slowLine() ? PATIENCE_MS * 2 : PATIENCE_MS);
-    return () => clearTimeout(t);
+      if (!el || el.complete) return;
+      // Only one that has been asked for: an icon further down the page hasn't started (lazy loading).
+      if (el.getBoundingClientRect().top >= window.innerHeight + 600) return void (t = setTimeout(look, 3000));
+      // The queue may have grown since: wait for the time it needs now.
+      const left = patience() - (Date.now() - started);
+      if (left > 0) return void (t = setTimeout(look, left));
+      next();
+    };
+    t = setTimeout(look, patience());
+    return () => {
+      clearTimeout(t);
+      inFlight.delete(me);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src, loaded, i, key]);
   const hue = hueOf(name);
@@ -229,7 +276,10 @@ export function SourceIcon({ name, candidates, size = 42, className }: { name: s
               void keepPicture(url);
             }
           }}
-          onError={next}
+          onError={() => {
+            inFlight.delete(`${key}#${i}`);
+            next();
+          }}
         />
       )}
     </div>

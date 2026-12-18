@@ -4,7 +4,7 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
@@ -686,6 +686,8 @@ export function Player(props: PlayerProps) {
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
     logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
+    // Whatever it measured a moment ago, this mirror just failed: no other ranking puts it first again soon.
+    if (list?.[idx] && reason) markMirrorDead(list[idx]);
     if (list && idx < list.length - 1) {
       if (hopping.current) return;
       hopping.current = true;
@@ -1694,6 +1696,13 @@ export function Player(props: PlayerProps) {
     window.lumina.playerMode?.(true);
     return () => window.lumina.playerMode?.(false);
   }, []);
+  // Android: the brightness swipe sets the screen's brightness, starting from where it is, and gives it back on close.
+  useEffect(() => {
+    const sb = window.lumina.screenBrightness;
+    if (!sb) return;
+    void sb.get().then((v) => Number.isFinite(v) && setBrightness(Math.max(0.01, Math.min(1, v))), () => {});
+    return () => sb.set(-1);
+  }, []);
 
   /**
    * Shows the controls, and hides them again once the mouse rests: quickly over the picture, a little later over
@@ -1728,6 +1737,17 @@ export function Player(props: PlayerProps) {
     const left = e.clientX < r.left + r.width / 2;
     drag.current = { x: e.clientX, y: e.clientY, base: left ? brightness : volume, kind: null, moved: false };
     (drag.current as any).left = left;
+    // Keep getting this finger's moves and its lift, even over the controls or the bubble.
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* not capturable */
+    }
+  };
+  /** The finger went away without a normal lift (the system took the touch): end the swipe and hide its bubble. */
+  const onVideoCancel = () => {
+    drag.current = null;
+    setTimeout(() => setGesture(null), 500);
   };
   const onVideoMove = (e: React.PointerEvent<HTMLVideoElement>) => {
     const d = drag.current;
@@ -1746,8 +1766,11 @@ export function Player(props: PlayerProps) {
       setMuted(false);
       setGesture({ kind: 'vol', value: v });
     } else {
-      const v = Math.max(0.25, Math.min(1.5, d.base - (dy / h) * 1.5));
+      const sb = window.lumina.screenBrightness;
+      // Android: the screen's own brightness (0.01 – 1). Elsewhere: a filter on the picture (0.25 – 1.5).
+      const v = sb ? Math.max(0.01, Math.min(1, d.base - (dy / h) * 1.2)) : Math.max(0.25, Math.min(1.5, d.base - (dy / h) * 1.5));
       setBrightness(v);
+      sb?.set(v);
       setGesture({ kind: 'bright', value: v });
     }
   };
@@ -1786,8 +1809,10 @@ export function Player(props: PlayerProps) {
     poke();
   };
   useEffect(() => {
-    if (!gesture || drag.current) return;
-    const t = setTimeout(() => setGesture(null), 700);
+    if (!gesture) return;
+    // Gone 0.7 s after the last change, or 1.5 s while a finger still rests on the screen. Never left up for good:
+    // a swipe the system took over (no lift ever came) used to leave the brightness bubble on screen.
+    const t = setTimeout(() => setGesture(null), drag.current ? 1500 : 700);
     return () => clearTimeout(t);
   }, [gesture]);
   // The button shows for the whole intro / outro. With auto-skip on it still shows where auto-skip won't act:
@@ -1830,11 +1855,11 @@ export function Player(props: PlayerProps) {
       <video
         ref={videoRef}
         crossOrigin="anonymous"
-        style={{ objectFit: fit, filter: brightness !== 1 ? `brightness(${brightness})` : undefined }}
+        style={{ objectFit: fit, filter: brightness !== 1 && !window.lumina.screenBrightness ? `brightness(${brightness})` : undefined }}
         onPointerDown={onVideoDown}
         onPointerMove={onVideoMove}
         onPointerUp={onVideoTap}
-        onPointerCancel={() => (drag.current = null)}
+        onPointerCancel={onVideoCancel}
         onClick={() => pointerType.current === 'mouse' && togglePlay()}
         onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
@@ -2057,7 +2082,11 @@ export function Player(props: PlayerProps) {
         <div className="gesture-hud glass strong">
           {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}
           <div className="gesture-bar">
-            <span style={{ width: `${Math.round((gesture.kind === 'vol' ? gesture.value : (gesture.value - 0.25) / 1.25) * 100)}%` }} />
+            <span
+              style={{
+                width: `${Math.round((gesture.kind === 'vol' || window.lumina.screenBrightness ? gesture.value : (gesture.value - 0.25) / 1.25) * 100)}%`,
+              }}
+            />
           </div>
         </div>
       )}

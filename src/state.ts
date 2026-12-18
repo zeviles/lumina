@@ -25,6 +25,18 @@ export interface SeriesReaderPref {
 }
 /** How a page is sized in the paged layouts, before zoom. */
 export type ReaderFit = 'screen' | 'width' | 'height';
+/** A planned clean-up of this device's downloads. */
+export interface DlSchedule {
+  id: string;
+  /** What goes: every download, or only episodes watched and chapters read to the end. */
+  what: 'all' | 'watched';
+  /** Once, or again every day / week / month after that. */
+  repeat: 'once' | 'daily' | 'weekly' | 'monthly';
+  /** When it runs next (ms since 1970). */
+  at: number;
+  /** Downloads marked Keep stay (and anything open or still downloading always does). */
+  spareKept: boolean;
+}
 
 export interface Settings {
   showAdult: boolean;
@@ -46,6 +58,13 @@ export interface Settings {
   dlMaxHeight: number;
   /** Queued titles only download on Wi-Fi. */
   dlWifiOnly: boolean;
+  /**
+   * Downloads you paused continue by themselves (at the next start, when back online, and when the series queue or
+   * "download the next episodes" reaches them). Off: a paused download waits for Continue.
+   */
+  dlAutoResume?: boolean;
+  /** Planned clean-ups of this device's downloads (see downloadRules.ts). */
+  dlSchedule?: DlSchedule[];
   titleLang: TitleLang;
   /** Anime or manga on Home / Browse / Library. */
   kind: MediaKind;
@@ -177,6 +196,7 @@ export const defaultSettings: Settings = {
   dlOriginalPages: true,
   dlMaxHeight: 0,
   dlWifiOnly: true,
+  dlAutoResume: false,
   titleLang: 'english',
   kind: 'anime',
   blockedTags: [],
@@ -474,7 +494,7 @@ export const getState = () => state;
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
  * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

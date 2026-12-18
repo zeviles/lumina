@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.2 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.3 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -32,7 +32,11 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Errors**: a request carries every server of the episode (`stream` + `others`, order in `downloadOrder`). 429/503 means fewer requests at once and a pause; a server that stays refused is left for the next. Links that run out halfway stop the download, and `heal` in `downloads.ts` retries with fresh links, then from another source (not for a hand-picked one). `resumeSig` decides whether saved pieces still fit. Some servers label video pieces `text/html`: look at the bytes, not the label.
 - **Whole series** (`src/lib/seriesDownload.ts`, dialog `SeriesDialog.tsx`, series listing `series.ts`): titles wait in `state.downloadQueue` (device only, not in backups). Video links expire, so an episode's links are only asked for when fewer than 4 downloads are active. Keeps 500 MB free.
 - **Size prediction** (`sizeEstimate.ts`): measured from a few pieces of a real stream, else from your own downloads, else usual sizes. `bestVariant` (`hls.ts` and `Hls.java`, keep both the same) applies the quality cap.
-- **Deletion** (`downloadRules.ts`): planned dates, Keep, and cleaning up finished ones. Never deletes a title that is open; overdue ones go at the next start.
+- **Deletion** (`downloadRules.ts`): planned dates, Keep, cleaning up finished ones, and scheduled clean-ups (`settings.dlSchedule`: all or watched, once/daily/weekly/monthly). Never deletes a title that is open or a download still running; overdue ones go at the next start.
+- **Pause** is cancel (status `canceled`). Nothing started automatically (series queue, `downloadAhead`, back online, heal) may restart a paused one unless `dlAutoResume` is on: pass `{ auto: true }` from automatic paths.
+
+## Network
+- `src/lib/netFallback.ts`: GitHub raw files fall back to jsDelivr mirrors on DNS / connection errors (`getWithFallback`, `withMirrors`). Desktop also has DoH in `main.ts` and a public-DNS lookup in `updateDownload.ts`; Android OkHttp uses `FallbackDns.kt` (system DNS, then Cloudflare / Google DoH). Use these for anything new that fetches from GitHub.
 
 ## Progress offline and online
 - Finishing an episode or chapter goes into `pendingSync` first (`auto`), then to AniList. `auto` items only move AniList forward, whatever changed there meanwhile; ones set by hand are sent as they are unless AniList is newer.
@@ -59,7 +63,7 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Read-ahead**: desktop in `electron/main.ts`, Android in `SegAhead.java`.
 - **Trailers** (`src/lib/trailers.ts`): AniList's if it's still up, else Kitsu by AniList id, else a YouTube search scored by name, season, length and channel (fan-made trailers are common, so only known publishers count). YouTube refuses quick repeated searches: keep them queued, only from a title's page, with the pause after a refusal.
 - `src/lib/autoSource.ts` asks every installed source at once, checks that the video really plays and takes the best quality; Manual (`manualSource`) keeps the user's pick.
-- **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.
+- **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. Results are reused for 90 s (dead ones 45 s) via `measureOnce`; `markMirrorDead` on a playback failure, `forgetMeasured` when links are refreshed. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.
 - **Audio lock**: `src/lib/audio.ts` labels streams. When Dub is selected nothing may fall back to Sub on its own (or the other way round); the player says there is no Dub and offers the switch.
 - Extensions marked 18+ by their repository can be ordinary sites (AnimeKai): don't treat `nsfw` as "adult only".
 - Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick. The panel may only show while the player or reader is open, or for a minute after Retry (`setWatching` / `allowChecks` in `extensions.ts`); searches skip such a site. Keep Electron current: an outdated engine is the likely reason ticks were refused in 0.9.9 (Electron 33).

@@ -131,7 +131,8 @@ public class SyncWorker extends Worker {
             boolean due = send != null && System.currentTimeMillis() - send.optLong("at") > RENEW_MS;
             JSONArray out = due ? send.getJSONArray("list") : new JSONArray();
 
-            OkHttpClient http = new OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build();
+            // Relay names some providers' DNS won't find are looked up over encrypted DNS (FallbackDns).
+            OkHttpClient http = new OkHttpClient.Builder().dns(app.lumina.apkhost.FallbackDns.INSTANCE).connectTimeout(12, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build();
             List<Link> links = new ArrayList<>();
             for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch));
             long end = System.currentTimeMillis() + 30_000;

@@ -6,6 +6,7 @@ import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
 import { EXT_METHODS, indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { base64Bytes } from '../lib/pbRepo';
+import { getWithFallback, githubMirrors, isReachError } from '../lib/netFallback';
 import { handleBack } from '../nav';
 import { getState } from '../state';
 
@@ -28,6 +29,8 @@ interface NativePlugin {
   clearCookies(): Promise<void>;
   openExternal(o: { url: string }): Promise<void>;
   setPlayerMode(o: { on: boolean }): Promise<void>;
+  setBrightness(o: { value: number }): Promise<void>;
+  getBrightness(): Promise<{ value: number }>;
   dlStart(o: { request: string }): Promise<{ task: string }>;
   dlCancel(o: { id: string }): Promise<void>;
   dlRemove(o: { id: string }): Promise<void>;
@@ -97,15 +100,22 @@ async function sha256Hex(text: string) {
 /** The app's own files (https://localhost/…, like the built-in sample repository) are served by the WebView, not the network. */
 const isLocal = (url: string) => !/^https?:\/\//.test(url) || url.startsWith(location.origin + '/');
 
+// Time limits on every request: without them a phone on a bad connection waited minutes on one repository.
+const NET_LIMITS = { connectTimeout: 15_000, readTimeout: 30_000 };
+
 async function httpText(url: string, headers?: Record<string, string>): Promise<string> {
   if (isLocal(url)) {
     const r = await fetch(url);
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
     return r.text();
   }
-  const r = await CapacitorHttp.get({ url, headers, responseType: 'text' });
-  if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${url}`);
-  return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+  // GitHub files fall back to jsDelivr's mirror when raw.githubusercontent.com can't be found ("No address
+  // associated with hostname" on some providers' DNS): see netFallback.ts.
+  return getWithFallback(url, async (u) => {
+    const r = await CapacitorHttp.get({ url: u, headers, responseType: 'text', ...NET_LIMITS });
+    if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
+    return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+  });
 }
 
 async function httpBytes(url: string): Promise<Uint8Array> {
@@ -114,11 +124,30 @@ async function httpBytes(url: string): Promise<Uint8Array> {
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
     return new Uint8Array(await r.arrayBuffer());
   }
-  const r = await CapacitorHttp.get({ url, responseType: 'arraybuffer' });
-  if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${url}`);
-  if (typeof r.data === 'string') return base64Bytes(r.data); // the native layer sends binary as base64
-  if (r.data instanceof ArrayBuffer) return new Uint8Array(r.data);
-  return new TextEncoder().encode(JSON.stringify(r.data));
+  return getWithFallback(url, async (u) => {
+    const r = await CapacitorHttp.get({ url: u, responseType: 'arraybuffer', ...NET_LIMITS });
+    if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
+    if (typeof r.data === 'string') return base64Bytes(r.data); // the native layer sends binary as base64
+    if (r.data instanceof ArrayBuffer) return new Uint8Array(r.data);
+    return new TextEncoder().encode(JSON.stringify(r.data));
+  });
+}
+
+/** Repository errors in words people can act on (Android's own messages are Java exceptions). */
+function friendlyRepoError(e: unknown, url: string): string {
+  const msg = String((e as Error)?.message ?? e);
+  let host = 'the site';
+  try {
+    host = new URL(url.replace(/^[a-z]+:\/\/add-repo\?url=/i, '')).hostname || host;
+  } catch {
+    /* not a URL */
+  }
+  if (/Unable to resolve host|No address associated|UnknownHost|EAI_NODATA/i.test(msg))
+    return navigator.onLine === false
+      ? "You're offline. Check your connection and try again."
+      : `Your network can't find ${host} right now, and its mirror didn't answer either. If it keeps happening, your provider may be blocking it: turn on Private DNS (Settings → Network → Private DNS → dns.google) or use a VPN.`;
+  if (/timeout|timed out/i.test(msg)) return `${host} took too long to answer. Try again later.`;
+  return msg;
 }
 
 // ───────────── Repositories ─────────────
@@ -132,7 +161,7 @@ async function fetchRepo(url: string): Promise<RepoResult> {
   try {
     return await loadRepo(indexCandidates(resolveRepoUrl(url)), httpText, url, httpBytes);
   } catch (e: any) {
-    return { url, name: url, error: String(e?.message ?? e), extensions: [] };
+    return { url, name: url, error: friendlyRepoError(e, url), extensions: [] };
   }
 }
 
@@ -446,6 +475,10 @@ export async function installAndroidBridge() {
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
     immersive: (on) => void Native.setImmersive({ on }).catch(() => {}),
+    screenBrightness: {
+      get: async () => (await Native.getBrightness()).value,
+      set: (value) => void Native.setBrightness({ value }).catch(() => {}),
+    },
     store: {
       getAll: () => sure(getAll),
       set: async (key, value) => {
@@ -479,7 +512,25 @@ export async function installAndroidBridge() {
         if (!/^[\w.-]+$/.test(meta.id)) throw new Error('Invalid extension id');
         if (meta.apk) {
           if (!/^https?:/.test(meta.script)) throw new Error('Invalid APK link');
-          const info = await apkOp({ op: 'install', id: meta.id, url: meta.script, sha256: meta.sha256 });
+          // The APK is downloaded natively; a GitHub one that can't be reached comes from jsDelivr's mirror instead.
+          let info: any;
+          try {
+            info = await apkOp({ op: 'install', id: meta.id, url: meta.script, sha256: meta.sha256 });
+          } catch (e) {
+            const mirrors = githubMirrors(meta.script);
+            if (!mirrors.length || !isReachError(e)) throw e;
+            let done = false;
+            for (const m of mirrors) {
+              try {
+                info = await apkOp({ op: 'install', id: meta.id, url: m, sha256: meta.sha256 });
+                done = true;
+                break;
+              } catch {
+                /* next mirror */
+              }
+            }
+            if (!done) throw e;
+          }
           const m = withApkInfo(meta, info);
           return setInstalled({ ...getState().installed, [m.id]: { ...m, installedAt: Date.now() } });
         }

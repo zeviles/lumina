@@ -1,65 +1,92 @@
 package app.lumina.player;
 
 import java.io.*;
-import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.UnknownHostException;
 import java.security.MessageDigest;
+import java.util.concurrent.TimeUnit;
 
-/** Downloads a Lumina update APK and checks its sha256. Plain Java so it can be tested off-device. */
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.ResponseBody;
+
+/**
+ * Downloads a Lumina update APK and checks its sha256. Plain Java (with OkHttp) so it can be tested off-device.
+ * Names the phone's DNS can't find (github.com on some providers: "No address associated with hostname") are looked
+ * up over encrypted DNS, and a download that fails to connect or breaks off is tried again a few times.
+ */
 final class AppUpdater {
     interface Progress { void on(long received, long total); }
+
+    private static final OkHttpClient HTTP = new OkHttpClient.Builder()
+            .dns(app.lumina.apkhost.FallbackDns.INSTANCE)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true) // GitHub release downloads redirect to another host
+            .followSslRedirects(true)
+            .build();
 
     static File download(String url, String sha256, File dest, Progress progress) throws Exception {
         if (!url.startsWith("https://") && !url.startsWith("http://")) throw new IOException("Bad download link.");
         File parent = dest.getParentFile();
         if (parent != null) parent.mkdirs();
         File part = new File(dest.getPath() + ".part");
-        String next = url;
-        HttpURLConnection c = null;
-        // Follow redirects by hand (GitHub release downloads redirect to another host).
-        for (int hops = 0; hops < 6; hops++) {
-            c = (HttpURLConnection) new URL(next).openConnection();
-            c.setInstanceFollowRedirects(false);
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(30000);
-            c.setRequestProperty("User-Agent", "Lumina-Android");
-            int code = c.getResponseCode();
-            if (code >= 300 && code < 400 && c.getHeaderField("Location") != null) {
-                next = new URL(new URL(next), c.getHeaderField("Location")).toString();
-                c.disconnect();
-                continue;
+        IOException last = null;
+        for (int attempt = 0; attempt < 4; attempt++) {
+            if (attempt > 0) Thread.sleep(2000L * attempt);
+            try {
+                String hex = fetch(url, part, progress);
+                if (sha256 != null && !sha256.isEmpty() && !hex.equalsIgnoreCase(sha256)) {
+                    part.delete();
+                    throw new ChecksumException();
+                }
+                if (dest.exists()) dest.delete();
+                if (!part.renameTo(dest)) throw new IOException("Couldn't save the update.");
+                return dest;
+            } catch (ChecksumException e) {
+                // A damaged file is fetched once more from scratch; twice wrong means something changes it.
+                if (attempt >= 1) throw new IOException("The downloaded update is damaged or was changed (checksum mismatch). Nothing was installed.");
+                last = new IOException("checksum mismatch");
+            } catch (IOException e) {
+                last = e;
+                part.delete();
             }
-            if (code != 200) throw new IOException("Download failed (" + code + ").");
-            break;
         }
-        long total = c.getContentLengthLong();
-        MessageDigest md = MessageDigest.getInstance("SHA-256");
-        long received = 0, last = 0;
-        try (InputStream in = c.getInputStream(); OutputStream out = new FileOutputStream(part)) {
-            byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) {
-                out.write(buf, 0, n);
-                md.update(buf, 0, n);
-                received += n;
-                long now = System.currentTimeMillis();
-                if (progress != null && now - last > 150) {
-                    last = now;
-                    progress.on(received, total);
+        if (last instanceof UnknownHostException)
+            throw new IOException("Your network can't find GitHub right now (" + last.getMessage() + "). Check your connection, or turn on Private DNS, and try again.");
+        throw new IOException("The download didn't finish (" + (last == null ? "no answer" : last.getMessage()) + "). Check your connection and try again.");
+    }
+
+    /** One try: the whole file into `part`. Returns its sha256 in hex. */
+    private static String fetch(String url, File part, Progress progress) throws Exception {
+        Request req = new Request.Builder().url(url).header("User-Agent", "Lumina-Android").header("Cache-Control", "no-cache").build();
+        try (Response r = HTTP.newCall(req).execute()) {
+            if (r.code() != 200) throw new IOException("Download failed (" + r.code() + ").");
+            ResponseBody body = r.body();
+            long total = body.contentLength();
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            long received = 0, lastTick = 0;
+            try (InputStream in = body.byteStream(); OutputStream out = new FileOutputStream(part)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    md.update(buf, 0, n);
+                    received += n;
+                    long now = System.currentTimeMillis();
+                    if (progress != null && now - lastTick > 150) {
+                        lastTick = now;
+                        progress.on(received, total);
+                    }
                 }
             }
-        } finally {
-            c.disconnect();
+            if (total > 0 && received < total) throw new IOException("the connection closed early");
+            if (progress != null) progress.on(received, total > 0 ? total : received);
+            StringBuilder hex = new StringBuilder();
+            for (byte b : md.digest()) hex.append(String.format("%02x", b));
+            return hex.toString();
         }
-        if (progress != null) progress.on(received, total > 0 ? total : received);
-        StringBuilder hex = new StringBuilder();
-        for (byte b : md.digest()) hex.append(String.format("%02x", b));
-        if (sha256 != null && !sha256.isEmpty() && !hex.toString().equalsIgnoreCase(sha256)) {
-            part.delete();
-            throw new IOException("The downloaded update is damaged or was changed (checksum mismatch). Nothing was installed.");
-        }
-        if (dest.exists()) dest.delete();
-        if (!part.renameTo(dest)) throw new IOException("Couldn't save the update.");
-        return dest;
     }
+
+    private static final class ChecksumException extends Exception {}
 }

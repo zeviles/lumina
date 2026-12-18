@@ -5,7 +5,7 @@ import type { Audio } from '../types';
 import { getState, setState, subscribeState, type MediaKind, type SeriesJob } from '../state';
 import { fetchMedia } from './anilist';
 import { findBestSource, isManualSource, linkSource } from './autoSource';
-import { downloadChapter, downloadEpisode, downloadsLoaded, findDownload, getDownloadTasks, isActive, isFailed, onDownloadsChanged, onUnmeteredNetwork } from './downloads';
+import { downloadChapter, downloadEpisode, downloadsLoaded, findDownload, getDownloadTasks, isActive, isFailed, isPaused, onDownloadsChanged, onUnmeteredNetwork } from './downloads';
 import { findMapping, langRank, mappingKey, sourceChapters, sourceEpisodes, usableExtensions } from './extensions';
 import { findOnInstalled } from './sourceFinder';
 import { formatBytes } from './util';
@@ -50,6 +50,8 @@ export function pending<T extends { number: number }>(j: { mediaId: number; kind
       if (u.number <= j.after || seen.has(u.number)) return false;
       seen.add(u.number);
       const t = findDownload(j.mediaId, j.kind, u.number);
+      // One you paused is yours to continue, unless paused downloads continue by themselves.
+      if (isPaused(t) && !getState().settings.dlAutoResume) return false;
       return !t || isFailed(t);
     });
 }
@@ -166,7 +168,7 @@ async function pump() {
       };
       try {
         await limit(
-          j.kind === 'manga' ? downloadChapter(target, u) : downloadEpisode(target, u, j.audio, j.maxHeight),
+          j.kind === 'manga' ? downloadChapter(target, u, { auto: true }) : downloadEpisode(target, u, j.audio, j.maxHeight, { auto: true }),
           60_000,
           "The source doesn't answer right now",
         );

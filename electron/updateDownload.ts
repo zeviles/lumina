@@ -1,6 +1,7 @@
 // Downloads an app update into `dir`: one verified file, resumable, with retries. Kept apart from main.ts so it
 // can be tested on its own.
 import crypto from 'crypto';
+import dns from 'dns';
 import fs from 'fs';
 import fsp from 'fs/promises';
 import https from 'https';
@@ -42,6 +43,8 @@ export async function downloadUpdate(
   // resuming), so one bad download never ends the update.
   let lastBad = '';
   for (const how of ['chromium', 'chromium-fresh', 'node'] as const) {
+    // Started as the computer wakes up (or the Wi-Fi drops): wait for the connection instead of failing every try at once.
+    await waitOnline(45_000);
     const part = path.join(dir, `${name}.${crypto.randomBytes(4).toString('hex')}.part`);
     const got = await fetchFile(how, url, part, appVersion, send).catch(async (err) => {
       await fsp.rm(part, { force: true }).catch(() => {});
@@ -79,7 +82,10 @@ async function fetchFile(how: 'chromium' | 'chromium-fresh' | 'node', url: strin
     }
   };
   for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt) await new Promise((res) => setTimeout(res, 1500 * attempt));
+    if (attempt) {
+      await new Promise((res) => setTimeout(res, 1500 * attempt));
+      await waitOnline(30_000);
+    }
     const have = how === 'chromium' && fs.existsSync(part) ? (await fsp.stat(part)).size : 0;
     try {
       if (how === 'node') {
@@ -118,10 +124,31 @@ async function fetchFile(how: 'chromium' | 'chromium-fresh' | 'node', url: strin
   throw new Error(lastErr || 'no answer');
 }
 
+/** Resolves once the computer has a connection again, or after `ms` either way. */
+async function waitOnline(ms: number) {
+  const end = Date.now() + ms;
+  while (!net.isOnline() && Date.now() < end) await new Promise((res) => setTimeout(res, 1000));
+}
+
+// Node looks names up with the system's resolver only (Chromium's requests already fall back to encrypted DNS, see
+// configureHostResolver in main.ts). When the system can't find github.com, public resolvers are asked instead.
+const publicDns = new dns.Resolver({ timeout: 4000, tries: 2 });
+publicDns.setServers(['1.1.1.1', '8.8.8.8', '9.9.9.9']);
+const lookupWithFallback = ((host: string, opts: dns.LookupOptions, cb: (...a: any[]) => void) => {
+  dns.lookup(host, opts, (err, address: any, family?: number) => {
+    if (!err) return cb(null, address, family);
+    publicDns.resolve4(host, (err2, found) => {
+      if (err2 || !found?.length) return cb(err);
+      if (opts?.all) cb(null, found.map((a) => ({ address: a, family: 4 })));
+      else cb(null, found[0], 4);
+    });
+  });
+}) as unknown as typeof dns.lookup;
+
 /** Plain HTTPS download through Node (follows GitHub's redirect to its file server). Resolves to the size. */
 function nodeGet(url: string, dest: string, appVersion: string, progress: (n: number, total: number) => void, hops = 0): Promise<number> {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { 'User-Agent': `Lumina/${appVersion}`, 'Cache-Control': 'no-cache' }, timeout: 30_000 }, (res) => {
+    const req = https.get(url, { headers: { 'User-Agent': `Lumina/${appVersion}`, 'Cache-Control': 'no-cache' }, timeout: 30_000, lookup: lookupWithFallback }, (res) => {
       const code = res.statusCode ?? 0;
       if (code >= 300 && code < 400 && res.headers.location && hops < 8) {
         res.resume();

@@ -16,6 +16,8 @@ class NetworkHelper(private val context: Context) {
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .cookieJar(cookieJar)
+            // Names the phone's DNS can't find are looked up over encrypted DNS (see FallbackDns).
+            .dns(app.lumina.apkhost.FallbackDns)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

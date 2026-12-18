@@ -437,6 +437,8 @@ export function forgetStreams(id: string, episodeId: string) {
   const all = readKept();
   for (const a of ['sub', 'dub']) {
     const key = `${id}\u0000${episodeId}\u0000${a}`;
+    // Its mirrors are measured afresh too: fresh links may be the same addresses, working again.
+    if (all[key]) forgetMeasured(all[key].list);
     streamCache.delete(key);
     delete all[key];
   }
@@ -658,6 +660,36 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
   }
 }
 
+// Mirrors measured a moment ago aren't measured again: switching mirror, switching source and getting the next
+// episode ready used to measure the same servers over and over, each time costing seconds. A good result counts for
+// 90 s, a dead mirror for 45 s (so a failover skips it at once), and two asks for the same mirror share one measuring.
+const MEASURED_OK_MS = 90_000;
+const MEASURED_DEAD_MS = 45_000;
+const measured = new Map<string, { at: number; m: Measured | null }>();
+const measuring = new Map<string, Promise<Measured>>();
+const measureKey = (s: ExtStream) => `${s.url}\u0000${JSON.stringify(s.headers ?? {})}`;
+function measureOnce(s: ExtStream, timeoutMs: number): Promise<Measured> {
+  const key = measureKey(s);
+  const c = measured.get(key);
+  if (c && Date.now() - c.at < (c.m ? MEASURED_OK_MS : MEASURED_DEAD_MS)) return c.m ? Promise.resolve(c.m) : Promise.reject(new Error('dead a moment ago'));
+  let p = measuring.get(key);
+  if (!p) {
+    p = measureStream(s, timeoutMs);
+    measuring.set(key, p);
+    p.then(
+      (m) => measured.set(key, { at: Date.now(), m }),
+      // Offline isn't the mirror's fault: not remembered as dead.
+      () => navigator.onLine !== false && measured.set(key, { at: Date.now(), m: null }),
+    ).finally(() => measuring.delete(key));
+    if (measured.size > 300) measured.delete(measured.keys().next().value!);
+  }
+  return p;
+}
+/** Forget what was measured for these streams (their links were refreshed, or playback proved them wrong). */
+export const forgetMeasured = (list: ExtStream[]) => list.forEach((s) => measured.delete(measureKey(s)));
+/** Playback just failed on this mirror: whatever it measured before, it counts as dead for a while. */
+export const markMirrorDead = (s: ExtStream) => void measured.set(measureKey(s), { at: Date.now(), m: null });
+
 /** Fast enough to watch without stopping (with some room for a dip). */
 const SMOOTH = 1.3;
 export interface Ranked {
@@ -680,13 +712,17 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
   const q = (s: ExtStream, m?: Measured | null) => qualityNum(s.quality) || m?.height || 0;
   const got = new Map<ExtStream, Measured | null>();
   const GROUP = 4;
+  const began = performance.now();
   for (let from = 0; from < Math.min(sorted.length, 12); from += GROUP) {
+    // One that plays, even slowly, after the whole budget and a half: start with it instead of measuring a third
+    // group (that alone took up to 18 s before the episode began).
+    if (from > 0 && performance.now() - began > budgetMs * 1.5 && [...got.values()].some(Boolean)) break;
     const group = sorted.slice(from, from + GROUP);
     await new Promise<void>((resolve) => {
       let left = group.length;
       let grace: ReturnType<typeof setTimeout> | undefined;
       for (const s of group) {
-        void measureStream(s, budgetMs)
+        void measureOnce(s, budgetMs)
           .then((m) => {
             got.set(s, m);
             // A smooth one of the best quality here: a moment for an equal, quicker one, then go.

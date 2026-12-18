@@ -382,6 +382,8 @@ input[type='range'] { accent-color: var(--primary); }
 /* ───── Player ───── */
 .player { position: fixed; inset: 0; z-index: 100; background: #000; display: flex; align-items: center; justify-content: center; animation: fade 0.25s; }
 .player video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+/* Phones: swipes on the picture are the player's (brightness, volume), not the page's, so the system never takes them. */
+.touch-device .player video { touch-action: none; }
 .subs-overlay { position: absolute; left: 50%; bottom: 5%; transform: translateX(-50%); max-width: 86%; text-align: center; white-space: pre-line; font-size: clamp(16px, 2.3vw, 38px); font-weight: 600; line-height: 1.3; color: #fff; padding: 0.15em 0.6em; border-radius: 0.4em; background: rgba(0,0,0,0.42); text-shadow: 0 1px 3px #000, 0 0 2px #000; pointer-events: none; transition: bottom 0.35s var(--ease); }
 .subs-overlay.lift { bottom: 130px; }
 .player.hide-ui { cursor: none; }
@@ -1995,6 +1997,13 @@ html.window-effect .bg-shader { opacity: 0.35; }
 .dlx-opt > :last-child { flex: none; }
 .dlx-ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-radius: 14px; background: rgba(255,107,138,0.1); }
 .dlx-ask span { flex: 1 1 200px; }
+/* Scheduled clean-ups: the section takes the whole width (its list and form sit under the text). */
+.dlx-opt.dlx-sched > div { flex: 1; }
+.dlx-sched-list { margin-top: 6px; }
+.dlx-sched-add { align-self: flex-start; margin-top: 8px; }
+.dlx-sched-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; padding: 12px; border-radius: 14px; background: rgba(255,255,255,0.04); }
+.dlx-sched-form .input { flex: 1 1 140px; min-width: 0; }
+.dlx-sched-form p, .dlx-sched-form .form-actions { flex-basis: 100%; margin: 0; }
 
 .cal { display: flex; flex-direction: column; gap: 6px; }
 .cal-head { display: flex; align-items: center; justify-content: space-between; }

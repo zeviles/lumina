@@ -57,8 +57,10 @@ function ensure() {
     tasks = l.filter((t) => !removed.has(t.id));
     emit();
     loaded();
-    // Closed while downloading: carry on where they stopped.
+    // Closed while downloading: carry on where they stopped. Ones you paused stay paused, unless you chose to
+    // have them continue by themselves.
     for (const t of tasks) if (t.status === 'error' && /^Interrupted/.test(t.error ?? '')) heal(t, 6000);
+    if (autoResume()) setTimeout(() => void resumePaused(), 8000);
   });
   window.lumina.dl.onUpdate((t) => {
     if (removed.has(t.id)) return;
@@ -112,6 +114,27 @@ export function findDownload(mediaId: number, type: 'anime' | 'manga', n: number
 }
 export const isActive = (t?: DownloadTask) => !!t && (t.status === 'queued' || t.status === 'downloading');
 export const isFailed = (t?: DownloadTask) => !!t && (t.status === 'error' || t.status === 'canceled');
+/** Paused by you (Pause, Pause all). Continues only with Continue, unless "continue by themselves" is on. */
+export const isPaused = (t?: DownloadTask) => !!t && t.status === 'canceled';
+const autoResume = () => !!getState().settings.dlAutoResume;
+
+/** Pauses a download: it stops, keeps what it saved, and no automatic retry or queue starts it again. */
+export function pauseDownload(t: DownloadTask) {
+  stopHealing(t.id);
+  void window.lumina.dl.cancel(t.id);
+}
+
+/** Continues every paused download (only used when "continue by themselves" is on). */
+export async function resumePaused() {
+  const todo = getDownloadTasks().filter(isPaused);
+  for (const t of todo) {
+    try {
+      await retryDownload(t);
+    } catch (e) {
+      console.warn('[downloads] resume', t.title, t.episode, e);
+    }
+  }
+}
 
 export interface DownloadTarget {
   extId: string;
@@ -201,10 +224,18 @@ async function send(req: DownloadRequest, prev?: DownloadTask): Promise<StartRes
   return prev ? 'retried' : 'started';
 }
 
-export async function downloadChapter(t: DownloadTarget, ch: ExtChapter): Promise<StartResult> {
+/** Options for starting a download. `auto`: started by Lumina (queue, next episodes), not by you. */
+export interface StartOpts {
+  auto?: boolean;
+}
+/** A download Lumina may not start on its own: one you paused, while "continue by themselves" is off. */
+const leaveAlone = (prev: DownloadTask | undefined, opts?: StartOpts) => !!opts?.auto && isPaused(prev) && !autoResume();
+
+export async function downloadChapter(t: DownloadTarget, ch: ExtChapter, opts?: StartOpts): Promise<StartResult> {
   ensure();
   const prev = findDownload(t.mediaId, 'manga', ch.number);
   if (prev && !isFailed(prev)) return 'skipped';
+  if (leaveAlone(prev, opts)) return 'skipped';
   const pages = await sourcePages(t.extId, ch.id);
   if (!pages?.length) throw new Error('No pages found');
   return send(
@@ -250,7 +281,7 @@ export async function downloadAhead(t: DownloadTarget, episodes: ExtEpisode[], a
   let started = 0;
   for (const ep of next) {
     try {
-      if ((await downloadEpisode(t, ep, audio)) !== 'skipped') started++;
+      if ((await downloadEpisode(t, ep, audio, undefined, { auto: true })) !== 'skipped') started++;
     } catch {
       /* this one has no stream right now: the rest still go */
     }
@@ -284,10 +315,17 @@ export function streamUnder(streams: ExtStream[], audio: Audio, maxHeight: numbe
   );
 }
 
-export async function downloadEpisode(t: DownloadTarget, ep: ExtEpisode, audio: Audio = getState().settings.audio, maxHeight: number = getState().settings.dlMaxHeight): Promise<StartResult> {
+export async function downloadEpisode(
+  t: DownloadTarget,
+  ep: ExtEpisode,
+  audio: Audio = getState().settings.audio,
+  maxHeight: number = getState().settings.dlMaxHeight,
+  opts?: StartOpts,
+): Promise<StartResult> {
   ensure();
   const prev = findDownload(t.mediaId, 'anime', ep.number);
   if (prev && !isFailed(prev)) return 'skipped';
+  if (leaveAlone(prev, opts)) return 'skipped';
   const all = (await sourceStreams(t.extId, ep.id, audio)) ?? [];
   if (!all.length) throw new Error('No streams found');
   const link = findMapping(getState().mappings, t.mediaId, t.extId, audio);

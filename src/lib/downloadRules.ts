@@ -1,9 +1,10 @@
-// What happens to downloads by themselves: deletions planned on the calendar, and cleaning up what was watched
-// or read to the end (Downloads → Auto clean-up). Both belong to this device. They run while Lumina is open (or in
-// the tray); what came due while it was closed goes at the next start. A title open in the player or reader waits.
+// What happens to downloads by themselves: deletions planned on the calendar, cleaning up what was watched or read
+// to the end (Downloads → Auto clean-up), and scheduled clean-ups (all downloads, or the watched ones, once or every
+// day / week / month). All belong to this device. They run while Lumina is open (or in the tray); what came due while
+// it was closed goes at the next start. A title open in the player or reader waits, and nothing still downloading goes.
 import type { DownloadTask } from '../types';
-import { getState, setState, subscribeState, useAppState, type AppState, type DownloadRule } from '../state';
-import { downloadsLoaded, getDownloadTasks, kindOf, removeDownloads } from './downloads';
+import { getState, setState, subscribeState, updateSettings, useAppState, type AppState, type DlSchedule, type DownloadRule } from '../state';
+import { downloadsLoaded, getDownloadTasks, isActive, kindOf, removeDownloads } from './downloads';
 import { isTitleOpen } from '../nav';
 import { formatBytes } from './util';
 import { toast } from './toast';
@@ -52,12 +53,78 @@ export function deletionOf(t: DownloadTask, s: Pick<AppState, 'watch' | 'readPos
   return done ? { at: done + days * DAY, why: 'finished' } : null;
 }
 
+// ───── Scheduled clean-ups ─────
+export const useDlSchedules = () => useAppState((s) => s.settings.dlSchedule ?? []);
+
+/** The next time after `now` a repeating clean-up runs (same time of day), or null for one that ran once. */
+export function nextRun(s: DlSchedule, now = Date.now()): number | null {
+  if (s.repeat === 'once') return null;
+  const d = new Date(s.at);
+  const day = d.getDate();
+  let n = 0;
+  for (;;) {
+    n++;
+    const x = new Date(d);
+    if (s.repeat === 'daily') x.setDate(day + n);
+    else if (s.repeat === 'weekly') x.setDate(day + 7 * n);
+    else {
+      // The 31st every month: the last day of shorter months.
+      x.setDate(1);
+      x.setMonth(d.getMonth() + n);
+      x.setDate(Math.min(day, new Date(x.getFullYear(), x.getMonth() + 1, 0).getDate()));
+    }
+    if (x.getTime() > now) return x.getTime();
+    if (n > 5000) return null;
+  }
+}
+
+export function addSchedule(s: Omit<DlSchedule, 'id'>) {
+  const id = Math.random().toString(36).slice(2, 10);
+  updateSettings({ dlSchedule: [...(getState().settings.dlSchedule ?? []), { ...s, id }] });
+}
+export const removeSchedule = (id: string) => updateSettings({ dlSchedule: (getState().settings.dlSchedule ?? []).filter((x) => x.id !== id) });
+
+/** What a clean-up takes now: never one still downloading or open, nor a Kept one when it spares those. */
+export function scheduleTakes(s: DlSchedule, tasks: DownloadTask[], st: Pick<AppState, 'watch' | 'readPos' | 'settings' | 'downloadRules'>): DownloadTask[] {
+  return tasks.filter((t) => {
+    if (isActive(t) || isTitleOpen(t.mediaId)) return false;
+    if (s.spareKept && st.downloadRules[t.id]?.keep) return false;
+    if (s.what === 'watched') return t.status === 'done' && finishedAt(t, st) > 0;
+    return true;
+  });
+}
+
+async function runSchedules(): Promise<number> {
+  const list = getState().settings.dlSchedule ?? [];
+  const now = Date.now();
+  const due = list.filter((x) => x.at <= now);
+  if (!due.length) return 0;
+  let freed = 0;
+  let count = 0;
+  for (const s of due) {
+    const r = await removeDownloads(scheduleTakes(s, getDownloadTasks(), getState()));
+    count += r.count;
+    freed += r.bytes;
+  }
+  // Ones that ran once go; repeating ones move on to their next time.
+  const ran = new Set(due.map((x) => x.id));
+  const next = (getState().settings.dlSchedule ?? []).flatMap((x) => {
+    if (!ran.has(x.id)) return [x];
+    const at = nextRun(x, now);
+    return at ? [{ ...x, at }] : [];
+  });
+  updateSettings({ dlSchedule: next });
+  if (count) toast(`Scheduled clean-up: ${count} download${count > 1 ? 's' : ''} deleted, ${formatBytes(freed)} freed`, 'success');
+  return count;
+}
+
 let sweeping = false;
 async function sweep() {
   if (sweeping) return;
   sweeping = true;
   try {
     await downloadsLoaded;
+    await runSchedules();
     const tasks = getDownloadTasks();
     const s = getState();
     // Plans of downloads that are gone.

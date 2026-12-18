@@ -17,6 +17,8 @@ declare global {
       playerMode?(on: boolean): void;
       /** Android: keep system bars hidden (reader). */
       immersive?(on: boolean): void;
+      /** Android: this window's screen brightness (0 – 1) for the player's swipe; set below 0 to give it back. */
+      screenBrightness?: { get(): Promise<number>; set(value: number): void };
       store: {
         getAll(): Promise<Record<string, any>>;
         set(key: string, value: unknown): Promise<void>;

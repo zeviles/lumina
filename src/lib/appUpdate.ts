@@ -13,6 +13,7 @@ import { getState, setState } from '../state';
 import { toast } from './toast';
 
 import { logNote } from './diagnostics';
+import { isReachError } from './netFallback';
 export const APP_VERSION = __APP_VERSION__;
 
 export interface AppUpdate {
@@ -265,18 +266,30 @@ export function startAppUpdateChecks(): () => void {
     clearTimeout(retry);
     checkForAppUpdate(false).then(
       () => (lastOk = Date.now()),
-      (e) => (logNote('warn', 'Update check failed:', e), (retry = setTimeout(() => run(true), 10 * 60_000))),
+      (e) => {
+        // No connection (the computer just woke up, the Wi-Fi dropped) isn't a problem with updates: noted as
+        // information only, and tried again soon. Anything else is a real failure, tried again in 10 minutes.
+        const offline = navigator.onLine === false || isReachError(e);
+        logNote(offline ? 'info' : 'warn', offline ? 'Update check skipped (no connection):' : 'Update check failed:', e);
+        retry = setTimeout(() => run(true), offline ? 2 * 60_000 : 10 * 60_000);
+      },
     );
   };
   const first = setTimeout(() => run(true), 4000);
   const every = setInterval(() => run(), 60 * 60_000);
   const onFront = () => document.visibilityState === 'visible' && run();
-  const onOnline = () => run(true);
+  // The 'online' event comes before names resolve again: give the network a few seconds.
+  let onlineWait: ReturnType<typeof setTimeout> | undefined;
+  const onOnline = () => {
+    clearTimeout(onlineWait);
+    onlineWait = setTimeout(() => run(true), 6000);
+  };
   document.addEventListener('visibilitychange', onFront);
   window.addEventListener('online', onOnline);
   return () => {
     clearTimeout(first);
     clearTimeout(retry);
+    clearTimeout(onlineWait);
     clearInterval(every);
     document.removeEventListener('visibilitychange', onFront);
     window.removeEventListener('online', onOnline);

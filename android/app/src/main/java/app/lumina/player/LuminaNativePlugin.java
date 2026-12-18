@@ -395,6 +395,43 @@ public class LuminaNativePlugin extends Plugin {
         });
     }
 
+    /**
+     * The player's brightness swipe: this window's screen brightness (0.01 – 1), as video players do, so it works
+     * for every video (a CSS filter is skipped when Android draws the video in hardware). Below 0: back to the
+     * phone's own brightness.
+     */
+    @PluginMethod
+    public void setBrightness(PluginCall call) {
+        Double v = call.getDouble("value", -1.0);
+        Activity act = getActivity();
+        act.runOnUiThread(() -> {
+            WindowManager.LayoutParams lp = act.getWindow().getAttributes();
+            lp.screenBrightness = v == null || v < 0
+                    ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                    : (float) Math.max(0.01, Math.min(1.0, v));
+            act.getWindow().setAttributes(lp);
+            call.resolve();
+        });
+    }
+
+    /** The brightness the screen has now (0 – 1), to start the swipe from. */
+    @PluginMethod
+    public void getBrightness(PluginCall call) {
+        Activity act = getActivity();
+        float own = act.getWindow().getAttributes().screenBrightness;
+        double value = own;
+        if (own < 0) {
+            try {
+                value = android.provider.Settings.System.getInt(act.getContentResolver(), android.provider.Settings.System.SCREEN_BRIGHTNESS) / 255.0;
+            } catch (Exception e) {
+                value = 0.5;
+            }
+        }
+        JSObject ret = new JSObject();
+        ret.put("value", value);
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void dlStart(PluginCall call) {
         try {

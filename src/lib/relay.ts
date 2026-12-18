@@ -146,9 +146,12 @@ class Broker {
     private topics: () => string[],
     private onPublish: (topic: string, payload: Uint8Array, kept: boolean) => void,
     private onReady: () => void = () => {},
+    /** Whether another relay is working: if none is, it's this device's connection, not this relay. */
+    private othersUp: () => boolean = () => true,
   ) {
     this.connect();
   }
+  private noteTimer: number | undefined;
   private connect() {
     if (this.closed) return;
     let ws: WebSocket;
@@ -169,10 +172,15 @@ class Broker {
     };
     ws.onclose = ws.onerror = () => {
       if (this.ws !== ws) return;
-      // Said once per outage, and not when it's this device that is offline.
-      if (!this.ready && !this.noted && navigator.onLine !== false) {
-        this.noted = true;
-        logNote('warn', `Relay unreachable: ${this.url}`);
+      // Said once per outage, and only when this relay is still down 20 s later while another one works. Right after
+      // the computer wakes, every relay fails at once while the network comes back: that is not worth a line each.
+      if (!this.ready && !this.noted && navigator.onLine !== false && this.noteTimer === undefined) {
+        this.noteTimer = window.setTimeout(() => {
+          this.noteTimer = undefined;
+          if (this.closed || this.ready || this.noted || navigator.onLine === false || !this.othersUp()) return;
+          this.noted = true;
+          logNote('warn', `Relay unreachable: ${this.url}`);
+        }, 20_000);
       }
       this.ready = false;
       this.ws = null;
@@ -287,6 +295,7 @@ class Broker {
   close() {
     this.closed = true;
     clearInterval(this.ping);
+    clearTimeout(this.noteTimer);
     try {
       this.ws?.send(new Uint8Array([0xe0, 0]));
       this.ws?.close();
@@ -359,6 +368,7 @@ export class Relay {
             for (const [topic, bytes] of this.kept) b.publish(topic, bytes, true);
             setTimeout(() => this.onUp?.(), 300);
           },
+          () => this.brokers.some((o) => o !== b && o.ready && !o.stale()),
         );
         return b;
       });

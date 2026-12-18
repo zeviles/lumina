@@ -98,7 +98,11 @@ final class Downloader {
         JSONObject prev = existing(req, type);
         if (prev != null) {
             String st = prev.optString("status");
-            if (st.equals("done") || st.equals("queued") || st.equals("downloading") || cancels.containsKey(prev.optString("id"))) return prev;
+            // Still on its way (or still stopping): left alone. Paused while it waited for its turn: it starts again
+            // now, and the old turn, when it comes, sees it was replaced and does nothing.
+            AtomicBoolean was = cancels.get(prev.optString("id"));
+            boolean pausedWaiting = was != null && was.get() && st.equals("canceled");
+            if (st.equals("done") || st.equals("queued") || st.equals("downloading") || (was != null && !pausedWaiting)) return prev;
             JSONObject stream = req.optJSONObject("stream");
             if (stream == null) stream = new JSONObject();
             if (req.has("others")) stream.put("__others", req.getJSONArray("others"));
@@ -160,6 +164,18 @@ final class Downloader {
     void cancel(String id) {
         AtomicBoolean c = cancels.get(id);
         if (c != null) c.set(true);
+        // One still waiting for its turn is paused at once (and saved so). It used to stay "queued", and if the app
+        // closed before its turn, the next start took it for an interrupted download and carried it on by itself.
+        JSONObject waiting = null;
+        synchronized (this) {
+            for (JSONObject t : tasks) if (t.optString("id").equals(id) && t.optString("status").equals("queued")) waiting = t;
+        }
+        if (waiting != null) {
+            synchronized (waiting) {
+                try { waiting.put("status", "canceled"); waiting.remove("error"); } catch (Exception ignored) { }
+            }
+            push(waiting, true);
+        }
     }
 
     void remove(String id) {
@@ -402,6 +418,11 @@ final class Downloader {
     private void run(JSONObject task, JSONObject stream, AtomicBoolean cancel) {
         String id = task.optString("id");
         File dir = new File(root, id);
+        // Paused while it waited, then continued: a newer turn has this download now.
+        if (cancels.get(id) != cancel) {
+            DownloadService.update(ctx, active.decrementAndGet());
+            return;
+        }
         try {
             if (cancel.get()) throw new InterruptedIOException("canceled");
             dir.mkdirs();
@@ -471,7 +492,8 @@ final class Downloader {
                 } catch (Exception ignored) { }
             }
         } finally {
-            cancels.remove(id);
+            // Only its own entry: a turn that took over meanwhile keeps its own.
+            cancels.remove(id, cancel);
             push(task, true);
             DownloadService.update(ctx, active.decrementAndGet());
         }

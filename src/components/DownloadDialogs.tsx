@@ -1,8 +1,8 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import type { DownloadTask } from '../types';
-import { getState, updateSettings, useAppState } from '../state';
-import { deletionOf, scheduleDelete, setKeep } from '../lib/downloadRules';
+import { getState, updateSettings, useAppState, type DlSchedule } from '../state';
+import { addSchedule, deletionOf, removeSchedule, scheduleDelete, scheduleTakes, setKeep, useDlSchedules } from '../lib/downloadRules';
 import { removeDownloads } from '../lib/downloads';
 import { formatBytes } from '../lib/util';
 import { toast } from '../lib/toast';
@@ -158,6 +158,98 @@ export function DeletionCalendar({ tasks, onClose }: { tasks: DownloadTask[]; on
   );
 }
 
+const REPEAT: Record<DlSchedule['repeat'], string> = { once: 'Once', daily: 'Every day', weekly: 'Every week', monthly: 'Every month' };
+const WHAT: Record<DlSchedule['what'], string> = { all: 'Every download', watched: 'Watched and read ones' };
+const pad2 = (n: number) => String(n).padStart(2, '0');
+const dateValue = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+
+/** Clean-ups on a schedule: every download, or only the finished ones, once or again and again. */
+function ScheduledCleanups({ tasks }: { tasks: DownloadTask[] }) {
+  const list = useDlSchedules();
+  const watch = useAppState((s) => s.watch);
+  const readPos = useAppState((s) => s.readPos);
+  const settings = useAppState((s) => s.settings);
+  const downloadRules = useAppState((s) => s.downloadRules);
+  const [adding, setAdding] = useState(false);
+  const [what, setWhat] = useState<DlSchedule['what']>('watched');
+  const [repeat, setRepeat] = useState<DlSchedule['repeat']>('weekly');
+  const [date, setDate] = useState(() => dateValue(inDays(1)));
+  const [time, setTime] = useState('03:00');
+  const [spareKept, setSpareKept] = useState(true);
+  const [y, mo, d] = date.split('-').map(Number);
+  const [h, mi] = time.split(':').map(Number);
+  const at = date && time ? new Date(y, mo - 1, d, h, mi).getTime() : NaN;
+  const ok = at > Date.now();
+  const st = { watch, readPos, settings, downloadRules };
+  /** What it would take if it ran now, as a hint. */
+  const now = (s: DlSchedule) => scheduleTakes(s, tasks, st);
+  return (
+    <div className="dlx-opt dlx-sched">
+      <div>
+        <b>Scheduled clean-ups</b>
+        <div className="muted small">
+          Delete every download, or only the episodes you watched and chapters you read, at a time you choose: once, or every day, week or month. Anything still downloading or open stays.
+        </div>
+        {list.length > 0 && (
+          <div className="dlx-sched-list">
+            {list.map((s) => {
+              const n = now(s);
+              return (
+                <div key={s.id} className="dlx-cal-row">
+                  <div>
+                    <b>{WHAT[s.what]}</b>
+                    <div className="muted small">
+                      {REPEAT[s.repeat]} · next {whenText(s.at)}
+                      {s.spareKept ? ' · Kept ones stay' : ''} · now {n.length ? `${countOf(n)}, ${formatBytes(sizeOf(n))}` : 'nothing to delete'}
+                    </div>
+                  </div>
+                  <button className="btn sm glass" onClick={() => removeSchedule(s.id)} aria-label={`Remove the clean-up of ${WHAT[s.what].toLowerCase()}`}>
+                    Remove
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {adding ? (
+          <div className="dlx-sched-form">
+            <select className="input glass" value={what} onChange={(e) => setWhat(e.target.value as DlSchedule['what'])} aria-label="What to delete">
+              {Object.entries(WHAT).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <select className="input glass" value={repeat} onChange={(e) => setRepeat(e.target.value as DlSchedule['repeat'])} aria-label="How often">
+              {Object.entries(REPEAT).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <input type="date" className="input glass" value={date} min={dateValue(new Date())} onChange={(e) => setDate(e.target.value)} aria-label={repeat === 'once' ? 'Day' : 'First day'} />
+            <input type="time" className="input glass" value={time} onChange={(e) => setTime(e.target.value)} aria-label="Time" />
+            <Toggle checked={spareKept} onChange={setSpareKept} label="Kept downloads stay" />
+            <span className="small muted">Kept downloads stay</span>
+            {what === 'all' && <p className="err-text small">Every download on this device{spareKept ? ' except the ones marked Keep' : ''} is deleted each time it runs.</p>}
+            {!ok && <p className="err-text small">Pick a time that is still to come.</p>}
+            <div className="form-actions">
+              <button className="btn sm glass" onClick={() => setAdding(false)}>Cancel</button>
+              <button
+                className="btn sm primary"
+                disabled={!ok}
+                onClick={() => {
+                  addSchedule({ what, repeat, at, spareKept });
+                  setAdding(false);
+                  toast(`${WHAT[what]}: deleted ${repeat === 'once' ? '' : REPEAT[repeat].toLowerCase() + ', first '}${whenText(at)}`, 'success');
+                }}
+              >
+                <ICalendar size={14} /> Schedule
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button className="btn sm glass dlx-sched-add" onClick={() => setAdding(true)}>
+            <ICalendar size={14} /> Add a clean-up
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const CLEAN: [string, string][] = [
   ['-1', 'Never'],
   ['0', 'Right after'],
@@ -185,6 +277,7 @@ export function DownloadOptions({ tasks, onClose }: { tasks: DownloadTask[]; onC
   const next = useAppState((s) => s.settings.autoDownloadNext);
   const maxHeight = useAppState((s) => s.settings.dlMaxHeight);
   const wifiOnly = useAppState((s) => s.settings.dlWifiOnly);
+  const autoResume = useAppState((s) => s.settings.dlAutoResume);
   return (
     <Dialog title="Download options" onClose={onClose}>
       <div className="dlx-form">
@@ -206,6 +299,7 @@ export function DownloadOptions({ tasks, onClose }: { tasks: DownloadTask[]; onC
             <button className="btn sm danger" onClick={() => (updateSettings({ dlCleanDays: ask.days }), setAsk(null))}>Delete and turn on</button>
           </div>
         )}
+        <ScheduledCleanups tasks={tasks} />
         <div className="dlx-opt">
           <div>
             <b>Picture quality</b>
@@ -233,6 +327,15 @@ export function DownloadOptions({ tasks, onClose }: { tasks: DownloadTask[]; onC
             <div className="muted small">Keeps every page exactly as the source sends it. Off: big pages become smaller JPEGs, which saves space. Applies to new downloads.</div>
           </div>
           <Toggle checked={original} onChange={(v) => updateSettings({ dlOriginalPages: v })} label="Original manga pages" />
+        </div>
+        <div className="dlx-opt">
+          <div>
+            <b>Continue paused downloads by themselves</b>
+            <div className="muted small">
+              Off: a download you pause stays paused until you press Continue. On: paused downloads carry on when Lumina starts or the connection comes back.
+            </div>
+          </div>
+          <Toggle checked={!!autoResume} onChange={(v) => updateSettings({ dlAutoResume: v })} label="Continue paused downloads by themselves" />
         </div>
         <div className="dlx-opt">
           <div>

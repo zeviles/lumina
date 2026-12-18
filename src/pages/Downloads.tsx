@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { DownloadTask } from '../types';
 import { navigate, openPlayer, openReader } from '../nav';
 import { formatBytes, cx } from '../lib/util';
-import { downloadGroup, downloadPace, downloadProblem, willRetry, isActive, isFailed, kindOf, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
+import { downloadGroup, downloadPace, downloadProblem, willRetry, isActive, isFailed, kindOf, pauseDownload, retryDownload, retryFailed, useDownloadTasks } from '../lib/downloads';
 import { deletionOf, finishedAt, setKeep } from '../lib/downloadRules';
 import { episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { usePersisted } from '../lib/persist';
@@ -314,7 +314,9 @@ function Shelf({ tasks, groups, facts, picked, setPicked, toggle, setDialog, ret
                 onClick={() => {
                   // The queue first, or it would fill the places that come free.
                   pauseSeries();
-                  running.forEach((t) => void window.lumina.dl.cancel(t.id));
+                  running.forEach(pauseDownload);
+                  // Failed ones about to try again by themselves are paused too.
+                  tasks.filter(willRetry).forEach(pauseDownload);
                 }}
               >
                 <IPause size={14} /> Pause all
@@ -476,7 +478,7 @@ function NowRow({ t }: { t: DownloadTask }) {
         </div>
         <div className="muted small">{t.status === 'queued' ? 'Waiting for its turn' : line.filter(Boolean).join(' · ')}</div>
       </div>
-      <button className="icon-btn" title="Pause: continues where it stopped" aria-label="Pause" onClick={() => void window.lumina.dl.cancel(t.id)}>
+      <button className="icon-btn" title="Pause: Continue carries on where it stopped" aria-label="Pause" onClick={() => pauseDownload(t)}>
         <IPause size={18} />
       </button>
     </div>
@@ -683,13 +685,13 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
               </button>
               {!picked && (
                 <div className="dlx-unit-acts">
-                  {isActive(t) && (
-                    <button className="icon-btn" title="Pause" aria-label={`Pause ${unitName(t)}`} onClick={() => void window.lumina.dl.cancel(t.id)}>
+                  {(isActive(t) || willRetry(t)) && (
+                    <button className="icon-btn" title="Pause" aria-label={`Pause ${unitName(t)}`} onClick={() => pauseDownload(t)}>
                       <IPause size={17} />
                     </button>
                   )}
                   {isFailed(t) && (
-                    <button className="icon-btn" title="Resume: continues where it stopped" aria-label={`Resume ${unitName(t)}`} disabled={busy === t.id} onClick={() => retryOne(t)}>
+                    <button className="icon-btn" title="Continue: carries on where it stopped" aria-label={`Continue ${unitName(t)}`} disabled={busy === t.id} onClick={() => retryOne(t)}>
                       {busy === t.id ? <Spinner size={16} /> : <IRefresh size={17} />}
                     </button>
                   )}
