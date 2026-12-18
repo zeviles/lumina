@@ -411,6 +411,8 @@ input[type='range'] { accent-color: var(--primary); }
 .menu button { text-align: left; padding: 8px 12px; border-radius: 10px; white-space: nowrap; }
 .menu button:hover { background: rgba(255,255,255,0.1); }
 .menu button.on { color: var(--primary-2); font-weight: 700; }
+.menu .sub-remove { margin-left: 10px; padding: 0 6px; border-radius: 6px; opacity: 0.6; font-weight: 700; }
+.menu .sub-remove:hover, .menu .sub-remove:focus-visible { opacity: 1; background: rgba(255,107,138,0.25); }
 .player-center { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
 .player-error { pointer-events: auto; display: flex; flex-direction: column; gap: 10px; padding: 22px 26px; max-width: 460px; text-align: center; align-items: center; }
 
@@ -976,6 +978,7 @@ html.window-effect .grain { display: none; }
 .party-safe { display: flex; gap: 6px; align-items: center; font-size: 11.5px; color: #bfe8cf; opacity: .85; }
 .party-connecting { display: flex; gap: 10px; align-items: center; padding: 16px 4px; color: var(--muted, #a9a3c6); }
 .party-invite { display: flex; gap: 8px; align-items: center; }
+.party-back { width: 100%; justify-content: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .party-invite code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 7px 9px; border-radius: 9px; background: rgba(0,0,0,0.3); border: 1px dashed rgba(255,255,255,0.2); user-select: all; }
 .party-members { display: flex; flex-direction: column; gap: 4px; max-height: 190px; overflow: auto; }
 .party-member { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 10px; font-size: 13px; }
@@ -2082,3 +2085,28 @@ html.window-effect .bg-shader { opacity: 0.35; }
   .sd-foot .sd-sum-top strong { font-size: 20px; }
   .sd-foot .form-actions .btn { flex: 1; justify-content: center; }
 }
+
+/* ───── 1.0.4: Lumina's browser ───── */
+.site-browser { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; background: #0d0b16; padding-top: var(--sat); padding-bottom: var(--sab); }
+.site-bar { flex: none; display: flex; align-items: center; gap: 4px; height: 48px; padding: 0 10px; -webkit-app-region: drag; }
+.os-win32 .site-bar, .os-linux .site-bar { padding-right: 150px; }
+.site-bar > * { -webkit-app-region: no-drag; }
+.site-addr { flex: 1; min-width: 0; display: flex; align-items: center; gap: 9px; height: 34px; margin-left: 6px; padding: 0 14px; border-radius: 17px; }
+.site-addr input { flex: 1; min-width: 0; background: none; border: 0; outline: none; color: inherit; font: inherit; font-size: 13.5px; }
+.site-note { flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 12px 8px; font-size: 13px; }
+.site-note span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-slot { flex: 1; min-height: 0; overflow-y: auto; }
+.site-msg { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; }
+.site-start { max-width: 980px; margin: 0 auto; padding: 28px 20px 40px; }
+.site-start h2 { margin: 0 0 6px; }
+.site-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin: 20px 0 26px; }
+.site-tile { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 16px; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.site-tile:hover { background: rgba(255, 255, 255, 0.09); }
+.site-tile span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.site-clear { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+
+/* ───── 1.0.4: replacing a source ───── */
+.replace-src { display: flex; flex-direction: column; gap: 16px; }
+.replace-src p { margin: 0; }
+.replace-hit { display: flex; align-items: center; gap: 14px; min-height: 52px; }
+.replace-off { display: flex; align-items: center; justify-content: space-between; gap: 14px; }

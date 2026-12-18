@@ -4,7 +4,8 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
+import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, saveDelay } from '../lib/ownSubs';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
@@ -21,7 +22,7 @@ import { downloadAhead } from '../lib/downloads';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
-import { attachPartyPlayer, getParty, partyLocalAction, partySeeking, partyResync, usePartyState } from '../lib/party';
+import { attachPartyPlayer, backToScreening, getParty, partyLocalAction, partySeeking, partyResync, usePartyState } from '../lib/party';
 import { PartyPanel } from '../components/PartyPanel';
 
 interface SubTrack {
@@ -31,6 +32,8 @@ interface SubTrack {
   src: string;
   /** hls.js subtitle track id, for subtitles that come inside the stream. */
   hlsId?: number;
+  /** A file you added to this download yourself (ownSubs.ts): it can be removed again. */
+  ownId?: string;
 }
 
 /**
@@ -223,7 +226,16 @@ export function Player(props: PlayerProps) {
     const f = localStorage.getItem('lumina.fit') as Fit | null;
     return f && f in FIT_LABEL ? f : 'contain';
   });
-  const [subDelay, setSubDelay] = useState(0);
+  // Subtitles that are early or late on a source usually are for every episode: the delay is kept per show and source.
+  const delayK = delayKey(mediaId, online ? props.extId : 'download');
+  const [subDelay, setSubDelay] = useState(() => savedDelay(delayK));
+  useEffect(() => setSubDelay(savedDelay(delayK)), [delayK]);
+  const nudgeDelay = (by: number) => {
+    const v = Math.round((subDelay + by) * 10) / 10;
+    setSubDelay(v);
+    saveDelay(delayK, v);
+    toast(`Subtitle delay ${v > 0 ? '+' : ''}${v.toFixed(1)} s${v ? ' (kept for this show)' : ''}`, 'info', undefined, 1500);
+  };
   const [skips, setSkips] = useState<SkipRange[]>([]);
   const skipLen = useRef(0); // the video length the skip times were fetched for
   const [brightness, setBrightness] = useState(1);
@@ -778,12 +790,15 @@ export function Player(props: PlayerProps) {
               return null;
             }
           }),
-        ).then((l) => {
+        ).then(async (l) => {
           const ok = l.filter((x): x is NonNullable<typeof x> => !!x);
-          return nameTracks(
+          const named: SubTrack[] = nameTracks(
             ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.file, src: got.src })),
             ok.map(({ got }) => got.detected),
           );
+          // Files you added to this download yourself.
+          const own = (await ownSubs(task.id).catch(() => [])).map((o) => ({ label: `${o.label} · Yours`, src: vttBlobUrl(o.vtt), ownId: o.id }));
+          return [...named, ...own];
         });
       } else {
         src = await playableUrl(stream!.url, stream!.headers);
@@ -1026,14 +1041,30 @@ export function Player(props: PlayerProps) {
 
   const loadSubFile = async (f: File) => {
     try {
-      const src = vttBlobUrl(await f.text());
-      setSubs((prev) => [...prev, { label: f.name.replace(/\.[^.]+$/, ''), src }]);
+      const vtt = toVtt(await f.text());
+      if (!/-->/.test(vtt)) throw new Error('no subtitle lines in it');
+      const label = f.name.replace(/\.[^.]+$/, '');
+      // A download keeps the file: it's there again next time (Remove in this menu takes it away).
+      const own = task ? await addOwnSub(task.id, label, vtt).catch(() => null) : null;
+      const src = vttBlobUrl(vtt);
+      // The same file added again replaces the older copy.
+      const rest = own ? subs.filter((s) => !(s.ownId && s.label === `${label} · Yours`)) : subs;
+      setSubs([...rest, { label: own ? `${label} · Yours` : label, src, ownId: own?.id }]);
       subChosen.current = true;
-      setActiveSub(subs.length);
-      toast(`Loaded subtitles: ${f.name}`, 'success');
+      setActiveSub(rest.length);
+      toast(own ? `Subtitles added to this download: ${f.name}` : `Loaded subtitles: ${f.name}`, 'success');
     } catch (e: any) {
       toast(`Couldn't read that subtitle file: ${e.message}`, 'error');
     }
+  };
+  const removeSub = (i: number) => {
+    const s = subs[i];
+    if (!s?.ownId || !task) return;
+    void removeOwnSub(task.id, s.ownId);
+    URL.revokeObjectURL(s.src);
+    setSubs((prev) => prev.filter((_, k) => k !== i));
+    setActiveSub((a) => (a === i ? -1 : a > i ? a - 1 : a));
+    toast('Subtitles removed from this download.');
   };
 
   useEffect(() => {
@@ -1598,6 +1629,9 @@ export function Player(props: PlayerProps) {
     savePosition();
     if (document.fullscreenElement) void document.exitFullscreen();
     closePlayer();
+    // Still in the party: nothing reopens the episode by itself while it just plays on, so offer the way back.
+    const pt = getParty();
+    if (pt.status === 'live' && pt.playing) toast('You left the screening. The party goes on.', 'info', { label: 'Back to it', run: () => void backToScreening() }, 20_000);
   };
 
   useEffect(() => {
@@ -1663,10 +1697,10 @@ export function Player(props: PlayerProps) {
           setRate((r) => SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(r) + 1)] ?? 1);
           break;
         case 'z':
-          setSubDelay((d) => Math.round((d - 0.1) * 10) / 10);
+          nudgeDelay(-0.1);
           break;
         case 'x':
-          setSubDelay((d) => Math.round((d + 0.1) * 10) / 10);
+          nudgeDelay(0.1);
           break;
         case 'a':
           setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain'));
@@ -1680,6 +1714,7 @@ export function Player(props: PlayerProps) {
           break;
         case 'Escape':
           if (showKeys) setShowKeys(false);
+          else if (partyOpen) setPartyOpen(false);
           else if (upNext != null) setUpNext(null);
           else if (menu !== 'none') setMenu('none');
           else if (!document.fullscreenElement) close();
@@ -2248,15 +2283,28 @@ export function Player(props: PlayerProps) {
                     }}
                   >
                     {s.label}
+                    {s.ownId && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        className="sub-remove"
+                        title="Remove from this download"
+                        aria-label={`Remove ${s.label}`}
+                        onClick={(e) => (e.stopPropagation(), removeSub(i))}
+                        onKeyDown={(e) => e.key === 'Enter' && (e.stopPropagation(), removeSub(i))}
+                      >
+                        ×
+                      </span>
+                    )}
                   </button>
                 ))}
                 {!allSubs.length && <span className="muted small">No subtitle tracks</span>}
-                <button onClick={() => subFileRef.current?.click()}>Load file… (SRT / VTT / ASS)</button>
+                <button onClick={() => subFileRef.current?.click()}>{task ? 'Add a file to this download… (SRT / VTT / ASS)' : 'Load file… (SRT / VTT / ASS)'}</button>
                 <div className="menu-row">
                   <span>Delay</span>
-                  <button onClick={() => setSubDelay((d) => Math.round((d - 0.1) * 10) / 10)} title="Z">−</button>
+                  <button onClick={() => nudgeDelay(-0.1)} title="Z">−</button>
                   <b>{subDelay.toFixed(1)}s</b>
-                  <button onClick={() => setSubDelay((d) => Math.round((d + 0.1) * 10) / 10)} title="X">+</button>
+                  <button onClick={() => nudgeDelay(0.1)} title="X">+</button>
                 </div>
                 <div className="menu-row">
                   <span>Size</span>

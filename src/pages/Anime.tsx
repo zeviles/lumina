@@ -40,7 +40,8 @@ import { SeriesDialog } from '../components/SeriesDialog';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
 import { Cover } from '../components/Cover';
 import { askDevices } from '../lib/devices';
-import { ICheck, IDownload, IFilm, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
+import { SITE_MAY_HELP, openSourceSite } from '../lib/siteBrowser';
+import { ICheck, IDownload, IFilm, IGlobe, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
 
 const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
 
@@ -843,7 +844,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       const pool = new Map<string, ExtSearchItem>();
       const st1 = getState();
       const audioNow = st1.settings.audio;
-      const own = gatherSearch(extId, searchQueries(media).slice(0, 5), (l) => {
+      const own = gatherSearch(extId, searchQueries(media).slice(0, 7), (l) => {
         const best = rankMatches(l, media, audioNow)[0];
         return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
       });
@@ -1045,8 +1046,13 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           </span>
         )}
         {!mapping && autoState === 'failed' && autoError && (
-          <button className="btn sm glass" onClick={() => (clearSourceDown(extId), setAutoRetry((x) => x + 1))}>
+          <button className="btn sm glass" onClick={() => (clearSourceDown(extId, autoError), setAutoRetry((x) => x + 1))}>
             <IRefresh size={14} /> {NEEDS_CHECK.test(autoError) ? 'Do the check' : 'Retry'}
+          </button>
+        )}
+        {!mapping && autoState === 'failed' && SITE_MAY_HELP.test(autoError) && installed[extId] && (
+          <button className="btn sm glass" onClick={() => void openSourceSite(installed[extId], () => setAutoRetry((x) => x + 1))} title="Open its site inside Lumina to do its check or log in">
+            <IGlobe size={14} /> Open site
           </button>
         )}
         <button className="btn sm glass" onClick={() => setMatcher(true)}>

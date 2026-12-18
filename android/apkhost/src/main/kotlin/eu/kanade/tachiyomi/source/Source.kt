@@ -22,6 +22,14 @@ interface Source {
     val lang: String
         get() = ""
 
+    /** extensions-lib 1.7: [lang] as a language tag. */
+    val language: String
+        get() = when (lang) {
+            "all" -> "mul"
+            "", "other" -> "und"
+            else -> lang
+        }
+
     // Lumina: newer Mihon extensions ask any Source; catalogue sources answer for real.
     val supportsLatest: Boolean get() = false
 

@@ -123,6 +123,7 @@ public class LuminaNativePlugin extends Plugin {
             boolean ok = app.lumina.apkhost.CfSolver.INSTANCE.solve(getContext(), url, userAgent, new HashMap<>(), call.getString("old", null));
             JSObject r = new JSObject();
             r.put("ok", ok);
+            r.put("refused", !ok && app.lumina.apkhost.CfSolver.INSTANCE.refused(url));
             r.put("later", !ok && app.lumina.apkhost.CfSolver.INSTANCE.wantsTap(url));
             r.put("userAgent", userAgent);
             String c = CookieManager.getInstance().getCookie(url);
@@ -131,11 +132,36 @@ public class LuminaNativePlugin extends Plugin {
         });
     }
 
+    /** Lumina's own browser (SiteBrowser.kt). Answers once it's closed, with the site's cookies. */
+    @PluginMethod
+    public void browse(PluginCall call) {
+        String url = call.getString("url", "");
+        if (url == null || !url.matches("(?i)^https?://.+")) {
+            call.reject("Only web addresses (http or https) can be opened");
+            return;
+        }
+        Activity act = getActivity();
+        act.runOnUiThread(() -> {
+            try {
+                app.lumina.apkhost.SiteBrowser.INSTANCE.open(act, url, () -> {
+                    JSObject r = new JSObject();
+                    String c = CookieManager.getInstance().getCookie(url);
+                    r.put("cookie", c == null ? "" : c);
+                    r.put("userAgent", android.webkit.WebSettings.getDefaultUserAgent(getContext()));
+                    call.resolve(r);
+                    return kotlin.Unit.INSTANCE;
+                });
+            } catch (Exception e) {
+                call.reject("The browser couldn't be opened: " + e.getMessage());
+            }
+        });
+    }
+
     /** Whether a check may be shown: while watching or reading, or for a minute after Retry. */
     @PluginMethod
     public void cfMayShow(PluginCall call) {
         if (call.getData().has("watching")) app.lumina.apkhost.CfSolver.INSTANCE.setWatching(Boolean.TRUE.equals(call.getBoolean("watching", false)));
-        else app.lumina.apkhost.CfSolver.INSTANCE.setAllowUntil(System.currentTimeMillis() + 60_000L);
+        else app.lumina.apkhost.CfSolver.INSTANCE.allow(call.getString("host", ""));
         call.resolve();
     }
 

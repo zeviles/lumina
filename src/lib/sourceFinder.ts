@@ -40,7 +40,7 @@ export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, lat
 }
 
 /** Looks for the title on one source: the first few names it goes by, at once. */
-export async function matchOn(extId: string, media: Media, queries = 3): Promise<ExtSearchItem | null> {
+export async function matchOn(extId: string, media: Media, queries = 5): Promise<ExtSearchItem | null> {
   const audio = getState().settings.audio;
   const { pool } = await gatherSearch(extId, searchQueries(media).slice(0, queries), (l) => {
     const best = rankMatches(l, media, audio)[0];
@@ -205,7 +205,7 @@ async function joinParts(media: Media, extId: string, itemId: string, audio: Aud
   }
   const names = [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter((t): t is string => !!t);
   const pool = new Map<string, ExtSearchItem>();
-  for (const q of searchQueries(media).slice(0, 3)) {
+  for (const q of searchQueries(media).slice(0, 5)) {
     for (const r of await searchSource(extId, q).catch(() => [] as ExtSearchItem[])) pool.set(r.id, r);
   }
   const base = baseItemId(itemId);
@@ -259,6 +259,8 @@ const trials = (): string[] => {
   }
 };
 const setTrials = (ids: string[]) => localStorage.setItem(TRIALS_KEY, JSON.stringify([...new Set(ids)]));
+/** About to be trial-installed: removed at the next start if the app closes before you decide. */
+export const addTrial = (id: string) => setTrials([...trials(), id]);
 /** Removes a trial extension (unless you've installed it for real since). */
 export async function dropTrial(id: string) {
   setTrials(trials().filter((x) => x !== id));
@@ -306,7 +308,7 @@ export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: 
   return firstHit(
     candidates.map((meta) => async () => {
       if (!alive()) return null;
-      setTrials([...trials(), meta.id]);
+      addTrial(meta.id);
       let installed: ExtMeta | undefined;
       try {
         installed = (await window.lumina.ext.install(meta))[meta.id];

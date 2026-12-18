@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { clearExtLog, compareVersions, useExtLog } from '../lib/extensions';
-import { availableMap, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
+import { availableMap, extUpdates, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
 import { setShowAdult } from '../lib/pin';
 import { normalizeRepoInput } from '../lib/repoParse';
 import { isPbUrl } from '../lib/pbRepo';
@@ -12,7 +12,9 @@ import { getState, setState, useAppState } from '../state';
 import type { ContentType, ExtMeta, ExtSettingField, RepoResult } from '../types';
 import { Modal, Segmented, Spinner, Toggle } from '../components/ui';
 import { SourceIcon, extIconCandidates, repoIconCandidates } from '../components/SourceIcon';
-import { ICheck, IExternal, IMore, IPlus, IRefresh, ISearch, ISettings, IShield, ITrash, IWarn } from '../components/icons';
+import { ReplaceSource } from '../components/ReplaceSource';
+import { openSourceSite } from '../lib/siteBrowser';
+import { ICheck, IExternal, IGlobe, IMore, IPlus, IRefresh, ISearch, ISettings, IShield, ITrash, IWarn } from '../components/icons';
 import { usePersisted } from '../lib/persist';
 
 type Tab = 'installed' | 'available' | 'repos';
@@ -40,6 +42,7 @@ export function Extensions() {
   const [settingsFor, setSettingsFor] = useState<ExtMeta | null>(null);
   const [logFor, setLogFor] = useState<ExtMeta | null>(null);
   const [adding, setAdding] = useState(false);
+  const [replacing, setReplacing] = useState<ExtMeta | null>(null);
   const [menuFor, setMenuFor] = useState<string | null>(null);
 
   useEffect(() => {
@@ -76,6 +79,16 @@ export function Extensions() {
     } finally {
       setBusy(null);
     }
+  };
+  /** Asks every repository for newer versions and says what came out. */
+  const checkNow = async () => {
+    const res = await refreshRepos(true).catch(() => null);
+    const n = extUpdates(getState().installed, res).length;
+    const bad = res ? res.filter((r) => r.error) : null;
+    if (!bad) toast("Couldn't check for updates. Check your connection and try again.", 'error');
+    else if (n) toast(`${n} extension update${n === 1 ? '' : 's'} found`, 'success');
+    else if (bad.length) toast(`No updates found, but ${bad.map((r) => repoLabel(r.url)).join(', ')} couldn't be read`, 'error');
+    else toast('All your extensions are up to date', 'success');
   };
   const setEnabled = (id: string, on: boolean) =>
     setState('disabledExts', on ? disabled.filter((x) => x !== id) : [...new Set([...disabled, id])]);
@@ -162,6 +175,12 @@ export function Extensions() {
                       <button role="menuitem" onClick={() => (setMenuFor(null), setSettingsFor(e))}>
                         <ISettings size={16} /> Settings
                       </button>
+                      <button role="menuitem" onClick={() => (setMenuFor(null), void openSourceSite(e))}>
+                        <IGlobe size={16} /> Open site
+                      </button>
+                      <button role="menuitem" onClick={() => (setMenuFor(null), setReplacing(e))}>
+                        <ISearch size={16} /> Find a replacement
+                      </button>
                       <button role="menuitem" onClick={() => (setMenuFor(null), setLogFor(e))}>
                         <IWarn size={16} /> Error log
                       </button>
@@ -209,13 +228,14 @@ export function Extensions() {
           <button className="btn sm glass" onClick={() => setAdding(true)} title="Add one extension from a link or a file">
             <IPlus size={16} /> Add
           </button>
-          <button className="icon-btn glass" onClick={() => refreshRepos(true)} title="Check repositories for updates">
-            {loading ? <Spinner size={18} /> : <IRefresh size={18} />}
+          <button className="btn sm glass" disabled={loading} onClick={() => void checkNow()} title="Check your repositories for newer versions">
+            {loading ? <Spinner size={16} /> : <IRefresh size={16} />} Check for updates
           </button>
         </div>
       </div>
 
       <SyncBar />
+      {replacing && <ReplaceSource source={replacing} onClose={() => setReplacing(null)} />}
 
       <div className="ext-tabs">
         <Segmented<Tab>

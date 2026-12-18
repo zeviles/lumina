@@ -281,7 +281,8 @@ export function attachPartyPlayer(h: PartyPlayerHandle | null) {
     }
     void hostBroadcastNow();
   } else if (snap.role === 'guest') {
-    if (snap.playing) applyToPlayer(snap.playing);
+    // The last state may be minutes old (rejoining after closing the player): count the time since it was sent.
+    if (snap.playing) applyToPlayer(snap.playing, heardFrom ? Math.max(0, Date.now() - heardFrom) : undefined);
     watchReady();
   }
 }
@@ -396,10 +397,14 @@ const stalled = new Map<string, string>();
 /** The party is paused because someone is buffering (not because someone pressed pause). */
 let holding = false;
 let holdTimer: number | undefined;
-/** Longest the party waits for one person: after this it goes on, and they catch up on their own. */
-const HOLD_MAX_MS = 20_000;
-/** One person holding the party up this often (within STALL_WINDOW_MS) has a slow link: the party plays on. */
-const STALL_LIMIT = 2;
+/**
+ * Longest the party waits for one person: after this it goes on, and they catch up on their own. (It was 20 s, and
+ * after two waits in 10 minutes the party stopped waiting at all: one person kept buffering while the others played
+ * on, and the party drifted apart. Now everyone always waits; each stall also lowers that person's quality.)
+ */
+const HOLD_MAX_MS = 60_000;
+/** Only a connection that keeps failing this often (within STALL_WINDOW_MS) is left to catch up on its own. */
+const STALL_LIMIT = 12;
 const STALL_WINDOW_MS = 10 * 60_000;
 const stallHistory = new Map<string, number[]>();
 const toldSlow = new Set<string>();
@@ -411,14 +416,12 @@ const curKey = () => {
 };
 function hostStall(id: string, name: string, key: string, at?: number) {
   if (snap.role !== 'host' || gate || key !== curKey() || !player) return;
-  // Never got this episode going yet: the start was already held for them, they come in once it plays.
-  if (id !== 'host' && !loaded.has(`${id}|${key}`)) return;
-  // Pausing everyone again and again for one slow connection is worse than letting that person catch up.
+  // A stall means it played here before: its "ready" may have been lost or come before the host's episode key.
+  if (id !== 'host') loaded.add(`${id}|${key}`);
+  // Only a connection that fails over and over is left to catch up by itself (the host's own stalls always wait).
   const now = Date.now();
   const past = (stallHistory.get(id) ?? []).filter((t) => now - t < STALL_WINDOW_MS);
-  // (The host's own stalls are waited for more often: the others follow its position, which isn't moving anyway.)
-  if (past.length >= (id === 'host' ? 6 : STALL_LIMIT)) {
-    if (id === 'host') return;
+  if (id !== 'host' && past.length >= STALL_LIMIT) {
     if (!toldSlow.has(id)) {
       toldSlow.add(id);
       const text = `${name}'s connection is slow: the party keeps playing and they catch up.`;
@@ -1614,6 +1617,18 @@ async function onRemotePlayback(p: PartyPlayback | null, travelMs?: number) {
   } finally {
     setTimeout(() => opening === k && (opening = ''), 4000);
   }
+}
+
+/**
+ * Back into the party's episode after closing the player (Esc, the back button). The host only sends its state when
+ * something changes, so nothing else would reopen it while the episode just plays on.
+ */
+export function backToScreening(): boolean {
+  const p = snap.playing;
+  if (snap.status !== 'live' || !p) return false;
+  opening = `${p.mediaId}:${p.ep}`;
+  void openForGuest(p).finally(() => setTimeout(() => (opening = ''), 4000));
+  return true;
 }
 
 /** Set when the guest has to pick a source first; the episode list jumps to it once loaded. */

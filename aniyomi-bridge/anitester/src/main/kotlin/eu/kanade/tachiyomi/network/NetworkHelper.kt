@@ -9,6 +9,7 @@ package eu.kanade.tachiyomi.network
  */
 
 import android.content.Context
+import app.lumina.FallbackDns
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
@@ -26,6 +27,7 @@ class NetworkHelper(context: Context) {
     val client by lazy {
         val builder = OkHttpClient.Builder()
             .cookieJar(cookieManager)
+            .dns(FallbackDns)
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

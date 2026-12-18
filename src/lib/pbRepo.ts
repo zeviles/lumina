@@ -118,9 +118,15 @@ const IMAGE_RE = /\.(?:png|jpe?g|webp|gif|avif|svg|ico)(?:$|[?#])/i;
 const EXT_FILE_RE = /\.(?:apk|js)(?:$|[?#])/i;
 const HEX64 = /^[a-f0-9]{64}$/i;
 
+/**
+ * Files that are never a repository. Mihon's index.pb lists a .jar next to every .apk, on a github.com/…/releases
+ * link: those were taken for repositories, and every update check downloaded dozens of them before it went on.
+ */
+const OTHER_FILE_RE = /\.(?:jar|aar|dex|zip|idsig|asc|sig|sha256|txt|md)(?:$|[?#])/i;
+
 /** Does this link look like an extension repository (rather than a cover image or a website)? */
 export function looksLikeRepoUrl(u: string): boolean {
-  if (IMAGE_RE.test(u) || EXT_FILE_RE.test(u)) return false;
+  if (IMAGE_RE.test(u) || EXT_FILE_RE.test(u) || OTHER_FILE_RE.test(u)) return false;
   return (
     /\/index(?:\.min)?\.json(?:$|[?#])/i.test(u) ||
     /\/repo\/?(?:$|[?#])/i.test(u) || // Mihon/Aniyomi repo base URLs (…/extensions/repo)

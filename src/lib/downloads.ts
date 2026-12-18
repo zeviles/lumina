@@ -2,6 +2,7 @@
 // A chapter or episode is never downloaded twice: one that is finished or running is left alone, and one that
 // failed (a dropped connection, a source that timed out) is retried in place, keeping the pages or segments
 // it already saved. Retrying asks the source for fresh links first, since old ones often expire.
+import { dropOwnSubs } from './ownSubs';
 import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
 import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourcePages, sourceStreams } from './extensions';
@@ -96,6 +97,7 @@ export async function removeDownloads(list: DownloadTask[]): Promise<{ count: nu
       console.warn('Could not delete download', t.id, e);
       continue;
     }
+    void dropOwnSubs(t.id); // subtitle files you added to it
     count++;
     bytes += t.bytes;
     paces.delete(t.id);

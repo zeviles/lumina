@@ -6,13 +6,13 @@ import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
 import { EXT_METHODS, indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { base64Bytes } from '../lib/pbRepo';
-import { getWithFallback, githubMirrors, isReachError } from '../lib/netFallback';
+import { checkNotBlockPage, getWithFallback, githubMirrors, isReachError } from '../lib/netFallback';
 import { handleBack } from '../nav';
 import { getState } from '../state';
 
 interface NativePlugin {
-  cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; later?: boolean; userAgent: string; cookie: string }>;
-  cfMayShow(o: { watching?: boolean }): Promise<void>;
+  cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; later?: boolean; refused?: boolean; userAgent: string; cookie: string }>;
+  cfMayShow(o: { watching?: boolean; host?: string }): Promise<void>;
   startServer(): Promise<{ port: number }>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
@@ -27,6 +27,7 @@ interface NativePlugin {
   secureSet(o: { key: string; value: string }): Promise<void>;
   setImmersive(o: { on: boolean }): Promise<void>;
   clearCookies(): Promise<void>;
+  browse(o: { url: string }): Promise<{ userAgent: string; cookie: string }>;
   openExternal(o: { url: string }): Promise<void>;
   setPlayerMode(o: { on: boolean }): Promise<void>;
   setBrightness(o: { value: number }): Promise<void>;
@@ -114,6 +115,7 @@ async function httpText(url: string, headers?: Record<string, string>): Promise<
   return getWithFallback(url, async (u) => {
     const r = await CapacitorHttp.get({ url: u, headers, responseType: 'text', ...NET_LIMITS });
     if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
+    checkNotBlockPage(u, r.headers?.['Content-Type'] ?? r.headers?.['content-type']);
     return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
   });
 }
@@ -127,6 +129,7 @@ async function httpBytes(url: string): Promise<Uint8Array> {
   return getWithFallback(url, async (u) => {
     const r = await CapacitorHttp.get({ url: u, responseType: 'arraybuffer', ...NET_LIMITS });
     if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
+    checkNotBlockPage(u, r.headers?.['Content-Type'] ?? r.headers?.['content-type']);
     if (typeof r.data === 'string') return base64Bytes(r.data); // the native layer sends binary as base64
     if (r.data instanceof ArrayBuffer) return new Uint8Array(r.data);
     return new TextEncoder().encode(JSON.stringify(r.data));
@@ -277,6 +280,7 @@ function solveCf(url: string, ua: string | undefined): Promise<CfPass | null> {
     const old = cfPass[origin] ? cfClearance(cfPass[origin].cookie) : undefined;
     job = Native.cfSolve({ url, userAgent: ua, old })
       .then((r) => {
+        if (r.refused) throw new Error(`${new URL(url).hostname} is blocking Lumina: its Cloudflare check passed, then turned its own pass away. Ticking again won't help. Pick another source.`);
         if (r.later) throw new Error(`${new URL(url).hostname} needs a quick check first.`);
         if (!r.ok) return null;
         cfPass[origin] = { ua: r.userAgent, cookie: r.cookie };
@@ -284,7 +288,7 @@ function solveCf(url: string, ua: string | undefined): Promise<CfPass | null> {
         return cfPass[origin];
       })
       .catch((e) => {
-        if (/needs a quick check first/.test(String(e?.message))) throw e;
+        if (/needs a quick check first|is blocking Lumina/.test(String(e?.message))) throw e;
         return null;
       })
       .finally(() => setTimeout(() => cfRunning.delete(origin), 1500));
@@ -505,7 +509,7 @@ export async function installAndroidBridge() {
     repos: { fetch: (urls) => Promise.all(urls.map(fetchRepo)) },
     checks: {
       watching: (on) => void Native.cfMayShow({ watching: on }).catch(() => {}),
-      allow: () => void Native.cfMayShow({}).catch(() => {}),
+      allow: (host) => void Native.cfMayShow({ host: host ?? '' }).catch(() => {}),
     },
     ext: {
       install: async (meta) => {
@@ -618,6 +622,27 @@ export async function installAndroidBridge() {
       onUpdate: (cb) => {
         const h = Native.addListener('dlUpdate', (e) => cb(JSON.parse(e.task)));
         return () => void h.then((x) => x.remove());
+      },
+    },
+    browser: {
+      ownScreen: true,
+      open: async (url) => {
+        const r = await Native.browse({ url });
+        // A check done there counts for JS extensions too (APK ones share the cookies themselves).
+        if (!cfClearance(r.cookie)) return;
+        cfPass[new URL(url).origin] = { ua: r.userAgent, cookie: r.cookie };
+        localStorage.setItem(CF_KEY, JSON.stringify(cfPass));
+      },
+      clear: async () => {
+        for (const k of Object.keys(cfPass)) delete cfPass[k];
+        localStorage.removeItem(CF_KEY);
+        await Native.clearCookies();
+      },
+      siteOf: async (id) => {
+        if (!getState().installed[id]?.apk) return '';
+        const info = await apkOp({ op: 'info', id });
+        const sources: any[] = (info?.sources ?? []).filter((s: any) => /^https?:\/\//i.test(s?.baseUrl ?? ''));
+        return String((sources.find((s) => s.lang === 'en') ?? sources[0])?.baseUrl ?? '');
       },
     },
     openExternal: (url) => Native.openExternal({ url }),

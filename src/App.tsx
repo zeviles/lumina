@@ -2,6 +2,7 @@ import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
+import { SiteBrowser } from './components/SiteBrowser';
 import { accentIsLight, ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { artPalette, useArt, type Palette } from './lib/backdrop';
 import { Backdrop } from './components/Backdrop';
@@ -169,15 +170,20 @@ function useBackgroundJobs() {
     // Keep extensions current (anime and manga, from every repository): now, every hour while the app is open,
     // and when you come back to it after an hour or more.
     let extsAt = 0;
+    let extRetry: ReturnType<typeof setTimeout> | undefined;
     const updateExts = () => {
       if (navigator.onLine === false) return;
       extsAt = Date.now();
-      void autoUpdateExtensions().then((names) => {
+      clearTimeout(extRetry);
+      void autoUpdateExtensions().then(({ names, failed }) => {
+        // A repository that couldn't be reached is asked again in 10 minutes, not in an hour.
+        if (failed) extRetry = setTimeout(updateExts, 10 * 60_000);
         if (names.length) toast(`Updated ${names.length === 1 ? names[0] : `${names.length} extensions`}`, 'success');
       });
     };
     updateExts();
     const extTimer = setInterval(updateExts, 3600_000);
+    window.addEventListener('online', updateExts);
     // Keep search aware of new and upcoming releases: a few seconds after start, then every half hour (it
     // only re-downloads when its copy is 90 minutes old).
     const freshen = () => void refreshTitleIndex().then((changed) => changed && clearSearchCaches());
@@ -228,6 +234,8 @@ function useBackgroundJobs() {
       clearTimeout(discover);
       clearInterval(indexTimer);
       clearInterval(extTimer);
+      clearTimeout(extRetry);
+      window.removeEventListener('online', updateExts);
       clearTimeout(first);
       clearTimeout(watchFirst);
       clearInterval(upd);
@@ -296,7 +304,7 @@ export function App() {
         updateSettings({ railCollapsed: !getState().settings.railCollapsed });
       }
     };
-    const getStateOpen = () => !!document.querySelector('.player, .reader');
+    const getStateOpen = () => !!document.querySelector('.player, .reader, .site-browser');
     window.addEventListener('mouseup', onMouse);
     window.addEventListener('keydown', onKey);
     return () => {
@@ -501,6 +509,7 @@ export function App() {
         {player && <Player key={playerKey} {...player} />}
         {reader && <Reader key={readerKey} {...reader} />}
       </Suspense>
+      <SiteBrowser />
       <PinPromptHost />
       <UpdatePrompt />
       <Toasts />

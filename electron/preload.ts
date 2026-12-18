@@ -77,7 +77,21 @@ contextBridge.exposeInMainWorld('lumina', {
   },
   checks: {
     watching: (on: boolean) => ipcRenderer.send('cf:watching', on),
-    allow: () => ipcRenderer.send('cf:allow'),
+    allow: (host?: string) => ipcRenderer.send('cf:allow', host),
+  },
+  /** Lumina's own browser (electron/siteBrowser.ts). */
+  browser: {
+    open: (url: string, extId?: string) => invoke('browser:open', url, extId),
+    close: () => invoke('browser:close'),
+    clear: () => invoke('browser:clear'),
+    siteOf: (id: string) => invoke('browser:siteOf', id),
+    area: (r: { x: number; y: number; width: number; height: number } | null) => ipcRenderer.send('browser:area', r),
+    do: (what: string) => ipcRenderer.send('browser:do', what),
+    onState: (cb: (s: unknown) => void) => {
+      const l = (_e: unknown, s: unknown) => cb(s);
+      ipcRenderer.on('browser:state', l);
+      return () => ipcRenderer.removeListener('browser:state', l);
+    },
   },
   openExternal: (url: string) => invoke('shell:open', url),
   /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */

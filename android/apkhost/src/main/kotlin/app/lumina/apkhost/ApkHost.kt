@@ -73,6 +73,7 @@ internal class Loaded(
     val version: String,
     val anime: List<AnimeHttpSource>,
     val manga: List<eu.kanade.tachiyomi.source.online.HttpSource>,
+    val codeLoader: ClassLoader,
 ) {
     val isManga get() = manga.isNotEmpty()
 }
@@ -179,6 +180,11 @@ object ApkHost {
             }
             // Check that it loads before it replaces anything.
             val result = info(tmp.path)
+            // Built for a newer extension API: it would break the working version it replaces.
+            if (dest.exists()) {
+                val missing = missingApi(tmp, loaded[tmp.path]!!.codeLoader)
+                if (missing.isNotEmpty()) error("this version needs a newer Lumina, so the one you have was kept (${missing.first().substringAfterLast('.')})")
+            }
             loaded.remove(tmp.path)
             loaded.remove(dest.path)
             dest.delete()
@@ -237,7 +243,7 @@ object ApkHost {
             val anime = instances.filterIsInstance<AnimeHttpSource>()
             val manga = instances.filterIsInstance<eu.kanade.tachiyomi.source.online.HttpSource>()
             if (anime.isEmpty() && manga.isEmpty()) error("The extension has no online sources")
-            Loaded(apk.lastModified(), info.packageName, info.versionName ?: "1.0", anime, manga).also { loaded[apkPath] = it }
+            Loaded(apk.lastModified(), info.packageName, info.versionName ?: "1.0", anime, manga, loader).also { loaded[apkPath] = it }
         }
     }
 }

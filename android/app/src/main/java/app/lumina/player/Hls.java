@@ -103,4 +103,45 @@ final class Hls {
             .replaceAll("(\\d\\d:\\d\\d:\\d\\d),(\\d\\d\\d)", "$1.$2");
         return "WEBVTT\n\n" + body;
     }
+
+    /** ASS "h:mm:ss.cc" to "hh:mm:ss.mmm". */
+    private static String assTime(String t) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+):(\\d\\d):(\\d\\d)[.,](\\d+)").matcher(t.trim());
+        if (!m.find()) return "00:00:00.000";
+        String h = m.group(1).length() < 2 ? "0" + m.group(1) : m.group(1);
+        String ms = (m.group(4) + "000").substring(0, 3);
+        return h + ":" + m.group(2) + ":" + m.group(3) + "." + ms;
+    }
+
+    /**
+     * Any subtitle file a source gives (WebVTT, SRT, ASS / SSA) as WebVTT, like the player reads them (subToVtt in
+     * electron/hls.ts, keep both the same). ASS saved as "SRT with a WebVTT header" left downloads without subtitles.
+     */
+    static String subToVtt(String raw) {
+        String text = raw.replaceFirst("^﻿", "").replace("\r", "");
+        if (text.trim().startsWith("WEBVTT")) return text;
+        boolean ass = java.util.regex.Pattern.compile("^\\[Script Info\\]", java.util.regex.Pattern.MULTILINE | java.util.regex.Pattern.CASE_INSENSITIVE).matcher(text).find()
+            || java.util.regex.Pattern.compile("^Dialogue:", java.util.regex.Pattern.MULTILINE).matcher(text).find();
+        if (!ass) return srtToVtt(text);
+        int events = text.toLowerCase().indexOf("[events]");
+        java.util.regex.Matcher fm = java.util.regex.Pattern.compile("^Format:\\s*(.*)$", java.util.regex.Pattern.MULTILINE).matcher(text.substring(Math.max(0, events)));
+        java.util.List<String> format = new java.util.ArrayList<>();
+        if (fm.find()) for (String f : fm.group(1).split(",")) format.add(f.trim().toLowerCase());
+        else for (String f : new String[] {"layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"}) format.add(f);
+        int iS = format.indexOf("start"), iE = format.indexOf("end"), iT = format.indexOf("text");
+        if (iS < 0 || iE < 0 || iT < 0) return srtToVtt(text);
+        StringBuilder out = new StringBuilder("WEBVTT\n\n");
+        for (String line : text.split("\n")) {
+            if (!line.startsWith("Dialogue:")) continue;
+            String[] parts = line.substring(9).split(",", -1);
+            if (parts.length <= iT) continue;
+            StringBuilder rawBody = new StringBuilder(parts[iT]);
+            for (int k = iT + 1; k < parts.length; k++) rawBody.append(',').append(parts[k]);
+            String b = rawBody.toString();
+            if (b.matches("(?s).*\\{[^}]*\\\\p[1-9].*")) continue; // drawings for on-screen signs, not words
+            String body = b.replaceAll("\\{[^}]*\\}", "").replaceAll("(?i)\\\\N", "\n").replace("\\h", " ").trim();
+            if (!body.isEmpty()) out.append(assTime(parts[iS])).append(" --> ").append(assTime(parts[iE])).append('\n').append(body).append("\n\n");
+        }
+        return out.toString();
+    }
 }

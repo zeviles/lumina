@@ -7,8 +7,17 @@
 /** Errors that mean "couldn't reach the server" (name lookup, connection, offline), not "the server said no". */
 export function isReachError(e: unknown): boolean {
   const msg = String((e as Error)?.message ?? e);
-  return /NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|ENOTFOUND|EAI_AGAIN|EAI_NODATA|Unable to resolve host|No address associated|UnknownHost|INTERNET_DISCONNECTED|NETWORK_IO_SUSPENDED|NETWORK_CHANGED|ADDRESS_UNREACHABLE|CONNECTION_(?:RESET|REFUSED|CLOSED|TIMED_OUT|FAILED|ABORTED)|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|TIMED_OUT|timeout|timed out|failed to connect|Failed to fetch|NetworkError|SocketException|SSLHandshake/i.test(msg);
+  return /NAME_NOT_RESOLVED|NAME_RESOLUTION_FAILED|ENOTFOUND|EAI_AGAIN|EAI_NODATA|Unable to resolve host|No address associated|UnknownHost|INTERNET_DISCONNECTED|NETWORK_IO_SUSPENDED|NETWORK_CHANGED|ADDRESS_UNREACHABLE|CONNECTION_(?:RESET|REFUSED|CLOSED|TIMED_OUT|FAILED|ABORTED)|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|TIMED_OUT|timeout|timed out|failed to connect|Failed to fetch|NetworkError|SocketException|SSLHandshake|ERR_CERT_|ERR_SSL_|CertPath/i.test(msg);
 }
+
+/** A network filter (school, work, hotel Wi-Fi) answering in GitHub's place, or GitHub refusing this network: the mirror may still work. */
+const REFUSED = /HTTP (?:403|407|408|429|451|5\d\d)\b|answered with a web page/;
+
+/** GitHub and its mirrors never send a file as a web page: one that comes back is a filter's or a login page. */
+export function checkNotBlockPage(url: string, contentType: string | null | undefined) {
+  if (/text\/html/i.test(contentType ?? '') && isGithubFile(url)) throw new Error(`${hostOf(url)} answered with a web page (blocked on this network?)`);
+}
+export const isGithubFile = (url: string) => githubMirrors(url).length > 0 || hostOf(url).endsWith('.jsdelivr.net');
 
 /** jsDelivr copies of a GitHub raw file, best first. Empty for anything else (jsDelivr only mirrors repositories). */
 export function githubMirrors(url: string): string[] {
@@ -54,42 +63,68 @@ const recentlyBad = (url: string) => {
 };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** No answer for this long: the next mirror is asked as well, and the first good answer wins. */
+const HEDGE_MS = 4000;
+/** Asks `urls` in order, the next one as soon as one fails or stays silent for HEDGE_MS. `final` errors end it. */
+function firstGood<T>(urls: string[], get: (url: string) => Promise<T>, final: (e: unknown, url: string) => boolean): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let next = 0;
+    let open = 0;
+    let firstErr: unknown;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const start = () => {
+      clearTimeout(timer);
+      if (next >= urls.length) return;
+      const url = urls[next++];
+      open++;
+      timer = setTimeout(start, HEDGE_MS);
+      get(url).then(
+        (v) => (clearTimeout(timer), resolve(v)),
+        (e) => {
+          open--;
+          firstErr ??= e;
+          if (final(e, url)) {
+            clearTimeout(timer);
+            reject(e);
+          } else if (next < urls.length) start();
+          else if (!open) {
+            clearTimeout(timer);
+            reject(firstErr);
+          }
+        },
+      );
+    };
+    start();
+  });
+}
+
 /**
- * Gets `url` with `get`. A failure to reach the server is tried once more after a moment (names often fail for a
- * few seconds after waking up), then through the jsDelivr mirrors of a GitHub file. Answers from the server
- * (404, 403…) are final: the mirror would say the same.
+ * Gets `url` with `get`. A GitHub file that can't be reached, that this network refuses (REFUSED) or that stays
+ * silent for a few seconds also comes from the jsDelivr mirrors. Anything else is tried once more after a moment
+ * (names often fail for a few seconds after waking up). Other answers from the server (404…) are final.
+ * `get` can run for several addresses at once: it must not write to a shared place.
  */
 export async function getWithFallback<T>(url: string, get: (url: string) => Promise<T>): Promise<T> {
   const mirrors = githubMirrors(url);
-  if (mirrors.length && recentlyBad(url)) {
-    for (const m of mirrors) {
-      try {
-        return await get(m);
-      } catch {
-        /* next mirror */
-      }
-    }
-    // The mirrors failed too: perhaps the original works again.
-  }
-  try {
-    return await get(url);
-  } catch (e) {
-    // Stopped on purpose (cancelled, or the caller's own time limit): not ours to retry.
-    if (!isReachError(e) || /^(AbortError|TimeoutError)$/.test(String((e as Error)?.name))) throw e;
-    if (!mirrors.length) {
+  // Stopped on purpose (cancelled, or the caller's own time limit): not ours to retry.
+  const stopped = (e: unknown) => /^(AbortError|TimeoutError)$/.test(String((e as Error)?.name));
+  if (!mirrors.length) {
+    try {
+      return await get(url);
+    } catch (e) {
+      if (!isReachError(e) || stopped(e)) throw e;
       await sleep(1500);
       return get(url);
     }
-    badHosts.set(hostOf(url), Date.now());
-    for (const m of mirrors) {
-      try {
-        return await get(m);
-      } catch {
-        /* next mirror */
-      }
-    }
-    throw e;
   }
+  const order = recentlyBad(url) ? [...mirrors, url] : [url, ...mirrors];
+  return firstGood(order, get, (e, u) => {
+    if (u !== url) return false; // a mirror without the file says nothing about the original
+    if (stopped(e)) return true;
+    if (!isReachError(e) && !REFUSED.test(String((e as Error)?.message))) return true;
+    badHosts.set(hostOf(url), Date.now());
+    return false;
+  });
 }
 
 /** For pictures (icons): the original link followed by its mirrors, as candidates to try in turn. */

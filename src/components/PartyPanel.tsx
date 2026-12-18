@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { endParty, getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
+import { backToScreening, endParty, getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
 import { updateSettings, useAppState } from '../state';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { ICheck, ILock, ISend, IShield, IUsers, IX } from './icons';
+import { ICheck, ILock, IPlay, ISend, IShield, IUsers, IX } from './icons';
+import { usePlayer } from '../nav';
 import { Spinner } from './ui';
 
 /** Start / join a party, then the members, invite code and chat. `compact` is the version inside the player. */
@@ -11,6 +12,7 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
   const p = usePartyState();
   const auth = useAppState((s) => s.auth);
   const partyName = useAppState((s) => s.settings.partyName);
+  const inPlayer = !!usePlayer();
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState('');
@@ -119,6 +121,11 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
             <div className="party-lost" role="status">
               <Spinner size={15} /> {p.role === 'host' ? "You're offline. Waiting for your connection…" : 'Connection lost. Getting you back in…'}
             </div>
+          )}
+          {!compact && !inPlayer && p.playing && (
+            <button className="btn primary party-back" onClick={() => (backToScreening(), onClose?.())}>
+              <IPlay size={14} /> Back to the screening · {p.playing.title} ep {p.playing.ep}
+            </button>
           )}
           {p.role === 'host' && (
             <div className="party-invite">

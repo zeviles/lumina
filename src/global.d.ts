@@ -76,7 +76,7 @@ declare global {
       /** Android: send a stream to another app (a cast app or another player), with its headers. */
       castVideo?(url: string, headers: Record<string, string> | undefined, title: string, hls: boolean): Promise<void>;
       /** Whether a site's check may be shown: while a video or chapter is open (watching), or for a minute after Retry (allow). */
-      checks?: { watching(on: boolean): void; allow(): void };
+      checks?: { watching(on: boolean): void; allow(host?: string): void };
       /** Desktop: a site's Cloudflare check, shown inside Lumina when it wants a click. */
       cf?: {
         on(cb: (ev: { type: 'show' | 'frame' | 'close'; host?: string; jpeg?: string; width?: number; height?: number }) => void): () => void;
@@ -84,6 +84,23 @@ declare global {
         area(r: { x: number; y: number; width: number; height: number } | null): void;
         onPlace(cb: () => void): () => void;
         cancel(): void;
+      };
+      /** Lumina's own browser: a source's site, or any address, inside the app. */
+      browser?: {
+        /** Android: the browser is a screen of its own, and open() resolves once it's closed. */
+        ownScreen?: boolean;
+        open(url: string, extId?: string): Promise<void>;
+        close?(): Promise<void>;
+        /** Forgets every site's cookies and data (logins and checks included). */
+        clear(): Promise<void>;
+        /** The address of an extension's own site, or ''. */
+        siteOf(id: string): Promise<string>;
+        /** Desktop: where the page goes (window CSS pixels); null hides it. */
+        area?(r: { x: number; y: number; width: number; height: number } | null): void;
+        do?(what: 'back' | 'forward' | 'reload' | 'stop'): void;
+        onState?(
+          cb: (s: { url: string; title: string; loading: boolean; back: boolean; forward: boolean; error: string; blocked?: string; notice?: string; focusAddress?: boolean }) => void,
+        ): () => void;
       };
       openExternal(url: string): Promise<void>;
       /** GET JSON from MangaDex or Open Library through the main process (for English manga covers). */

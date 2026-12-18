@@ -471,8 +471,16 @@ final class Downloader {
                 for (int i = 0; i < subs.length(); i++) {
                     try {
                         JSONObject s = subs.getJSONObject(i);
-                        String text = fetchText(s.getString("url"), headers);
-                        if (!text.trim().startsWith("WEBVTT")) text = Hls.srtToVtt(text);
+                        String text;
+                        try {
+                            text = fetchText(s.getString("url"), headers);
+                        } catch (Exception e) {
+                            // Some subtitle hosts refuse the video server's headers (its Referer): once without them.
+                            if (headers.isEmpty()) throw e;
+                            text = fetchText(s.getString("url"), new java.util.HashMap<>());
+                        }
+                        text = Hls.subToVtt(text);
+                        if (!text.contains("-->")) continue; // not a subtitle file
                         String file = "sub" + i + ".vtt";
                         try (OutputStream o = new FileOutputStream(new File(dir, file))) { o.write(text.getBytes(StandardCharsets.UTF_8)); }
                         JSONObject entry = new JSONObject();

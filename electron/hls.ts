@@ -74,3 +74,38 @@ export function srtToVtt(srt: string): string {
     .replace(/(\d\d:\d\d:\d\d),(\d\d\d)/g, '$1.$2');
   return 'WEBVTT\n\n' + body;
 }
+
+/** ASS "h:mm:ss.cc" → "hh:mm:ss.mmm". */
+const assTime = (t: string) => {
+  const m = /(\d+):(\d\d):(\d\d)[.,](\d+)/.exec(t.trim());
+  if (!m) return '00:00:00.000';
+  return `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${m[4].padEnd(3, '0').slice(0, 3)}`;
+};
+/**
+ * Any subtitle file a source gives (WebVTT, SRT, ASS / SSA) as WebVTT, the same way the player reads them
+ * (toVtt in src/lib/extensions.ts). Saving ASS as "SRT with a WebVTT header" left downloads without subtitles.
+ */
+export function subToVtt(raw: string): string {
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r/g, '');
+  if (text.trimStart().startsWith('WEBVTT')) return text;
+  if (/^\[Script Info\]/im.test(text) || /^Dialogue:/m.test(text)) {
+    const events = text.search(/\[Events\]/i);
+    const format = /^Format:\s*(.*)$/m.exec(text.slice(Math.max(0, events)))?.[1]?.split(',').map((s) => s.trim().toLowerCase()) ?? [
+      'layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text',
+    ];
+    const iS = format.indexOf('start');
+    const iE = format.indexOf('end');
+    const iT = format.indexOf('text');
+    const cues: string[] = [];
+    for (const line of text.split('\n')) {
+      if (!line.startsWith('Dialogue:')) continue;
+      const parts = line.slice(9).split(',');
+      const rawBody = parts.slice(iT).join(',');
+      if (/\{[^}]*\\p[1-9]/.test(rawBody)) continue; // drawings for on-screen signs, not words
+      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').trim();
+      if (body) cues.push(`${assTime(parts[iS])} --> ${assTime(parts[iE])}\n${body}`);
+    }
+    return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
+  }
+  return srtToVtt(text);
+}

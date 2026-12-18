@@ -6,17 +6,40 @@ import { compareVersions } from './extensions';
 
 let data: RepoResult[] | null = null;
 let loading = false;
+let running: { key: string; p: Promise<RepoResult[] | null> } | null = null;
 let lastKey = '';
 const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 
-export async function refreshRepos(force = false) {
+/** Reads every repository. A call while one is running waits for that one (it used to get no data, and the update check was skipped). */
+export async function refreshRepos(force = false): Promise<RepoResult[] | null> {
   const key = JSON.stringify(getState().repos);
-  if (loading || (!force && data && key === lastKey)) return data;
+  if (running) {
+    const p = running.p;
+    if (running.key === key) return p;
+    await p.catch(() => null);
+    return refreshRepos(force);
+  }
+  if (!force && data && key === lastKey) return data;
+  const p = load(key);
+  running = { key, p };
+  try {
+    return await p;
+  } finally {
+    if (running?.p === p) running = null;
+  }
+}
+
+async function load(key: string) {
   loading = true;
   emit();
   try {
-    data = await window.lumina.repos.fetch(getState().repos);
+    const fresh = await window.lumina.repos.fetch(getState().repos);
+    // A repository that can't be read right now keeps the list it had, next to its error.
+    data = fresh.map((r) => {
+      const had = r.error ? data?.find((d) => d.url === r.url) : undefined;
+      return had?.extensions.length ? { ...had, error: r.error } : r;
+    });
     lastKey = key;
     void syncAdultMarks(data);
   } finally {
@@ -70,32 +93,45 @@ export function extUpdates(installed: Record<string, ExtMeta>, repoData: RepoRes
 }
 
 let updating = false;
+/** Versions built for a newer Lumina (the install says so): not downloaded again every time. */
+const tooNew = new Set<string>();
 
 /**
  * Installs newer versions of installed extensions from the repositories, quietly. Extensions added by hand
- * (not from a repository) are left alone. Returns the names of the ones that were updated.
+ * (not from a repository) are left alone. Returns the names of the ones that were updated, and whether a
+ * repository or an update failed (then it's worth trying again soon).
  */
-export async function autoUpdateExtensions(): Promise<string[]> {
-  if (updating || !getState().settings.autoUpdateExts) return [];
+export async function autoUpdateExtensions(): Promise<{ names: string[]; failed: boolean }> {
+  if (updating || !getState().settings.autoUpdateExts) return { names: [], failed: false };
   updating = true;
   const done: string[] = [];
+  let failed = false;
   try {
-    const repoData = await refreshRepos(true).catch(() => data);
+    const repoData = await refreshRepos(true).catch(() => ((failed = true), data));
+    if (repoData?.some((r) => r.error)) failed = true;
     const installed = getState().installed;
     const avail = availableMap(repoData);
-    for (const e of extUpdates(installed, repoData)) {
-      if (e.repo === 'custom') continue;
-      const remote = avail.get(e.id);
-      if (!remote) continue;
+    const todo = extUpdates(installed, repoData)
+      .filter((e) => e.repo !== 'custom')
+      .map((e) => avail.get(e.id)!)
+      .filter((r) => !tooNew.has(`${r.id}@${r.version}`));
+    // A few at once: one slow download doesn't hold up the others.
+    const next = async (): Promise<void> => {
+      const remote = todo.shift();
+      if (!remote) return;
       try {
         setState('installed', await window.lumina.ext.install(remote), false);
         done.push(remote.name);
       } catch (err) {
-        console.warn(`Auto-update of ${e.name} failed`, err);
+        if (/needs a newer Lumina/.test(String(err))) tooNew.add(`${remote.id}@${remote.version}`);
+        else failed = true;
+        console.warn(`Auto-update of ${remote.name} failed`, err);
       }
-    }
+      return next();
+    };
+    await Promise.all([next(), next(), next()]);
   } finally {
     updating = false;
   }
-  return done;
+  return { names: done, failed };
 }

@@ -11,6 +11,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -33,10 +35,29 @@ object CfSolver {
     /** The activity on screen (set by Lumina's plugin): checks that want a click show over it. */
     @Volatile var activity: WeakReference<Activity>? = null
 
-    /** A video or chapter is open, or Retry was just pressed on a source: only then may a check be shown. */
+    /** A video or chapter is open (still reported, no longer used: see mayShow). */
     @Volatile var watching = false
     @Volatile var allowUntil = 0L
-    private fun mayShow() = watching || System.currentTimeMillis() < allowUntil
+    /**
+     * Only right after Retry on a source. While watching, leftovers from the automatic source search put the check in
+     * front of the episode, and ticking it rarely got through: such a site is skipped and another source plays.
+     */
+    private fun mayShow(host: String) = System.currentTimeMillis() < allowUntil && (allowHost.isEmpty() || siteOf(allowHost) == siteOf(host))
+    /** The site Retry was pressed for ("" when not known: then any). */
+    @Volatile private var allowHost = ""
+    private fun siteOf(host: String) = host.split('.').takeLast(2).joinToString(".")
+    fun allow(host: String?) {
+        allowHost = host ?: ""
+        refusedAt.clear()
+        allowUntil = System.currentTimeMillis() + 60_000L
+    }
+    /** Sites that gave a pass and then turned that same pass away, twice (see cfRefusedAt in electron/main.ts). */
+    private val refusedAt = ConcurrentHashMap<String, Long>()
+    private const val REFUSED_MS = 1_800_000L
+    fun refused(url: String): Boolean {
+        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return false
+        return System.currentTimeMillis() - (refusedAt[host] ?: return false) < REFUSED_MS
+    }
     /** Hosts whose check wants a tap, found while nothing was being watched: skipped at once for a while. */
     private val wantsTap = ConcurrentHashMap<String, Long>()
     private const val LATER_MS = 600_000L
@@ -45,9 +66,18 @@ object CfSolver {
         return System.currentTimeMillis() - (wantsTap[host] ?: return false) < LATER_MS
     }
 
+    /** Seen in Lumina's browser: earlier notes about this site no longer hold. */
+    fun visited(url: String) {
+        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: return
+        refusedAt.remove(host)
+        wantsTap.remove(host)
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val locks = ConcurrentHashMap<String, Any>()
     private const val QUIET_MS = 7_000L
+    /** With nothing to show, a check that passes by itself gets longer (about 15 s when measured). */
+    private const val HIDDEN_MS = 18_000L
     private const val CLICK_MS = 150_000L
     private val ON_CHECK = Regex("just a moment|attention required|un instant|einen moment|un momento|checking your browser|security verification", RegexOption.IGNORE_CASE)
 
@@ -75,7 +105,10 @@ object CfSolver {
         synchronized(locks.getOrPut(host) { Any() }) {
             val now = clearance(url)
             if (now != null && now != old) return true
-            if (wantsTap(url) && !mayShow()) return false
+            // Open in Lumina's browser right now: a second check would throw away the pass being earned there.
+            if (SiteBrowser.host == host) return false
+            if (refused(url)) return false
+            if (wantsTap(url) && !mayShow(host)) return false
             // The pass that just failed: drop it, so only a fresh one counts.
             if (now != null) forget(host)
             return run(context, url, host, userAgent, headers)
@@ -101,6 +134,9 @@ object CfSolver {
         var dialog: Dialog? = null
         val started = System.currentTimeMillis()
         var calm = 0
+        val seen = HashSet<String>()
+        var refusals = 0
+        val quietMs = if (mayShow(host)) QUIET_MS else HIDDEN_MS
         main.post {
             // An activity's context, when there is one, so the same page can be shown if it wants a click.
             val act = activity?.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
@@ -113,7 +149,18 @@ object CfSolver {
                 userAgentString = userAgent
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
-            wv.webViewClient = WebViewClient()
+            clearance(url)?.let { seen.add(it) }
+            wv.webViewClient = object : WebViewClient() {
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                    if (!request.isForMainFrame || (response.statusCode != 403 && response.statusCode != 503)) return
+                    // Challenged again although the site just gave a pass.
+                    val pass = clearance(url) ?: return
+                    if (seen.add(pass) && ++refusals >= 2) {
+                        refusedAt[host] = System.currentTimeMillis()
+                        done.countDown()
+                    }
+                }
+            }
             wv.loadUrl(url, headers.filterKeys { !it.equals("Cookie", true) && !it.equals("User-Agent", true) })
             val poll = object : Runnable {
                 override fun run() {
@@ -136,10 +183,10 @@ object CfSolver {
                         return
                     }
                     // Still on the check after a few seconds: it wants you. Show it inside Lumina.
-                    if (dialog == null && waited > QUIET_MS) {
+                    if (dialog == null && waited > quietMs) {
                         // Searches and lists never put a check in front of you.
                         wantsTap[host] = System.currentTimeMillis()
-                        if (!mayShow()) {
+                        if (!mayShow(host)) {
                             done.countDown()
                             return
                         }
@@ -155,7 +202,7 @@ object CfSolver {
             }
             main.postDelayed(poll, 800)
         }
-        done.await(QUIET_MS + CLICK_MS, TimeUnit.MILLISECONDS)
+        done.await(quietMs + CLICK_MS, TimeUnit.MILLISECONDS)
         done.countDown()
         if (passed) wantsTap.remove(host)
         main.post {

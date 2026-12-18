@@ -65,7 +65,7 @@ export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: Ext
  * the plain one (many sites keep both audios there).
  */
 export async function candidatesOn(extId: string, media: Media, audio: Audio): Promise<ExtSearchItem[]> {
-  const queries = searchQueries(media).slice(0, 4);
+  const queries = searchQueries(media).slice(0, 6);
   if (audio === 'dub' && queries[0]) queries.push(`${queries[0]} Dub`);
   const fitting = (l: ExtSearchItem[]) => rankMatches(l, media, audio).filter((x) => x.fit >= 0.85);
   const { pool } = await gatherSearch(extId, queries, (l) => {

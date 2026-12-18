@@ -64,6 +64,25 @@ export function goBack() {
     emit();
   }
 }
+/** Lumina's browser. No address: its start page. */
+export interface BrowserProps {
+  url?: string;
+  extId?: string;
+  title?: string;
+  onClose?: () => void;
+}
+let browser: (BrowserProps & { id: number }) | null = null;
+let browserId = 0;
+export function openBrowser(b: BrowserProps = {}) {
+  browser = { ...b, id: ++browserId };
+  emit();
+}
+export function closeBrowser() {
+  const was = browser;
+  browser = null;
+  emit();
+  was?.onClose?.();
+}
 export function openPlayer(p: PlayerProps) {
   player = p;
   emit();
@@ -87,6 +106,10 @@ export const isTitleOpen = (mediaId: number) =>
 
 /** Android back button: close the player/reader, else go back. Returns false when there is nowhere to go. */
 export function handleBack(): boolean {
+  if (browser) {
+    closeBrowser();
+    return true;
+  }
   if (player) {
     closePlayer();
     return true;
@@ -104,5 +127,6 @@ export function handleBack(): boolean {
 
 export const useRoute = () => useSyncExternalStore(subscribe, () => stack[stack.length - 1]);
 export const useCanGoBack = () => useSyncExternalStore(subscribe, () => stack.length > 1);
+export const useBrowser = () => useSyncExternalStore(subscribe, () => browser);
 export const usePlayer = () => useSyncExternalStore(subscribe, () => player);
 export const useReader = () => useSyncExternalStore(subscribe, () => reader);

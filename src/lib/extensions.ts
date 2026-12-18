@@ -95,9 +95,10 @@ export const useExtHealth = (id: string) =>
   );
 
 // ───────────── Cloudflare checks ─────────────
-/** A site's check that wants a click is only shown while you watch or read, or right after Retry. Never in searches. */
+/** A site's check that wants a click is only shown right after Retry on that source: never while watching or searching. */
 export const NEEDS_CHECK = /needs a quick check first/i;
-export const allowChecks = () => window.lumina.checks?.allow();
+/** Only for the site named in the error, when there is one: other searches still running don't open theirs. */
+export const allowChecks = (error = '') => window.lumina.checks?.allow(/([\w-]+(?:\.[\w-]+)+) needs a quick check first/i.exec(error)?.[1]);
 let watching = false;
 let quiet = 0;
 const tellChecks = () => window.lumina.checks?.watching(watching && !quiet);
@@ -140,8 +141,9 @@ function toPage(r: unknown): ExtPage {
   return { items: Array.isArray(o.items) ? o.items : [], hasNextPage: !!o.hasNextPage };
 }
 
-/** One slow or broken site shouldn't hold up a search across many sources. */
-const SEARCH_TIMEOUT_MS = 15_000;
+/** One slow or broken site shouldn't hold up a search across many sources (20 s: an extension starting cold on
+ * Android, or a busy site, took longer than 15 s and was counted as down). */
+const SEARCH_TIMEOUT_MS = 20_000;
 
 /**
  * Sites that are down (no DNS, 5xx, Cloudflare block, too slow) are remembered for 10 minutes, and searches on
@@ -157,9 +159,11 @@ export function sourceDown(id: string): string | null {
   return d.why;
 }
 /** Forget that a source was down (the user pressed Retry). */
-export function clearSourceDown(id: string) {
-  allowChecks();
+export function clearSourceDown(id: string, error?: string) {
+  allowChecks(error);
   downUntil.delete(id);
+  strikes.delete(id);
+  for (const k of [...searchCache.keys()]) if (k.startsWith(id + '\u0000')) searchCache.delete(k);
   dropShared(id);
   for (const k of [...searchPageCache.keys()]) if (k.startsWith(id + '\u0000')) searchPageCache.delete(k);
 }
@@ -176,15 +180,34 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
   if (down) return Promise.reject(new Error(`Skipped: this site was down a moment ago (${down}). Retry to check again.`));
   const p = withTimeout(callExt(id, 'search', [query, page, filters]), SEARCH_TIMEOUT_MS, 'The search')
     .then(toPage)
+    .then((r) => {
+      strikes.delete(id);
+      return r;
+    })
     .catch((e: Error) => {
-      if (navigator.onLine && DOWN_ERROR.test(e.message)) downUntil.set(id, { until: Date.now() + DOWN_MS, why: e.message.slice(0, 90) });
+      if (navigator.onLine && DOWN_ERROR.test(e.message)) strike(id, e.message);
       throw e;
     });
   if (plain) {
     searchPageCache.set(key, { at: Date.now(), p });
     p.catch(() => searchPageCache.delete(key));
+    // Nothing found isn't kept long: a busy site sometimes answers empty, and that said "not there" for 10 minutes.
+    void p.then((r) => !r.items.length && setTimeout(() => searchPageCache.get(key)?.p === p && searchPageCache.delete(key), EMPTY_KEEP_MS), () => {});
   }
   return p;
+}
+/** How long an empty answer is reused. */
+const EMPTY_KEEP_MS = 45_000;
+/**
+ * A site only counts as down after two failures in a row (or one that says the name doesn't exist at all): one slow
+ * answer used to skip the source in every search for 10 minutes, so it said a title wasn't there when it was.
+ */
+const strikes = new Map<string, number>();
+function strike(id: string, why: string) {
+  const hard = /no such host|enotfound|blocking lumina/i.test(why);
+  const n = (strikes.get(id) ?? 0) + 1;
+  strikes.set(id, n);
+  if (hard || n >= 2) downUntil.set(id, { until: Date.now() + DOWN_MS, why: why.slice(0, 90) });
 }
 
 /**
@@ -213,6 +236,7 @@ export function searchSource(id: string, query: string): Promise<ExtSearchItem[]
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
   const p = searchSourcePage(id, query).then((r) => r.items ?? []);
   p.catch(() => searchCache.delete(key));
+  void p.then((l) => !l.length && setTimeout(() => searchCache.get(key)?.p === p && searchCache.delete(key), EMPTY_KEEP_MS), () => {});
   searchCache.set(key, { at: Date.now(), p });
   return p;
 }
@@ -982,7 +1006,8 @@ export function autoMatch(results: ExtSearchItem[], media: Media, audio?: Audio)
 export function searchQueries(media: Media): string[] {
   const out: string[] = [];
   for (const t of [media.title.english, media.title.romaji, ...(media.synonyms ?? []).slice(0, 2)]) {
-    const q = t?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
+    // Curly quotes and × are written the plain way on most sites: searching with them found nothing there.
+    const q = t?.replace(/[‘’]/g, "'").replace(/[“”]/g, '').replace(/×/g, 'x').replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
     for (const x of q ? [q, stripYear(q)] : []) if (!out.some((o) => o.toLowerCase() === x.toLowerCase())) out.push(x);
   }
   // Then the main title without its subtitle ("Re:Zero − Starting Life in Another World" → "Re Zero"): sites
@@ -1015,10 +1040,28 @@ const ts = (t: string) => {
   return `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${ms}`;
 };
 
+/** One timestamp as WebVTT wants it, "hh:mm:ss.mmm" ("0:01:02,5" and "01:02.50" too); unchanged if it isn't one. */
+function cueTime(t: string): string {
+  const m = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/.exec(t.trim());
+  if (!m) return t;
+  const [, h = '0', mm, ss, frac = '0'] = m;
+  return `${h.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}.${frac.padEnd(3, '0')}`;
+}
+/**
+ * Every "start --> end" line in exact WebVTT form. The browser drops a cue whose time is written any other way
+ * (a comma, one digit, no hours with a short fraction): lines went missing or showed at the wrong moment.
+ */
+export function fixCueTimes(vtt: string): string {
+  return vtt
+    .split('\n')
+    .map((line) => (line.includes('-->') ? line.replace(/^\s*(\S+)\s*-->\s*(\S+)(.*)$/, (_m, a: string, b: string, rest: string) => `${cueTime(a)} --> ${cueTime(b)}${rest}`) : line))
+    .join('\n');
+}
+
 /** Converts SRT / ASS / SSA / VTT text to WebVTT. ASS styling is dropped (text only). */
 export function toVtt(text: string): string {
   text = text.replace(/^\uFEFF/, '').replace(/\r/g, '');
-  if (text.trimStart().startsWith('WEBVTT')) return text;
+  if (text.trimStart().startsWith('WEBVTT')) return fixCueTimes(text);
   if (/^\[Script Info\]/im.test(text) || /^Dialogue:/m.test(text)) {
     const format = /^Format:\s*(.*)$/m.exec(text.slice(text.search(/\[Events\]/i)))?.[1]?.split(',').map((s) => s.trim().toLowerCase()) ?? [
       'layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text',
@@ -1038,7 +1081,7 @@ export function toVtt(text: string): string {
     }
     return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
   }
-  return 'WEBVTT\n\n' + text.replace(/(\d\d:\d\d:\d\d),(\d\d\d)/g, '$1.$2');
+  return 'WEBVTT\n\n' + fixCueTimes(text);
 }
 
 export function vttBlobUrl(text: string) {

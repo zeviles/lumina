@@ -28,6 +28,11 @@ import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.network.NetworkHelper
+import okhttp3.Cookie
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
@@ -134,6 +139,28 @@ private fun reply(obj: JsonObject) {
     synchronized(outLock) { out.println(obj.toString()) }
 }
 
+/** Cookies of a site you visited in Lumina's browser (a login, a passed check), for its extension's requests. */
+private fun saveCookies(req: JsonObject): JsonElement {
+    val url = (req.str("url") ?: error("Missing url")).toHttpUrl()
+    val cookies = (req["cookies"]?.jsonArray ?: JsonArray(emptyList())).mapNotNull { e ->
+        val c = e.jsonObject
+        runCatching {
+            Cookie.Builder()
+                .name(c.str("name")!!)
+                .value(c.str("value") ?: "")
+                .domain((c.str("domain") ?: url.host).removePrefix("."))
+                .path(c.str("path") ?: "/")
+                .apply {
+                    c.str("expires")?.toDoubleOrNull()?.let { expiresAt((it * 1000).toLong()) }
+                    if (c.str("secure") == "true") secure()
+                    if (c.str("httpOnly") == "true") httpOnly()
+                }.build()
+        }.getOrNull()
+    }
+    Injekt.get<NetworkHelper>().cookies.addAll(url, cookies)
+    return JsonPrimitive(cookies.size)
+}
+
 private suspend fun handle(line: String) {
     var id: JsonElement = JsonNull
     try {
@@ -145,6 +172,7 @@ private suspend fun handle(line: String) {
             when (req.str("op")) {
                 "info" -> info(apk)
                 "call" -> call(apk, req.str("lang"), req.str("method") ?: "", req["args"]?.jsonArray ?: JsonArray(emptyList()))
+                "cookies" -> saveCookies(req)
                 "unload" -> {
                     // Closing the loader releases the jar file, so Windows lets Lumina replace or delete it.
                     loaded.remove(apk)?.loader?.close()
@@ -280,6 +308,7 @@ private suspend fun info(apk: String): JsonElement {
         put("pkg", l.pkg)
         put("version", l.version)
         put("type", if (l.isManga) "manga" else "anime")
+        put("missing", JsonArray(missingApi(java.io.File(apk), l.loader).map(::JsonPrimitive)))
         put(
             "sources",
             buildJsonArray {

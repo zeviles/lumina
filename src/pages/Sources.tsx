@@ -20,7 +20,7 @@ import { searchMedia, titleOf, visible, formatLabel, type Media } from '../lib/a
 import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cleanSourceDescription, cx } from '../lib/util';
-import { navigate } from '../nav';
+import { navigate, openBrowser } from '../nav';
 import { getState, setState, sourceMediaId, updateSettings, useAppState, watchedUpTo } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
 import { SourceCard, SourceImg } from '../components/AnimeCard';
@@ -28,7 +28,9 @@ import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
 import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
-import { ICompass, ILibrary, ILink, IPuzzle, ISearch, IShield } from '../components/icons';
+import { ReplaceSource } from '../components/ReplaceSource';
+import { openSourceSite } from '../lib/siteBrowser';
+import { ICompass, IGlobe, ILibrary, ILink, IPuzzle, ISearch, IShield } from '../components/icons';
 import { setShowAdult } from '../lib/pin';
 
 /** All / General / 18+ switch for the Sources pages. While 18+ is off only general things show. */
@@ -106,6 +108,9 @@ export function Browse() {
       <div className="page-head">
         <h1>Sources</h1>
         <div className="row-actions">
+          <button className="btn sm glass" onClick={() => openBrowser()} title="Open a source's site, or any address, inside Lumina">
+            <IGlobe size={15} /> Browser
+          </button>
           <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })} title="Install more sources from your repositories">
             <IPuzzle size={15} /> Get more
           </button>
@@ -179,6 +184,8 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
   const [hasNext, setHasNext] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [visits, setVisits] = useState(0);
+  const [replacing, setReplacing] = useState(false);
   const req = useRef(0);
   const showAdult = useAppState((s) => s.settings.showAdult);
   const adultFilter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
@@ -222,7 +229,10 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
     }
     load(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [methods, mode, submitted, fv]);
+  }, [methods, mode, submitted, fv, visits]);
+
+  // The site may work after a visit (a check, a login): load the list again.
+  const visit = () => void openSourceSite(meta, () => setVisits((n) => n + 1));
 
   // Infinite scroll
   const sentinel = useRef<HTMLDivElement>(null);
@@ -254,6 +264,11 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
           {TYPE_LABEL[meta.type ?? 'anime']} · {meta.lang.toUpperCase()}
           {meta.nsfw && <span className="chip adult inline">18+</span>}
         </span>
+        <div className="row-actions">
+          <button className="btn sm glass" onClick={visit} title="Open its site inside Lumina">
+            <IGlobe size={15} /> Open site
+          </button>
+        </div>
       </div>
       <div className="ext-toolbar">
         <Segmented<Mode> value={mode} onChange={setMode} options={opts} />
@@ -296,11 +311,14 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
         <ErrorBox
           error={error}
           onRetry={() => {
-            clearSourceDown(meta.id);
+            clearSourceDown(meta.id, error);
             load(page);
           }}
+          onSite={visit}
+          onReplace={() => setReplacing(true)}
         />
       )}
+      {replacing && <ReplaceSource source={meta} onClose={() => setReplacing(false)} />}
       {!loading && hiddenAdult > 0 && !shown.length && (
         <div className="center-pad muted small">
           {hiddenAdult} title{hiddenAdult > 1 ? 's' : ''} hidden by the 18+ filter.
@@ -380,7 +398,7 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
                 <button
                   className="btn sm glass"
                   onClick={() => {
-                    clearSourceDown(s.id);
+                    clearSourceDown(s.id, r.error);
                     setResults((prev) => {
                       const next = { ...prev };
                       delete next[s.id];

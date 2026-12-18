@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.3 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.4 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -32,11 +32,18 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Errors**: a request carries every server of the episode (`stream` + `others`, order in `downloadOrder`). 429/503 means fewer requests at once and a pause; a server that stays refused is left for the next. Links that run out halfway stop the download, and `heal` in `downloads.ts` retries with fresh links, then from another source (not for a hand-picked one). `resumeSig` decides whether saved pieces still fit. Some servers label video pieces `text/html`: look at the bytes, not the label.
 - **Whole series** (`src/lib/seriesDownload.ts`, dialog `SeriesDialog.tsx`, series listing `series.ts`): titles wait in `state.downloadQueue` (device only, not in backups). Video links expire, so an episode's links are only asked for when fewer than 4 downloads are active. Keeps 500 MB free.
 - **Size prediction** (`sizeEstimate.ts`): measured from a few pieces of a real stream, else from your own downloads, else usual sizes. `bestVariant` (`hls.ts` and `Hls.java`, keep both the same) applies the quality cap.
+- **Subtitles**: both downloaders convert every format with `subToVtt` (`electron/hls.ts`, `Hls.java`, keep the same as `toVtt` in `extensions.ts`); ASS used to be saved broken. Files you add to a download live in IndexedDB (`ownSubs.ts`), not in its folder. The subtitle delay is kept per show and source (`lumina.subDelay.v1`).
 - **Deletion** (`downloadRules.ts`): planned dates, Keep, cleaning up finished ones, and scheduled clean-ups (`settings.dlSchedule`: all or watched, once/daily/weekly/monthly). Never deletes a title that is open or a download still running; overdue ones go at the next start.
 - **Pause** is cancel (status `canceled`). Nothing started automatically (series queue, `downloadAhead`, back online, heal) may restart a paused one unless `dlAutoResume` is on: pass `{ auto: true }` from automatic paths.
 
 ## Network
-- `src/lib/netFallback.ts`: GitHub raw files fall back to jsDelivr mirrors on DNS / connection errors (`getWithFallback`, `withMirrors`). Desktop also has DoH in `main.ts` and a public-DNS lookup in `updateDownload.ts`; Android OkHttp uses `FallbackDns.kt` (system DNS, then Cloudflare / Google DoH). Use these for anything new that fetches from GitHub.
+- `src/lib/netFallback.ts`: GitHub raw files fall back to jsDelivr mirrors on DNS / connection errors (`getWithFallback`, `withMirrors`). Desktop also has DoH in `main.ts` and a public-DNS lookup in `updateDownload.ts`; Android OkHttp uses `FallbackDns.kt` (system DNS, then Cloudflare / Google DoH). Use these for anything new that fetches from GitHub. The next mirror is asked after 4 silent seconds; filter pages, 403 and certificate errors count as unreachable too. GitHub *release* files have no mirror.
+- The Java bridge has its own `FallbackDns.kt` (same as Android's): Java doesn't use Chromium's DNS settings.
+
+## Extension updates (`src/lib/repos.ts`)
+- Checked at start, hourly, when back online or in front, and 10 minutes after a failure; "Check for updates" on the Extensions page does it by hand.
+- **Extension API**: `Models.kt`, `Source.kt` and `HttpSource.kt` exist twice (`aniyomi-bridge`, `android/apkhost`); keep them the same. They match Mihon's extensions-lib 1.7. When Mihon adds to it, updated extensions fail with the missing class's name. `missingApi` (`ApiCheck.kt`) keeps the working version instead of installing such an update.
+- `looksLikeRepoUrl` (`pbRepo.ts`) must not match files: Mihon's `index.pb` lists a `.jar` per extension, and taking those for repositories cost up to a minute per check.
 
 ## Progress offline and online
 - Finishing an episode or chapter goes into `pendingSync` first (`auto`), then to AniList. `auto` items only move AniList forward, whatever changed there meanwhile; ones set by hand are sent as they are unless AniList is newer.
@@ -51,12 +58,14 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - Guests reconnect by themselves; their place is kept 3 minutes.
 - **Only a person's actions are sent** (`attachPartyPlayer` in `Player.tsx`): the player also seeks by itself (after loading, over gaps). Sent on, those threw the whole party back to 0:00 and made everyone load again.
 - **Catching up** (`partySync.ts`, pure and testable): jump only to what is already loaded, else play slightly faster; a jump that must load again is a last resort and waits longer each time. A guest that runs dry stays paused, only there, until a good stretch is loaded (`cushion` in `party.ts`).
+- **Waiting for everyone** (`hostStall` in `party.ts`): anyone stalling pauses the whole party, every time (up to `HOLD_MAX_MS`, 60 s); only a connection failing `STALL_LIMIT` (12) times in 10 minutes is left to catch up alone. Since 1.0.4: it used to give up after 2 waits, and the party drifted apart.
+- **Back into the screening**: the host only sends state on changes, so a guest who closed the player (Esc) is never reopened by itself. `backToScreening()` reopens it (notice after closing, button in `PartyPanel`); `attachPartyPlayer` counts the time since the last state.
 
 ## Series, covers and search
 - **Seasons and watch order** (`story.ts`, loaded by `seasons.ts`): built from AniList's relations, never from "Season 2" in a name. Anything that shows a series uses `storyOf` / `nextInStory`.
 - **AniList allows about 30 requests a minute**: lists use `CARD_FIELDS`, saved answers show first and are refreshed after.
 - **Covers** go small to large (`images.ts`, `Cover.tsx`) and retry when the connection is back.
-- **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better.
+- **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better. A source counts as down only after two failures in a row (`strike` in `extensions.ts`), and empty answers are reused for 45 s only: one slow or empty answer used to make a source say "not there" for 10 minutes.
 
 ## Playback
 - **5-second rule** (watchdog in `Player.tsx`): other mirrors are measured as the buffer runs low; a dead server is left in about a second once another is known to be fast, and at 5 s at the latest. If all are equally slow it is the connection: quality goes down instead, and a stream that still sends pieces gets up to 45 s. A second source is looked for while playing when this one has no spare mirror.
@@ -66,7 +75,15 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 - **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. Results are reused for 90 s (dead ones 45 s) via `measureOnce`; `markMirrorDead` on a playback failure, `forgetMeasured` when links are refreshed. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.
 - **Audio lock**: `src/lib/audio.ts` labels streams. When Dub is selected nothing may fall back to Sub on its own (or the other way round); the player says there is no Dub and offers the switch.
 - Extensions marked 18+ by their repository can be ordinary sites (AnimeKai): don't treat `nsfw` as "adult only".
-- Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick. The panel may only show while the player or reader is open, or for a minute after Retry (`setWatching` / `allowChecks` in `extensions.ts`); searches skip such a site. Keep Electron current: an outdated engine is the likely reason ticks were refused in 0.9.9 (Electron 33).
+- Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick. The panel only shows for a minute after Retry on that source (`allowChecks` in `extensions.ts`, `cfMayShow` in `main.ts`, `mayShow` in `CfSolver.kt`). Since 1.0.4 it never opens by itself while watching: leftover auto-search requests popped it over the episode and ticks rarely passed. Such a site is skipped and another source plays. Retry opens the panel only for the site named in the error. Some sites (measured on nhentai.com, with no click at all) give a pass and refuse it on the next page, for ever: after two refused passes the check closes and the site counts as blocking Lumina for 30 minutes (`cfRefusedAt`, `refusedAt`). Don't try to get round that by faking another browser. Keep Electron current: an outdated engine is the likely reason ticks were refused in 0.9.9 (Electron 33).
+
+## Lumina's browser (since 1.0.4)
+- Opens a source's site or any address inside the app: `openSourceSite` / `openBrowser` (`src/lib/siteBrowser.ts`, `nav.ts`), frame and start page in `SiteBrowser.tsx`. Desktop lays a `WebContentsView` over the frame (`electron/siteBrowser.ts`); Android opens a dialog with a WebView (`SiteBrowser.kt`). Keep the rules of both the same: web addresses only, no pop-ups, downloads, permissions or file access.
+- It shares the extensions' cookies: desktop `persist:lumina-cf`, handed to the Java bridge on closing (op `cookies`, only the extension's own site); Android's one `CookieManager`. While a site is open there, no hidden check runs on it (`browsingHost`, `SiteBrowser.host`): it would throw away the pass being earned.
+- The desktop page is drawn above all of Lumina's UI, so it hides while a dialog covers the frame. Messages about it go in the bar, not in a toast.
+
+## Replacing a source that doesn't work
+- `replaceSource.ts` + `ReplaceSource.tsx` ("Find one that works" on a source's error, "Find a replacement" in the Extensions menu): similar sources (same kind, same 18+ mark, language), the same name on another site first, then yours, then the rest of the repositories. One only counts as working once a page loaded or a video played. Trial installs go through `addTrial` / `dropTrial` / `keepTrial`. This is the answer to a site that blocks Lumina, not getting round its check.
 
 ## Testing the desktop app
 - Only an unpackaged run reads `LUMINA_USER_DATA`: a packaged build (`release/win-unpacked`) always opens the real profile. `LUMINA_USER_DATA=<folder>` with `npx electron . --remote-debugging-port=<port>` runs a separate copy with its own data next to an installed Lumina. Never test on the real profile: it is logged in to AniList.

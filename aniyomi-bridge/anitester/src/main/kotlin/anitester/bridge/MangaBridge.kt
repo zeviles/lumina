@@ -65,8 +65,8 @@ internal suspend fun mangaCall(src: HttpSource, method: String, args: JsonArray)
         }
         "getFilters" -> describeMangaFilters(src.getFilterList())
         // getMangaUpdate covers both lib 1.6 extensions (which override it) and older ones (default).
-        "getDetails" -> mangaDetails(src, argStr(0), src.getMangaUpdate(manga(argStr(0)), emptyList(), true, false).manga)
-        "getChapters" -> chapters(src.getMangaUpdate(manga(argStr(0)), emptyList(), false, true).chapters)
+        "getDetails" -> mangaDetails(src, argStr(0), src.getMangaUpdate(manga(argStr(0)), emptyList(), true, false).manga())
+        "getChapters" -> chapters(src.getMangaUpdate(manga(argStr(0)), emptyList(), false, true).chapters())
         "getPages" -> pages(src, argStr(0))
         else -> error("Mihon extensions don't implement $method()")
     }
@@ -114,6 +114,8 @@ private val MANGA_STATUS = mapOf(
     SManga.PUBLISHING_FINISHED to "FINISHED",
     SManga.CANCELLED to "CANCELLED",
     SManga.ON_HIATUS to "HIATUS",
+    SManga.DROPPED to "CANCELLED",
+    SManga.UPCOMING to "NOT_YET_RELEASED",
 )
 
 private fun mangaDetails(src: HttpSource, id: String, m: SManga): JsonObject {
@@ -130,7 +132,9 @@ private fun mangaDetails(src: HttpSource, id: String, m: SManga): JsonObject {
         m.description?.let { put("description", it) }
         val authors = listOfNotNull(m.author, m.artist).flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (authors.isNotEmpty()) put("authors", JsonArray(authors.map(::JsonPrimitive)))
-        m.genre?.let { g -> put("genres", JsonArray(g.split(',').map { it.trim() }.filter { it.isNotEmpty() }.map(::JsonPrimitive))) }
+        // Some extensions put several in one entry, separated by commas.
+        m.genres.flatMap { it.split(',') }.map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }
+            ?.let { g -> put("genres", JsonArray(g.map(::JsonPrimitive))) }
         MANGA_STATUS[m.status]?.let { put("status", it) }
     }
 }

@@ -114,6 +114,7 @@ abstract class HttpSource : CatalogueSource {
     ): SMangaUpdate = SMangaUpdate(
         if (fetchDetails) getMangaDetails(manga) else manga,
         if (fetchChapters) getChapterList(manga) else chapters,
+        null,
     )
 
     /** extensions-lib 1.6: "related titles" (Lumina doesn't show them yet). */
@@ -168,6 +169,9 @@ abstract class HttpSource : CatalogueSource {
         client.newCachelessCallWithProgress(imageRequest(page), page).awaitSuccess()
 
     protected open fun imageRequest(page: Page): Request = GET(page.imageUrl!!, headers)
+
+    /** extensions-lib 1.7 (Lumina doesn't play chapter music). */
+    protected open suspend fun musicRequest(page: Page): Request = GET(page.musicKey!!, headers)
 
     /** Lumina: the request the image loads with, so the reader can be told its headers. */
     fun luminaImageRequest(page: Page): Request = imageRequest(page)

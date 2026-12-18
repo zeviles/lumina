@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, Menu, powerMonitor, safeStorage, session, shell, Tray, utilityProcess, WebContentsView, type UtilityProcess } from 'electron';
+import { browsingHost, setupSiteBrowser } from './siteBrowser';
 import { downloadUpdate } from './updateDownload';
 import http from 'node:http';
 import path from 'node:path';
@@ -12,8 +13,8 @@ import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { isPbUrl } from '../src/lib/pbRepo';
-import { getWithFallback } from '../src/lib/netFallback';
-import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, srtToVtt } from './hls';
+import { checkNotBlockPage, getWithFallback, isGithubFile } from '../src/lib/netFallback';
+import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, subToVtt } from './hls';
 import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
@@ -115,10 +116,33 @@ function resolveRepoUrl(u: string): string {
   return resolveRemoteRepoUrl(u);
 }
 
+/**
+ * cfFetch for repositories and extension files, with a time limit: on a network that silently drops GitHub the
+ * request never ended, so the mirror was never tried and every later update check waited behind it.
+ */
+async function fetchFile(url: string, headers?: Record<string, string>): Promise<Response> {
+  const c = new AbortController();
+  const late = new Error(`timed out reading ${url}`);
+  // Elsewhere a Cloudflare check may be open for you to tick.
+  const start = setTimeout(() => c.abort(late), isGithubFile(url) ? 15_000 : url.startsWith('https://github.com/') ? 30_000 : 200_000);
+  try {
+    const r = await cfFetch(url, headers, { signal: c.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status} for ${url}`);
+    checkNotBlockPage(url, r.headers.get('content-type'));
+    setTimeout(() => c.abort(late), 5 * 60_000).unref();
+    return r;
+  } catch (e) {
+    throw c.signal.aborted ? late : e;
+  } finally {
+    clearTimeout(start);
+  }
+}
+
 async function readText(url: string, headers?: Record<string, string>, signal?: AbortSignal): Promise<string> {
   if (url.startsWith('file:')) return fsp.readFile(fileURLToPath(url), 'utf8');
   // GitHub files fall back to jsDelivr's mirror when raw.githubusercontent.com can't be found (see netFallback.ts).
   return getWithFallback(url, async (u) => {
+    if (!signal) return (await fetchFile(u, headers)).text();
     const r = await cfFetch(u, headers, { signal });
     if (!r.ok) throw new Error(`HTTP ${r.status} for ${u}`);
     return r.text();
@@ -128,11 +152,7 @@ async function readText(url: string, headers?: Record<string, string>, signal?: 
 async function readBytes(url: string): Promise<Uint8Array> {
   if (url.startsWith('file:')) return new Uint8Array(await fsp.readFile(fileURLToPath(url)));
   // Through the Cloudflare path too: .pb repositories and extension files can sit behind a check.
-  return getWithFallback(url, async (u) => {
-    const r = await cfFetch(u, {}, {});
-    if (!r.ok) throw new Error(`HTTP ${r.status} for ${u}`);
-    return new Uint8Array(await r.arrayBuffer());
-  });
+  return getWithFallback(url, async (u) => new Uint8Array(await (await fetchFile(u)).arrayBuffer()));
 }
 
 async function fetchRepo(url: string): Promise<RepoResult> {
@@ -364,6 +384,7 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
     const cfUrl = new URL(String(args.url));
     const blockedAt = cfBlockedAt.get(cfUrl.origin);
     if (blockedAt && Date.now() - blockedAt < CF_BLOCK_MS) throw cfBlockError(cfUrl.hostname);
+    if (cfRefusedLately(cfUrl.origin)) throw cfRefusedError(cfUrl.hostname);
     const failedAt = cfFailedAt.get(cfUrl.origin);
     if (failedAt && Date.now() - failedAt < CF_RETRY_MS)
       throw new Error(`${cfUrl.hostname}'s Cloudflare check wasn't passed a moment ago. Try again in a few minutes.`);
@@ -383,6 +404,7 @@ async function answerBridge(p: ReturnType<typeof spawn>, host: number, op: strin
         cfBlockedAt.set(cfUrl.origin, Date.now());
         throw cfBlockError(cfUrl.hostname);
       }
+      if (CF_REFUSED.test((e as Error).message)) throw e;
       if (!/in the background/.test((e as Error).message) && !CF_LATER.test((e as Error).message)) cfFailedAt.set(cfUrl.origin, Date.now());
       throw e;
     }
@@ -456,17 +478,18 @@ async function shareClearance(url: string): Promise<boolean> {
   return true;
 }
 
-/** Does this site have a Cloudflare pass (in any form)? */
-async function hasClearance(url: string): Promise<boolean> {
+/** This site's Cloudflare passes, in any form. */
+async function passValues(url: string): Promise<string[]> {
   let host = '';
   try {
     host = new URL(url).hostname;
   } catch {
-    return false;
+    return [];
   }
   const all = await cfSession().cookies.get({ name: 'cf_clearance' }).catch(() => [] as Electron.Cookie[]);
-  return all.some((c) => !!c.domain && (host === c.domain.replace(/^\./, '') || host.endsWith(c.domain.startsWith('.') ? c.domain : '.' + c.domain)));
+  return all.filter((c) => !!c.domain && (host === c.domain.replace(/^\./, '') || host.endsWith(c.domain.startsWith('.') ? c.domain : '.' + c.domain))).map((c) => c.value);
 }
+const hasClearance = async (url: string) => (await passValues(url)).length > 0;
 /** The site's cookies once a check is done, with the pass made usable for every request. */
 async function sharedCookies(url: string): Promise<Electron.Cookie[]> {
   await shareClearance(url);
@@ -483,10 +506,26 @@ const cfFailedAt = new Map<string, number>();
 const cfBlockedAt = new Map<string, number>();
 /** Origins whose check wants a click, found while you weren't watching: nothing is shown until you are. */
 const cfWantsClick = new Map<string, number>();
-/** A video or chapter is open (set by the UI), or you just pressed Retry on a source: only then may a check be shown. */
-let cfWatching = false;
+/**
+ * The check panel opens only right after you press Retry on a source. It used to open while a video was playing
+ * too, but requests left over from the automatic source search then put it in front of the episode, and ticking it
+ * rarely got through anyway. Now a site that wants a click is skipped (another source plays) unless you ask for it.
+ */
 let cfAllowUntil = 0;
-const cfMayShow = () => cfWatching || Date.now() < cfAllowUntil;
+/** The site Retry was pressed for ('' when not known: then any). Leftover searches of other sites don't open theirs. */
+let cfAllowHost = '';
+const siteOf = (host: string) => host.split('.').slice(-2).join('.');
+const cfMayShow = (host: string) => Date.now() < cfAllowUntil && (!cfAllowHost || siteOf(cfAllowHost) === siteOf(host));
+/**
+ * Sites that hand Lumina a pass and then turn that same pass away on the next page (measured on nhentai.com, also
+ * without any click): their check starts over for ever, so it is closed and the source counts as blocked for a while.
+ */
+const cfRefusedAt = new Map<string, number>();
+const cfRefusedLately = (origin: string) => Date.now() - (cfRefusedAt.get(origin) ?? 0) < CF_BLOCK_MS;
+const CF_REFUSED = /turned its own pass away/;
+// "blocking Lumina" is what the UI looks for to count a source as down (DOWN_ERROR in extensions.ts).
+const cfRefusedError = (host: string) =>
+  new Error(`${host} is blocking Lumina: its Cloudflare check passed, then turned its own pass away. Ticking again won't help. Pick another source.`);
 /** The UI looks for this wording (NEEDS_CHECK in extensions.ts). */
 const cfLaterError = (host: string) => new Error(`${host} needs a quick check first.`);
 const CF_LATER = /needs a quick check first/;
@@ -528,6 +567,7 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
   const host = new URL(url).hostname;
   const blocked = cfBlockedAt.get(origin);
   if (blocked && Date.now() - blocked < CF_BLOCK_MS) throw cfBlockError(host);
+  if (cfRefusedLately(origin)) throw cfRefusedError(host);
   const failed = cfFailedAt.get(origin);
   if (failed && Date.now() - failed < CF_RETRY_MS) return r;
   // "Sorry, you have been blocked" (a Cloudflare firewall rule, often by country) is not a check anyone can pass:
@@ -548,7 +588,7 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
       cfBlockedAt.set(origin, Date.now());
       throw cfBlockError(host);
     }
-    if (CF_LATER.test((e as Error).message)) throw e;
+    if (CF_LATER.test((e as Error).message) || CF_REFUSED.test((e as Error).message)) throw e;
     if (!/in the background/.test((e as Error).message)) cfFailedAt.set(origin, Date.now());
     throw new Error(`${host} is behind a Cloudflare check that wasn't passed (${(e as Error).message})`);
   }
@@ -670,16 +710,22 @@ function solveCloudflare(url: string, userAgent: string): Promise<Electron.Cooki
   const running = cfSolving.get(origin);
   if (running) return running;
   const host = new URL(url).hostname;
+  // You have the site open in Lumina's browser: a second check would throw away the pass you're earning there.
+  if (browsingHost() === host) return Promise.reject(cfLaterError(host));
   const asked = cfWantsClick.get(origin);
   const known = !!asked && Date.now() - asked < CF_RETRY_MS;
-  if (known && !cfMayShow()) return Promise.reject(cfLaterError(host));
+  if (known && !cfMayShow(host)) return Promise.reject(cfLaterError(host));
   // Already known to want a click: straight to the panel instead of another hidden try.
   const job = (known ? Promise.reject(new Error(CF_NEEDS_CLICK)) : solveInWindow(url, userAgent))
     .catch((e: Error) => {
       if (e.message !== CF_NEEDS_CLICK) throw e;
       cfWantsClick.set(origin, Date.now());
-      if (!cfMayShow()) throw cfLaterError(host);
+      if (!cfMayShow(host)) throw cfLaterError(host);
       return solveInPanel(url, userAgent);
+    })
+    .catch((e: Error) => {
+      if (CF_REFUSED.test(e.message)) cfRefusedAt.set(origin, Date.now());
+      throw e;
     })
     .then((cookies) => {
       cfWantsClick.delete(origin);
@@ -753,7 +799,24 @@ function watchCheck(wc: Electron.WebContents, url: string, finish: (err: Error |
       busy = false;
     }
   }, 1000);
-  return () => clearInterval(poll);
+  // A challenge again although the site just gave a pass: once can happen, twice (with two different passes) is a no.
+  const seen = new Set<string>();
+  const ready = passValues(url).then((v) => v.forEach((x) => seen.add(x)));
+  let refused = 0;
+  const onNav = async (_e: unknown, _url: string, code: number) => {
+    if (process.env.LUMINA_CF_DEBUG) console.log(`[cf] nav ${code} passes=${(await passValues(url)).map((v) => v.slice(0, 6)).join()} seen=${seen.size} refused=${refused}`);
+    if (code !== 403 && code !== 503) return;
+    await ready;
+    const fresh = (await passValues(url)).filter((v) => !seen.has(v));
+    if (!fresh.length) return;
+    fresh.forEach((v) => seen.add(v));
+    if (++refused >= 2) finish(cfRefusedError(new URL(url).hostname));
+  };
+  wc.on('did-navigate', onNav);
+  return () => {
+    clearInterval(poll);
+    if (!wc.isDestroyed()) wc.off('did-navigate', onNav);
+  };
 }
 /** Opens the site in a check page, without the old pass (a stale one is why we're here). */
 function openCheck(wc: Electron.WebContents, url: string, userAgent: string, fail: (e: Error) => void) {
@@ -804,7 +867,8 @@ function solveInWindow(url: string, userAgent: string): Promise<Electron.Cookie[
       else resolve(cookies!);
     };
     const stop = watchCheck(cf.webContents, url, finish);
-    const giveUp = setTimeout(() => finish(new Error(CF_NEEDS_CLICK)), 8000);
+    // Checks that pass by themselves took about 15 s when measured; after Retry you can tick sooner.
+    const giveUp = setTimeout(() => finish(new Error(CF_NEEDS_CLICK)), cfMayShow(new URL(url).hostname) ? 8000 : 20_000);
     cf.on('closed', () => finish(new Error('the check was closed before it finished')));
     openCheck(cf.webContents, url, userAgent, finish);
   });
@@ -849,7 +913,11 @@ function solveInPanel(url: string, userAgent: string): Promise<Electron.Cookie[]
           cancel: () => finish(new Error('the check was canceled')),
         });
         const stop = watchCheck(view.webContents, url, finish);
-        const giveUp = setTimeout(() => finish(new Error('the check took too long')), 3 * 60_000);
+        // A pass that arrives at the last moment still gets time to finish.
+        let giveUp = setTimeout(async () => {
+          if (await hasClearance(url)) giveUp = setTimeout(() => finish(new Error('the check took too long')), 30_000);
+          else finish(new Error('the check took too long'));
+        }, 3 * 60_000);
         // Some sites don't accept Lumina's browser and start the check over each time: say so instead of looping.
         view.webContents.on('did-navigate', () => {
           if (++loads > 6) finish(new Error(`${host} keeps starting its check over and doesn't accept Lumina's browser. Another source is the way round it`));
@@ -926,11 +994,8 @@ async function fetchToFile(url: string, dest: string) {
     return;
   }
   const tmp = `${dest}.part`;
-  await getWithFallback(url, async (u) => {
-    const r = await cfFetch(u, {}, {});
-    if (!r.ok || !r.body) throw new Error(`HTTP ${r.status} for ${u}`);
-    await pipeline(Readable.fromWeb(r.body as any), fs.createWriteStream(tmp));
-  });
+  // In memory first: two mirrors may answer at once. Extension files are a few MB at most.
+  await fsp.writeFile(tmp, await readBytes(url));
   await retryFs(() => fsp.rename(tmp, dest));
 }
 
@@ -1014,7 +1079,9 @@ async function installApk(id: string, source: string, sha256?: string): Promise<
     // Old converted jars go (the new APK is converted fresh); the download we're about to use stays.
     await removeApkFiles(id, false, dl).catch(() => {});
     await renameLocked(dl, dest);
-    const info = await bridgeCall({ op: 'info', apk: dest }, 180_000);
+    const info: any = await bridgeCall({ op: 'info', apk: dest }, 180_000);
+    // Built for a newer extension API (missingApi in ApiCheck.kt): it would break the working version it replaces.
+    if (hadOld && info?.missing?.length) throw new Error(`this version needs a newer Lumina, so the one you have was kept (${String(info.missing[0]).split('.').pop()})`);
     await rmLocked(old).catch(() => {}); // still locked: swept on the next start
     return info;
   } catch (e: any) {
@@ -1958,8 +2025,11 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
       }
       for (const [i, sub] of (used.subtitles ?? stream.subtitles ?? []).entries()) {
         try {
-          let text = await readText(sub.url, used.headers ?? {}, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]));
-          if (!text.trimStart().startsWith('WEBVTT')) text = srtToVtt(text);
+          // Some subtitle hosts refuse the video server's headers (its Referer): then once without them.
+          const get = (h: Record<string, string>) => readText(sub.url, h, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]));
+          let text = await get(used.headers ?? {}).catch((e) => (ac.signal.aborted || !Object.keys(used.headers ?? {}).length ? Promise.reject(e) : get({})));
+          text = subToVtt(text);
+          if (!/-->/.test(text)) throw new Error('not a subtitle file');
           const file = `sub${i}.vtt`;
           await fsp.writeFile(path.join(dir, file), text);
           task.subtitles.push({ file, label: sub.label, lang: sub.lang });
@@ -2284,6 +2354,32 @@ function registerIpc() {
     saveStore();
     return store.installed;
   });
+  setupSiteBrowser({
+    win: () => win,
+    session: cfSession,
+    visited: (url) => {
+      const { origin } = new URL(url);
+      for (const m of [cfFailedAt, cfBlockedAt, cfRefusedAt, cfWantsClick]) m.delete(origin);
+      forgetPassUa(url);
+    },
+    closed: async (urls, extId) => {
+      // JS extensions already share these cookies; the Java bridge keeps its own.
+      if (!store.installed?.[extId]?.apk) return;
+      for (const url of urls) {
+        const cookies = await sharedCookies(url);
+        if (!cookies.length) continue;
+        const list = cookies.map((c) => ({ name: c.name, value: c.value, domain: c.domain, path: c.path, expires: c.expirationDate, secure: c.secure, httpOnly: c.httpOnly }));
+        await bridgeCall({ op: 'cookies', apk: apkFile(extId), url, cookies: list }, 10_000);
+      }
+    },
+  });
+  /** The address of an extension's own site, as the extension gives it ('' when it doesn't). */
+  ipcMain.handle('browser:siteOf', async (_e, id: string) => {
+    if (!store.installed?.[id]?.apk) return '';
+    const info: any = await bridgeCall({ op: 'info', apk: apkFile(id) });
+    const sources: any[] = (info?.sources ?? []).filter((s: any) => /^https?:\/\//i.test(s?.baseUrl ?? ''));
+    return String((sources.find((s) => s.lang === 'en') ?? sources[0])?.baseUrl ?? '');
+  });
   // Where Lumina's check panel is (window coordinates): the check page goes right over it.
   ipcMain.on('cf:area', (_e, r: { x: number; y: number; width: number; height: number } | null) => {
     if (!inApp || !win || win.isDestroyed()) return;
@@ -2292,11 +2388,14 @@ function registerIpc() {
     inApp.control.place({ x: r.x * z, y: r.y * z, width: r.width * z, height: r.height * z });
   });
   ipcMain.on('cf:cancel', () => inApp?.control.cancel());
-  ipcMain.on('cf:watching', (_e, on: boolean) => (cfWatching = !!on));
+  // Older UIs still say when something is open; the panel no longer depends on it (see cfMayShow).
+  ipcMain.on('cf:watching', () => {});
   // Retry on a source: its check may be shown, also if it failed or was closed a moment ago.
-  ipcMain.on('cf:allow', () => {
+  ipcMain.on('cf:allow', (_e, host?: string) => {
     cfAllowUntil = Date.now() + 60_000;
+    cfAllowHost = typeof host === 'string' ? host : '';
     cfFailedAt.clear();
+    cfRefusedAt.clear();
   });
   ipcMain.handle('ext:call', (_e, id: string, method: string, args: unknown[], ctx: Record<string, unknown>) =>
     callExtension(id, method, args, ctx),
