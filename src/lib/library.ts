@@ -1,6 +1,6 @@
 // Local library, categories, update checks and backups.
 import { useSyncExternalStore } from 'react';
-import { BACKUP_KEYS, getState, setState, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
+import { BACKUP_KEYS, getState, isExtOff, setState, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
 import { findMapping, sourceChapters, sourceEpisodes, supports } from './extensions';
 import { toast } from './toast';
 
@@ -108,7 +108,7 @@ function trackedTitles(): Tracked[] {
     const kind = h.kind === 'manga' ? 'manga' : 'anime';
     if ([...out.values()].some((t) => t.mediaId === h.mediaId)) continue;
     for (const extId of Object.keys(s.installed)) {
-      if (s.disabledExts.includes(extId)) continue;
+      if (isExtOff(s, extId)) continue;
       const m = findMapping(s.mappings, h.mediaId, extId, s.settings.audio, kind);
       if (!m) continue;
       out.set(`${h.mediaId}:${extId}`, { key: alKey(h.mediaId), mediaId: h.mediaId, kind: h.kind, title: h.title ?? m.title, cover: h.cover, extId, itemId: m.itemId });

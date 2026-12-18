@@ -662,6 +662,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const showAdult = useAppState((s) => s.settings.showAdult);
   const mappings = useAppState((s) => s.mappings);
   useAppState((s) => s.disabledExts);
+  useAppState((s) => s.offHere);
   const mangaLang = useAppState((s) => s.settings.mangaLang);
   const sources = useMemo(() => {
     const list = usableExtensions(installed, showAdult, kind).filter((e) => kind === 'manga' || !callIsMetadataOnly(e.id)); // a catalog has nothing to play

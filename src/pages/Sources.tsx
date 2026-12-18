@@ -79,6 +79,7 @@ export function Browse() {
   const installed = useAppState((s) => s.installed);
   const showAdult = useAppState((s) => s.settings.showAdult);
   useAppState((s) => s.disabledExts);
+  useAppState((s) => s.offHere);
   const [q, setQ] = useState('');
   const filter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
   const all = usableExtensions(installed, true);

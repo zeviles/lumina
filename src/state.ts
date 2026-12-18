@@ -376,6 +376,8 @@ export interface AppState {
   repos: string[];
   installed: Record<string, ExtMeta>;
   disabledExts: string[];
+  /** Extensions replaced on this device because they don't work here. Never synced: they may work on your others. */
+  offHere: string[];
   extSettings: Record<string, Record<string, string | boolean>>;
   /** key = `${mediaId}:${extId}` */
   mappings: Record<string, SourceMapping>;
@@ -426,6 +428,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   repos: [],
   installed: {},
   disabledExts: [],
+  offHere: [],
   extSettings: {},
   mappings: {},
   preferredSource: {},
@@ -453,7 +456,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
 };
 
 /** Keys included in backups (never the AniList token). */
-export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'aniSeen' && k !== 'syncStamps' && k !== 'downloadRules' && k !== 'downloadQueue').concat('settings') as (keyof AppState)[];
+export const BACKUP_KEYS = Object.keys(DEFAULTS).filter((k) => k !== 'skippedAppVersion' && k !== 'pendingAppUpdate' && k !== 'lastAniUser' && k !== 'aniSeen' && k !== 'syncStamps' && k !== 'downloadRules' && k !== 'downloadQueue' && k !== 'offHere').concat('settings') as (keyof AppState)[];
 
 let state: AppState;
 const listeners = new Set<() => void>();
@@ -583,6 +586,9 @@ export function watchedUpTo(s: AppState, mediaId: number): number {
   }
   return max;
 }
+
+/** Turned off, on all your devices or only on this one. */
+export const isExtOff = (s: Pick<AppState, 'disabledExts' | 'offHere'>, id: string) => s.disabledExts.includes(id) || s.offHere.includes(id);
 
 export function updateSettings(patch: Partial<Settings>) {
   setState('settings', { ...state.settings, ...patch });

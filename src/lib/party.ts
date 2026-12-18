@@ -15,7 +15,7 @@
 import Peer, { type DataConnection } from 'peerjs';
 import { profilePic, safeAvatar } from './profile';
 import { useSyncExternalStore } from 'react';
-import { getState, subscribeState, updateSettings } from '../state';
+import { getState, isExtOff, subscribeState, updateSettings } from '../state';
 import { openPlayer, navigate } from '../nav';
 import { findMapping, sourceEpisodes } from './extensions';
 import { toast } from './toast';
@@ -1642,7 +1642,7 @@ export function takePartyJump(mediaId: number): number | null {
 
 async function openForGuest(p: PartyPlayback) {
   const s = getState();
-  const usable = (id?: string) => !!id && !!s.installed[id] && !s.disabledExts.includes(id);
+  const usable = (id?: string) => !!id && !!s.installed[id] && !isExtOff(s, id);
   let extId: string | undefined;
   let itemId: string | undefined;
   if (usable(p.extId) && p.itemId) {

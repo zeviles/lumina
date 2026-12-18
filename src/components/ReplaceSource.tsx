@@ -4,7 +4,7 @@ import { findReplacement, type Replacement } from '../lib/replaceSource';
 import { dropTrial, keepTrial } from '../lib/sourceFinder';
 import { toast } from '../lib/toast';
 import { navigate } from '../nav';
-import { getState, setState } from '../state';
+import { getState, isExtOff, setState } from '../state';
 import type { ExtMeta } from '../types';
 import { SourceIcon, extIconCandidates } from './SourceIcon';
 import { Modal, Spinner, Toggle } from './ui';
@@ -55,8 +55,9 @@ export function ReplaceSource({ source, onClose }: { source: ExtMeta; onClose: (
       setState('installed', { ...getState().installed, [found.ext.id]: found.ext });
       noteExtension(found.ext.id, true);
     }
-    const off = getState().disabledExts;
-    if (turnOff && !off.includes(source.id)) setState('disabledExts', [...off, source.id]);
+    // Only here: a site that refuses Lumina on this device may work on your others.
+    const s = getState();
+    if (turnOff && !isExtOff(s, source.id)) setState('offHere', [...s.offHere, source.id]);
     toast(turnOff ? `${found.ext.name} replaces ${source.name}` : `${found.ext.name} is ready`, 'success');
     onClose();
     navigate({ name: 'source', extId: found.ext.id });
@@ -79,8 +80,8 @@ export function ReplaceSource({ source, onClose }: { source: ExtMeta; onClose: (
             It works: Lumina opened “{found.title}” on it and {found.ext.type === 'manga' ? 'its page loaded' : 'its video played'}.
           </p>
           <label className="replace-off">
-            <span>Turn off {source.name}</span>
-            <Toggle checked={turnOff} onChange={setTurnOff} label={`Turn off ${source.name}`} />
+            <span>Turn off {source.name} on this device</span>
+            <Toggle checked={turnOff} onChange={setTurnOff} label={`Turn off ${source.name} on this device`} />
           </label>
           <div className="row-actions">
             <button className="btn primary" onClick={use}>

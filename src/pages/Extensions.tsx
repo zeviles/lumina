@@ -30,6 +30,7 @@ const runsApk = (e: ExtMeta) => !!e.apk;
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
   const disabled = useAppState((s) => s.disabledExts);
+  const offHere = useAppState((s) => s.offHere);
   const repos = useAppState((s) => s.repos);
   const showAdult = useAppState((s) => s.settings.showAdult);
   const repoData = useRepoData();
@@ -72,7 +73,7 @@ export function Extensions() {
     try {
       setState('installed', await window.lumina.ext.uninstall(meta.id), false);
       noteExtension(meta.id, false);
-      setState('disabledExts', getState().disabledExts.filter((x) => x !== meta.id));
+      setEnabled(meta.id, true);
       toast(`Uninstalled ${meta.name}`);
     } catch (e: any) {
       toast(e.message, 'error');
@@ -90,8 +91,11 @@ export function Extensions() {
     else if (bad.length) toast(`No updates found, but ${bad.map((r) => repoLabel(r.url)).join(', ')} couldn't be read`, 'error');
     else toast('All your extensions are up to date', 'success');
   };
-  const setEnabled = (id: string, on: boolean) =>
-    setState('disabledExts', on ? disabled.filter((x) => x !== id) : [...new Set([...disabled, id])]);
+  const setEnabled = (id: string, on: boolean) => {
+    const s = getState();
+    if (on && s.offHere.includes(id)) setState('offHere', s.offHere.filter((x) => x !== id));
+    if (on ? s.disabledExts.includes(id) : !s.disabledExts.includes(id)) setState('disabledExts', on ? s.disabledExts.filter((x) => x !== id) : [...s.disabledExts, id]);
+  };
 
   // Search matches every word against the name, site addresses, package id, language and repository.
   const query = useDeferredValue(q);
@@ -124,7 +128,8 @@ export function Extensions() {
     const remote = available.get(e.id);
     const isInstalled = !!installed[e.id];
     const hasUpdate = isInstalled && !!remote && compareVersions(remote.version, installed[e.id].version) > 0;
-    const off = isInstalled && disabled.includes(e.id);
+    const offAll = isInstalled && disabled.includes(e.id);
+    const off = offAll || (isInstalled && offHere.includes(e.id));
     return (
       <div key={e.id} className={cx('ext-item glass', off && 'off', menuFor === e.id && 'menu-open')}>
         <SourceIcon className="ext-icon" name={e.name} candidates={extIconCandidates(e, remote)} />
@@ -133,7 +138,7 @@ export function Extensions() {
             <span className="ext-title">{e.name}</span>
             {e.nsfw && <span className="chip adult inline">18+</span>}
             {hasUpdate && <span className="chip inline ok">Update</span>}
-            {off && <span className="chip inline">Off</span>}
+            {off && <span className="chip inline">{offAll ? 'Off' : 'Off on this device'}</span>}
           </div>
           <div
             className="ext-meta"

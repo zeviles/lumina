@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.4 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.5 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -84,6 +84,7 @@ npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 
 ## Replacing a source that doesn't work
 - `replaceSource.ts` + `ReplaceSource.tsx` ("Find one that works" on a source's error, "Find a replacement" in the Extensions menu): similar sources (same kind, same 18+ mark, language), the same name on another site first, then yours, then the rest of the repositories. One only counts as working once a page loaded or a video played. Trial installs go through `addTrial` / `dropTrial` / `keepTrial`. This is the answer to a site that blocks Lumina, not getting round its check.
+- The replaced source goes into `offHere`, not `disabledExts`: that one syncs, and a site that refuses the PC can work on the phone (nhentai.com does). Ask `isExtOff` whether a source is off.
 
 ## Testing the desktop app
 - Only an unpackaged run reads `LUMINA_USER_DATA`: a packaged build (`release/win-unpacked`) always opens the real profile. `LUMINA_USER_DATA=<folder>` with `npx electron . --remote-debugging-port=<port>` runs a separate copy with its own data next to an installed Lumina. Never test on the real profile: it is logged in to AniList.

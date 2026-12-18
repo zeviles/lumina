@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { slowLine } from './images';
-import { getState } from '../state';
+import { getState, isExtOff } from '../state';
 import type {
   Audio,
   ContentType,
@@ -216,7 +216,7 @@ function strike(id: string, why: string) {
  */
 export function warmExtensions() {
   const s = getState();
-  const list = Object.values(s.installed).filter((e) => !s.disabledExts.includes(e.id));
+  const list = Object.values(s.installed).filter((e) => !isExtOff(s, e.id));
   let i = 0;
   const next = (): Promise<void> | void => {
     const e = list[i++];
@@ -537,9 +537,9 @@ export const supports = (e: ExtMeta, kind: 'anime' | 'manga') => (e.type ?? 'ani
 
 /** Installed, enabled extensions the user may see (18+ ones hidden unless enabled), 18+ last. */
 export function usableExtensions(installed: Record<string, ExtMeta>, showAdult: boolean, kind?: ContentType): ExtMeta[] {
-  const disabled = getState().disabledExts;
+  const s = getState();
   return Object.values(installed)
-    .filter((e) => (showAdult || !e.nsfw) && !disabled.includes(e.id))
+    .filter((e) => (showAdult || !e.nsfw) && !isExtOff(s, e.id))
     .filter((e) => !kind || kind === 'multi' || supports(e, kind))
     .sort((a, b) => Number(a.nsfw) - Number(b.nsfw) || a.name.localeCompare(b.name));
 }
