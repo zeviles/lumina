@@ -24,6 +24,7 @@ import { PinPromptHost, setShowAdult } from './lib/pin';
 import { startAppUpdateChecks } from './lib/appUpdate';
 import { startRelayList } from './lib/relay';
 import { UpdatePrompt } from './components/UpdatePrompt';
+import { MoveFromOld } from './components/MoveFromOld';
 import { PartyPanel } from './components/PartyPanel';
 import { joinParty, lastParty, partyClosing, usePartyState } from './lib/party';
 import { beforeClose } from './lib/closing';
@@ -512,6 +513,7 @@ export function App() {
       <SiteBrowser />
       <PinPromptHost />
       <UpdatePrompt />
+      <MoveFromOld />
       <Toasts />
       <CloudflareCheck />
     </div>

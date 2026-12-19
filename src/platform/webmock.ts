@@ -111,6 +111,8 @@ export function installWebMock() {
       onUpdate: (cb: (t: DownloadTask) => void) => (ups.add(cb), () => ups.delete(cb)),
     },
     openExternal: async (u: string) => void window.open(u),
+    // ?oldapp shows the "move from your old Lumina" steps.
+    oldApp: { version: async () => (location.search.includes('oldapp') ? '1.0.2' : ''), open: async () => {}, uninstall: async () => {} },
     update: { target: 'none', canInstall: false, fetchJson: async () => ({}), download: async () => '', install: async () => {}, onProgress: () => () => {} },
   };
 }

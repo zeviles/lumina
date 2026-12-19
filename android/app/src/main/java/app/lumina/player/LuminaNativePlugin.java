@@ -525,6 +525,43 @@ public class LuminaNativePlugin extends Plugin {
         }, "lumina-update").start();
     }
 
+    /** The app ID of Lumina 1.0.5 and older. */
+    private static final String OLD_APP = "app.lumina.player";
+
+    /** The old Lumina next to this one: its version ("" when it's gone), opening it, or Android's uninstall question for it. */
+    @PluginMethod
+    public void oldApp(PluginCall call) {
+        PackageManager pm = getContext().getPackageManager();
+        String version = "";
+        // Never offer to uninstall this app itself.
+        if (!OLD_APP.equals(getContext().getPackageName())) {
+            try {
+                version = String.valueOf(pm.getPackageInfo(OLD_APP, 0).versionName);
+            } catch (PackageManager.NameNotFoundException e) {
+                /* not installed */
+            }
+        }
+        String act = call.getString("act", "version");
+        if (!"version".equals(act)) {
+            Intent i = version.isEmpty() ? null
+                : "open".equals(act) ? pm.getLaunchIntentForPackage(OLD_APP)
+                : "uninstall".equals(act) ? new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + OLD_APP)) : null;
+            if (i == null) {
+                call.reject("The old Lumina isn't installed any more.");
+                return;
+            }
+            try {
+                getContext().startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (android.content.ActivityNotFoundException e) {
+                call.reject("Your phone didn't open it. You can do this from its app list instead.");
+                return;
+            }
+        }
+        JSObject r = new JSObject();
+        r.put("version", version);
+        call.resolve(r);
+    }
+
     @PluginMethod
     public void updateInstall(PluginCall call) {
         File f = new File(call.getString("path", ""));

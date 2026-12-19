@@ -41,6 +41,7 @@ interface NativePlugin {
   addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
   updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
   updateInstall(o: { path: string }): Promise<void>;
+  oldApp(o: { act: 'version' | 'open' | 'uninstall' }): Promise<{ version?: string }>;
   apk(o: { request: string }): Promise<{ response: string }>;
 }
 
@@ -646,6 +647,11 @@ export async function installAndroidBridge() {
       },
     },
     openExternal: (url) => Native.openExternal({ url }),
+    oldApp: {
+      version: async () => (await Native.oldApp({ act: 'version' })).version ?? '',
+      open: async () => void (await Native.oldApp({ act: 'open' })),
+      uninstall: async () => void (await Native.oldApp({ act: 'uninstall' })),
+    },
     update: {
       target: 'android',
       canInstall: true,

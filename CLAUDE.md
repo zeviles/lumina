@@ -16,7 +16,18 @@ npm run dist:win       # Windows installer and portable exe
 npm run dist:android   # Android APK (needs JDK 21, Android SDK)
 ```
 - Installer output goes to `release/`. Folders named `Lumina-<version>-windows` and `lumina-rust` sit outside the repo and are not part of the source.
+- **Android app ID**: `app.lumina.anime` since 1.0.6. Up to 1.0.5 it was `app.lumina.player`; the key of 1.0.2 and older is lost, so those can't be updated in place. Their updater hands any APK to Android, so the new ID installs next to them and `MoveFromOld.tsx` guides through backup, restore and uninstall. Don't change the ID or the key again. The Java namespace stays `app.lumina.player`.
 - The Android keystore (`android/lumina-release.jks`) and `android/keystore.properties` are git-ignored. Back them up. Android only updates an app signed with the same key.
+
+## Releasing (from any computer or chat)
+Only when the owner says to release. One release covers Windows and Android; a release without an APK leaves phones with nothing to install.
+1. `git fetch`, start from the newest `main`, and check the newest release and `git branch -r`: another chat may be working on the same version.
+2. Version in `package.json` and `package-lock.json`, notes in `release/notes-<version>.md` (the update prompt shows them).
+3. Needs Node 24+, JDK 21 (`JAVA_HOME`), the Android SDK (`ANDROID_HOME`, platform 37) and `gh auth login`. A fresh clone also needs `npm run build:bridge`, or the Windows app is built without Aniyomi extensions (about 116 MB instead of 200).
+4. **Signing key**: `lumina-release.jks` and `keystore.properties` go into `android/`. The owner has them in a folder named "Lumina signing key"; ask for it. **Never make a new key**, never commit it, never paste it in a chat. `build-android.mjs` refuses any other key.
+5. Use a short folder path (such as `C:\lumina`): NSIS and the Java runtime fail on long ones.
+6. One after the other, never at once: `npm run dist:android`, then `npm run dist:win` (it writes `latest.json`, which must list the APK), then `npm run check:release`.
+7. Commit, push `main`, `gh release create v<version>` with setup, portable, APK and `latest.json`, then `node scripts/check-release.mjs --online`.
 
 ## Sync
 - **Device sync** (Settings → Your devices, `src/lib/devices.ts` + `relay.ts`): a pairing code (both devices open) or a one-day invite (the other may be off) links devices. Messages go through public MQTT relays, sealed with the group key.

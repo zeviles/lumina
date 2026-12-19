@@ -56,4 +56,9 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Lets Lumina hand a downloaded update to the system installer (the user still confirms it). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Lumina 1.0.5 and older (another app ID): found, opened and offered for uninstalling (the user confirms it). -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <queries>
+        <package android:name="app.lumina.player" />
+    </queries>
 </manifest>

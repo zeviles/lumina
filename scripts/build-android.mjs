@@ -10,7 +10,12 @@ import path from 'node:path';
 const version = JSON.parse(fs.readFileSync('package.json', 'utf8')).version;
 const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local'), 'Android', 'Sdk');
 if (!fs.existsSync(sdk)) throw new Error(`Android SDK not found at ${sdk}. Set ANDROID_HOME.`);
-if (!fs.existsSync('android/keystore.properties')) throw new Error('android/keystore.properties is missing: the APK must be signed with the release key.');
+// The one key and app ID installed copies accept as an update. A new key was made once (1.0.3) because the old one
+// was lost, and every phone was stuck: never make another, and never change these two to get a build through.
+const SIGNER = 'a8b78930da8837cc9e9d298514f47b1784087a5bcd6d1661fbdff031f68e47b9';
+const APP_ID = 'app.lumina.anime';
+if (!fs.existsSync('android/keystore.properties'))
+  throw new Error('android/keystore.properties is missing. Ask the owner for their "Lumina signing key" folder and copy its two files into android/. Do NOT make a new key: phones would refuse every update.');
 const env = { ...process.env, ANDROID_HOME: sdk, ANDROID_SDK_ROOT: sdk };
 const win = process.platform === 'win32';
 const run = (cmd, args, opts = {}) => execFileSync(cmd, args, { stdio: 'inherit', env, shell: win, ...opts });
@@ -52,6 +57,17 @@ run(win ? `"${path.resolve('android', 'gradlew.bat')}"` : './gradlew', ['assembl
 
 const out = 'android/app/build/outputs/apk/release/app-release.apk';
 if (!fs.existsSync(out)) throw new Error(`Gradle finished but ${out} is missing.`);
+// Checked before it can be released: the right key, the right app ID.
+const tools = path.join(sdk, 'build-tools');
+const newest = fs.readdirSync(tools).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop();
+const java = process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin', win ? 'java.exe' : 'java') : 'java';
+const certs = execFileSync(java, ['-jar', path.join(tools, newest, 'lib', 'apksigner.jar'), 'verify', '--print-certs', out], { encoding: 'utf8' });
+const signer = /certificate SHA-256 digest: ([0-9a-f]{64})/.exec(certs)?.[1];
+if (signer !== SIGNER) throw new Error(`Signed with the wrong key (${signer}). Phones would refuse this update. Use the owner's "Lumina signing key".`);
+const badging = execFileSync(path.join(tools, newest, win ? 'aapt2.exe' : 'aapt2'), ['dump', 'badging', out], { encoding: 'utf8', maxBuffer: 1 << 26 });
+const id = /^package: name='([^']+)'/m.exec(badging)?.[1];
+if (id !== APP_ID) throw new Error(`Wrong app ID (${id}): it would install as a separate app instead of updating.`);
+console.log('signing key and app ID are right');
 fs.mkdirSync('release', { recursive: true });
 const dest = path.join('release', `Lumina-${version}.apk`);
 fs.copyFileSync(out, dest);

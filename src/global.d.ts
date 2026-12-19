@@ -102,6 +102,14 @@ declare global {
           cb: (s: { url: string; title: string; loading: boolean; back: boolean; forward: boolean; error: string; blocked?: string; notice?: string; focusAddress?: boolean }) => void,
         ): () => void;
       };
+      /** Android: the Lumina with the old app ID (1.0.5 and older), which can't be updated. */
+      oldApp?: {
+        /** Its version, or '' when it isn't installed. */
+        version(): Promise<string>;
+        open(): Promise<void>;
+        /** Shows Android's own uninstall question. */
+        uninstall(): Promise<void>;
+      };
       openExternal(url: string): Promise<void>;
       /** GET JSON from MangaDex or Open Library through the main process (for English manga covers). */
       coverApi?(url: string): Promise<any>;

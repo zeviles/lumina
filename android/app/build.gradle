@@ -15,7 +15,9 @@ android {
     namespace = "app.lumina.player"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "app.lumina.player"
+        // Since 1.0.6. 1.0.2 and older were signed with a key that is lost, so nothing can update them in place:
+        // under its own ID this installs next to them, then offers to remove them (MoveFromOld.tsx). Never change it again.
+        applicationId "app.lumina.anime"
         minSdkVersion rootProject.ext.minSdkVersion
         // Version comes from package.json, so the APK always matches the desktop release (0.5.4 → 504).
         def pkgVersion = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json')).version
