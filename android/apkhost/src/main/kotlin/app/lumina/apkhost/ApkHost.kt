@@ -586,6 +586,17 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: Stri
                             },
                         )
                     }
+                    // Sound that comes next to the picture: without it the episode is silent.
+                    if (v.audioTracks.isNotEmpty()) {
+                        put(
+                            "audioTracks",
+                            buildJsonArray {
+                                v.audioTracks.forEach { t ->
+                                    add(buildJsonObject { put("url", t.url); put("label", t.lang); put("lang", t.lang) })
+                                }
+                            },
+                        )
+                    }
                     put(
                         "subtitles",
                         buildJsonArray {

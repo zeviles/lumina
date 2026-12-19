@@ -884,6 +884,9 @@ function SubtitleSettings() {
       <div className="sub-preview" aria-hidden>
         <SubLines text={SAMPLE_LINES[i]} preview />
       </div>
+      <SettingRow title="Sync automatically" desc="Lines subtitles up with the voices when they come early or late. Works on this device, nothing is sent.">
+        <Toggle checked={s.subAutoSync} onChange={(v) => updateSettings({ subAutoSync: v })} />
+      </SettingRow>
       <SettingRow title="Size">
         <div className="range-wrap">
           <input type="range" min={0.6} max={2} step={0.1} value={s.subScale} onChange={(e) => updateSettings({ subScale: Number(e.target.value) })} />

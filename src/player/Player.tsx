@@ -6,7 +6,7 @@ import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
 import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
-import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, saveDelay } from '../lib/ownSubs';
+import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, savedShift, saveDelay, saveShift } from '../lib/ownSubs';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
@@ -17,6 +17,8 @@ import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
+import { checkClock, listenToHls, listenToVideo } from '../lib/subSound';
+import { SubSync, type Line, type Shift } from '../lib/subSync';
 import { cueToText, langCode, nameTracks } from '../lib/subtitles';
 import { logNote } from '../lib/diagnostics';
 import { downloadAhead } from '../lib/downloads';
@@ -238,11 +240,35 @@ export function Player(props: PlayerProps) {
   const [subDelay, setSubDelay] = useState(() => savedDelay(delayK));
   useEffect(() => setSubDelay(savedDelay(delayK)), [delayK]);
   const nudgeDelay = (by: number) => {
+    if (shift && !trustOwn) {
+      // Lined up by itself: yours comes on top of that, for this show.
+      const f = Math.round((fine + by) * 10) / 10;
+      setFine(f);
+      saveDelay(`${delayK}:fine`, f);
+      toast(`Subtitles ${f ? `${Math.abs(f).toFixed(1)} s ${f > 0 ? 'later' : 'earlier'} than automatic` : 'as lined up automatically'}`, 'info', undefined, 1500);
+      return;
+    }
     const v = Math.round((subDelay + by) * 10) / 10;
     setSubDelay(v);
     saveDelay(delayK, v);
     toast(`Subtitle delay ${v > 0 ? '+' : ''}${v.toFixed(1)} s${v ? ' (kept for this show)' : ''}`, 'info', undefined, 1500);
   };
+  // Automatic sync (subSync.ts): the shift it found for the subtitles on screen, null while it isn't sure.
+  const autoSubs = useAppState((s) => s.settings.subAutoSync);
+  const [found, setFound] = useState<Shift | null>(null);
+  /** Seconds the player's clock runs behind the video's own (checkClock): playlists with wrong lengths. */
+  const [clock, setClock] = useState(0);
+  const clockRef = useRef(0);
+  const [fine, setFine] = useState(() => savedDelay(`${delayK}:fine`));
+  useEffect(() => setFine(savedDelay(`${delayK}:fine`)), [delayK]);
+  const shift = autoSubs ? found : null;
+  // A delay you set that agrees with what was found is kept as it is: you may like your lines a little late.
+  const trustOwn = !!shift && shift.scale === 1 && subDelay !== 0 && Math.abs(subDelay - shift.lag) < 0.7;
+  /** Where the lines go: a line of the file shows at time * scale + lag. */
+  const cueAt = { scale: shift && !trustOwn ? shift.scale : 1, lag: shift ? (trustOwn ? subDelay : shift.lag + fine) : subDelay - (subs[activeSub] ? clock : 0) };
+  const syncer = useRef<SubSync | null>(null);
+  /** Are there subtitles to line up? Null while they're still loading. */
+  const syncWanted = useRef<boolean | null>(null);
   const [skips, setSkips] = useState<SkipRange[]>([]);
   const skipLen = useRef(0); // the video length the skip times were fetched for
   const [brightness, setBrightness] = useState(1);
@@ -780,6 +806,7 @@ export function Player(props: PlayerProps) {
     if (!v || !sourceKey) return;
     let hls: Hls | null = null;
     let stopStallWatch = () => {};
+    let stopListening = () => {};
     let alive = true;
     const blobUrls: string[] = [];
     setLoading(true);
@@ -835,14 +862,20 @@ export function Player(props: PlayerProps) {
       setStreamSubs([]);
       setActiveSub(-1);
       subChosen.current = false;
+      setFound(null);
+      setClock((clockRef.current = 0));
+      syncWanted.current = null;
+      const sync = (syncer.current = new SubSync());
+      const listen = () => (getState().settings.subAutoSync ? syncWanted.current : false);
       // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
       subsReady.then(
         (subList) => {
           if (!alive) return subList.forEach((s) => URL.revokeObjectURL(s.src));
           blobUrls.push(...subList.map((s) => s.src));
+          syncWanted.current = subList.length > 0;
           setSubs(subList);
         },
-        () => {},
+        () => void (syncWanted.current = false),
       );
 
       srcInfo.current = { src, isHls };
@@ -904,6 +937,8 @@ export function Player(props: PlayerProps) {
           playlistLoadPolicy: retry(4, 15_000),
         });
         arriving.current = followPieces(hls);
+        stopListening = listenToHls(hls, sync, listen);
+        checkClock(hls, (by) => alive && setClock((clockRef.current = by)));
         // The first piece in a quality that's here in a moment; it climbs from the second on.
         if (remembered)
           hls.once(Hls.Events.MANIFEST_PARSED, (_e, d) => {
@@ -998,6 +1033,7 @@ export function Player(props: PlayerProps) {
         hls.attachMedia(v);
       } else {
         v.src = src;
+        stopListening = listenToVideo(v, sync, listen);
       }
       v.play().catch(() => {});
     })().catch((e) => {
@@ -1007,6 +1043,7 @@ export function Player(props: PlayerProps) {
     return () => {
       alive = false;
       savePosition();
+      stopListening();
       stopStallWatch();
       hls?.destroy();
       if (hlsRef.current === hls) hlsRef.current = null;
@@ -1019,6 +1056,51 @@ export function Player(props: PlayerProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
+
+  // Lines the chosen subtitle file up with the voices, again and again: after a cut the rest needs another shift.
+  useEffect(() => {
+    const v = videoRef.current;
+    const sub = subs[activeSub];
+    if (!v || !sub || !autoSubs) return void setFound(null);
+    syncWanted.current = true;
+    const sync = syncer.current;
+    sync?.forget();
+    const key = () => `${watchKey}|${online ? props.extId : 'download'}|${sub.label}|${Math.round(v.duration || 0)}`;
+    let lines: Line[] = [];
+    let from = '';
+    let told = false;
+    let now: Shift | null = null;
+    const apply = (s: Shift) => {
+      // Good as it is: leave it exactly as the file says.
+      const fits = s.scale === 1 && Math.abs(s.lag) < 0.25 ? { lag: 0, scale: 1 } : s;
+      if (now && now.scale === fits.scale && Math.abs(now.lag - fits.lag) < 0.15) return;
+      now = fits;
+      setFound(fits);
+    };
+    setFound(null);
+    const look = () => {
+      if (syncer.current !== sync || !sync) return;
+      if (v.duration > 0 && !from) {
+        from = key();
+        const old = savedShift(from);
+        // Kept by the video's own clock: this time the player's may run differently.
+        if (old && !now) apply({ ...old, lag: old.lag - clockRef.current });
+      }
+      const cues = v.querySelectorAll('track')[activeSub]?.track.cues;
+      if (cues && cues.length !== lines.length) lines = Array.from(cues, (c) => ({ start: c.startTime, end: c.endTime }));
+      if (lines.length < 10 || v.seeking) return;
+      const s = sync.look(lines, v.currentTime);
+      if (!s) return;
+      apply(s);
+      if (from) saveShift(from, { ...s, lag: s.lag + clockRef.current });
+      if (!told && now && (Math.abs(now.lag) >= 0.5 || now.scale !== 1)) toast('Subtitles lined up with the voices.', 'success', undefined, 2200);
+      told = true;
+    };
+    look();
+    const t = setInterval(look, 2500);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSub, subs, autoSubs]);
 
   // Subtitles: the browser only parses the track; we draw the text ourselves (cleaner, it can move above
   // the control bar, and it supports a delay offset).
@@ -1056,7 +1138,7 @@ export function Player(props: PlayerProps) {
       const cues = (track as TextTrack | null)?.cues;
       let text = '';
       if (cues) {
-        const t = v.currentTime - subDelay;
+        const t = (v.currentTime - cueAt.lag) / cueAt.scale;
         const parts: string[] = [];
         for (let i = 0; i < cues.length; i++) {
           const c = cues[i] as VTTCue;
@@ -1071,7 +1153,7 @@ export function Player(props: PlayerProps) {
     };
     tick();
     return () => cancelAnimationFrame(raf);
-  }, [activeSub, subs, streamSubs, subDelay]);
+  }, [activeSub, subs, streamSubs, cueAt.lag, cueAt.scale]);
 
   const loadSubFile = async (f: File) => {
     try {
@@ -2365,9 +2447,14 @@ export function Player(props: PlayerProps) {
                 <div className="menu-row">
                   <span>Delay</span>
                   <button onClick={() => nudgeDelay(-0.1)} title="Z">−</button>
-                  <b>{subDelay.toFixed(1)}s</b>
+                  <b>{cueAt.lag.toFixed(1)}s</b>
                   <button onClick={() => nudgeDelay(0.1)} title="X">+</button>
                 </div>
+                {activeSub >= 0 && activeSub < subs.length && (
+                  <button className={cx(autoSubs && 'on')} onClick={() => updateSettings({ subAutoSync: !autoSubs })} title="Lines subtitles up with the voices by itself">
+                    Auto-sync: {!autoSubs ? 'Off' : shift ? 'lined up' : 'listening…'}
+                  </button>
+                )}
                 <div className="menu-row">
                   <span>Size</span>
                   <button onClick={() => updateSettings({ subScale: Math.max(0.6, Math.round((subScale - 0.1) * 10) / 10) })}>−</button>

@@ -479,6 +479,14 @@ final class Downloader {
                             if (headers.isEmpty()) throw e;
                             text = fetchText(s.getString("url"), new java.util.HashMap<>());
                         }
+                        if (Hls.isPlaylist(text)) {
+                            java.util.List<Hls.SubPiece> pieces = Hls.subPieces(text, s.getString("url"));
+                            for (Hls.SubPiece p : pieces) {
+                                if (cancel.get()) break;
+                                p.text = fetchText(p.url, headers);
+                            }
+                            text = Hls.joinVtt(pieces);
+                        }
                         text = Hls.subToVtt(text);
                         if (!text.contains("-->")) continue; // not a subtitle file
                         String file = "sub" + i + ".vtt";
@@ -617,6 +625,9 @@ final class Downloader {
     private void downloadHls(JSONObject task, JSONObject stream, File dir, AtomicBoolean cancel) throws Exception {
         Map<String, String> headers = headersOf(stream);
         String[] top = fetchPlaylist(stream.getString("url"), headers, cancel);
+        // The sound apart from the picture: both under one main playlist, as below.
+        String joined = top[0].contains("#EXT-X-STREAM-INF") ? null : Hls.withSoundTracks(stream);
+        if (joined != null) top = new String[] {joined, stream.getString("url")};
         String variant = Hls.bestVariant(top[0], top[1], task.optInt("maxHeight"));
         String[] video = variant != null ? fetchPlaylist(variant, headers, cancel) : top;
         // Sound in its own playlist (next to the picture) has to come along, or the episode would be silent.

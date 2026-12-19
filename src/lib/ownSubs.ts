@@ -55,3 +55,28 @@ export function saveDelay(k: string, secs: number) {
     /* only a convenience */
   }
 }
+
+// ───── What automatic sync found (subSync.ts), so an episode you come back to is right from its first line ─────
+const SHIFT_KEY = 'lumina.subShift.v1';
+const readShifts = (): Record<string, [number, number]> => {
+  try {
+    return JSON.parse(localStorage.getItem(SHIFT_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+};
+export function savedShift(k: string): { lag: number; scale: number } | null {
+  const v = readShifts()[k];
+  return Array.isArray(v) && v.every(Number.isFinite) ? { lag: v[0], scale: v[1] } : null;
+}
+export function saveShift(k: string, s: { lag: number; scale: number }) {
+  const all = readShifts();
+  delete all[k];
+  all[k] = [Math.round(s.lag * 100) / 100, s.scale];
+  for (const old of Object.keys(all).slice(0, -400)) delete all[old];
+  try {
+    localStorage.setItem(SHIFT_KEY, JSON.stringify(all));
+  } catch {
+    /* only a convenience */
+  }
+}

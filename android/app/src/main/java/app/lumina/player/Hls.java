@@ -98,6 +98,104 @@ final class Hls {
         return "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"sound.m3u8\"\n" + line + "\nvideo.m3u8\n";
     }
 
+    /** A main playlist for a picture whose sound is a playlist of its own (src/lib/soundTracks.ts), or null. */
+    static String withSoundTracks(org.json.JSONObject stream) {
+        org.json.JSONArray tracks = stream.optJSONArray("audioTracks");
+        if (tracks == null) return null;
+        StringBuilder out = new StringBuilder("#EXTM3U\n#EXT-X-VERSION:6\n");
+        int n = 0;
+        for (int i = 0; i < tracks.length(); i++) {
+            org.json.JSONObject t = tracks.optJSONObject(i);
+            String url = t == null ? "" : t.optString("url");
+            if (!url.matches("(?i)^https?:.*") || url.matches("(?i).*\\.(m4a|aac|mp3|mp4|opus|ogg|flac)([?#].*)?$")) continue;
+            String label = t.optString("label").replaceAll("[\"\\r\\n]", "").trim(), lang = t.optString("lang").replaceAll("[\"\\r\\n]", "").trim();
+            out.append("#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"").append(label.isEmpty() ? "Audio " + (n + 1) : label).append("\",")
+                .append(lang.isEmpty() ? "" : "LANGUAGE=\"" + lang + "\",").append("DEFAULT=").append(n++ == 0 ? "YES" : "NO").append(",AUTOSELECT=YES,URI=\"").append(url).append("\"\n");
+        }
+        if (n == 0) return null;
+        return out.append("#EXT-X-STREAM-INF:BANDWIDTH=2500000,AUDIO=\"a\"\n").append(stream.optString("url")).append("\n").toString();
+    }
+
+    /** One file of a subtitle playlist: where it begins and how long it is. */
+    static final class SubPiece {
+        final String url; final double start, secs; String text = "";
+        SubPiece(String url, double start, double secs) { this.url = url; this.start = start; this.secs = secs; }
+    }
+    static boolean isPlaylist(String text) { return text.replaceFirst("^\uFEFF", "").trim().startsWith("#EXTM3U"); }
+
+    static java.util.List<SubPiece> subPieces(String text, String base) throws Exception {
+        java.util.List<SubPiece> out = new java.util.ArrayList<>();
+        double start = 0, secs = 0;
+        for (String raw : text.split("\r?\n")) {
+            String line = raw.trim();
+            if (line.startsWith("#EXTINF:")) {
+                try { secs = Double.parseDouble(line.substring(8).split(",")[0].trim()); } catch (NumberFormatException e) { secs = 0; }
+            } else if (!line.isEmpty() && !line.startsWith("#")) {
+                out.add(new SubPiece(new java.net.URL(new java.net.URL(base), line).toString(), start, secs));
+                start += secs;
+                secs = 0;
+            }
+        }
+        return out;
+    }
+    private static double seconds(String t) {
+        double s = 0;
+        for (String p : t.replace(',', '.').split(":")) {
+            double v = 0;
+            try { v = Double.parseDouble(p); } catch (NumberFormatException ignored) { }
+            s = s * 60 + v;
+        }
+        return s;
+    }
+    private static String stamp(double s) {
+        long ms = Math.max(0, Math.round(s * 1000));
+        return String.format(java.util.Locale.ROOT, "%02d:%02d:%02d.%03d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60, ms % 1000);
+    }
+    /** The pieces of a subtitle playlist as one WebVTT file (joinVtt in src/lib/subPlaylist.ts, keep both the same). */
+    static String joinVtt(java.util.List<SubPiece> pieces) {
+        java.util.regex.Pattern cueLine = java.util.regex.Pattern.compile("([\\d:.,]+)\\s*-->\\s*([\\d:.,]+)(.*)");
+        java.util.List<java.util.List<Object[]>> all = new java.util.ArrayList<>();
+        java.util.List<Double> clocks = new java.util.ArrayList<>();
+        boolean mapped = !pieces.isEmpty(), moving = false, ownTime = false;
+        for (SubPiece p : pieces) {
+            String text = p.text.replaceFirst("^\uFEFF", "").replace("\r", "");
+            java.util.regex.Matcher map = java.util.regex.Pattern.compile("X-TIMESTAMP-MAP=([^\n]*)").matcher(text);
+            String m = map.find() ? map.group(1) : "";
+            java.util.regex.Matcher ticks = java.util.regex.Pattern.compile("MPEGTS:(\\d+)").matcher(m);
+            java.util.regex.Matcher local = java.util.regex.Pattern.compile("LOCAL:([\\d:.]+)").matcher(m);
+            Double clock = ticks.find() && local.find() ? Double.valueOf(Double.parseDouble(ticks.group(1)) / 90000 - seconds(local.group(1))) : null;
+            clocks.add(clock);
+            if (clock == null) mapped = false;
+            java.util.List<Object[]> cues = new java.util.ArrayList<>();
+            boolean within = true;
+            for (String block : text.split("\n{2,}")) {
+                String[] lines = block.split("\n", -1);
+                for (int i = 0; i < lines.length; i++) {
+                    if (!lines[i].contains("-->")) continue;
+                    java.util.regex.Matcher c = cueLine.matcher(lines[i]);
+                    if (c.find()) {
+                        double to = seconds(c.group(2));
+                        if (to > p.secs + 1) within = false;
+                        cues.add(new Object[] {seconds(c.group(1)), to, c.group(3), String.join("\n", java.util.Arrays.copyOfRange(lines, i + 1, lines.length))});
+                    }
+                    break;
+                }
+            }
+            if (!cues.isEmpty() && p.start > p.secs + 2 && within) ownTime = true;
+            all.add(cues);
+        }
+        if (mapped) for (Double c : clocks) if (Math.abs(c - clocks.get(0)) > 0.5) moving = true;
+        java.util.LinkedHashSet<String> out = new java.util.LinkedHashSet<>();
+        for (int i = 0; i < all.size(); i++) {
+            double by = moving ? clocks.get(i) - clocks.get(0) : ownTime ? pieces.get(i).start : 0;
+            for (Object[] c : all.get(i)) {
+                if (((String) c[3]).trim().isEmpty()) continue;
+                out.add(stamp((Double) c[0] + by) + " --> " + stamp((Double) c[1] + by) + c[2] + "\n" + c[3]);
+            }
+        }
+        return "WEBVTT\n\n" + String.join("\n\n", out) + "\n";
+    }
+
     static String srtToVtt(String srt) {
         String body = srt.replace("\r", "").replaceFirst("^\uFEFF", "")
             .replaceAll("(\\d\\d:\\d\\d:\\d\\d),(\\d\\d\\d)", "$1.$2");

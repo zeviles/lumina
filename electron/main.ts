@@ -11,6 +11,8 @@ import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
+import { withSoundTracks } from '../src/lib/soundTracks';
+import { isPlaylist, readSubPlaylist } from '../src/lib/subPlaylist';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
 import { foreignInstall, loneScript, scriptFormat } from '../src/lib/foreign';
 import { isPbUrl } from '../src/lib/pbRepo';
@@ -1994,7 +1996,10 @@ async function resetIfChanged(task: DownloadTask, dir: string, sig: string) {
 
 async function downloadHls(task: DownloadTask, stream: ExtStream, dir: string, signal: AbortSignal) {
   const headers = stream.headers ?? {};
-  const top = await readPlaylist(stream.url, headers, signal);
+  let top = await readPlaylist(stream.url, headers, signal);
+  // The sound apart from the picture: both under one main playlist, as below.
+  const joined = /#EXT-X-STREAM-INF/.test(top.text) ? null : withSoundTracks(stream, (u) => u);
+  if (joined) top = { text: joined, base: stream.url };
   const variant = bestVariant(top.text, top.base, task.maxHeight);
   const video = variant ? await readPlaylist(variant, headers, signal) : top;
   // Sound in its own playlist (next to the picture) has to come along, or the episode would be silent.
@@ -2228,6 +2233,7 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
           // Some subtitle hosts refuse the video server's headers (its Referer): then once without them.
           const get = (h: Record<string, string>) => readText(sub.url, h, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]));
           let text = await get(used.headers ?? {}).catch((e) => (ac.signal.aborted || !Object.keys(used.headers ?? {}).length ? Promise.reject(e) : get({})));
+          if (isPlaylist(text)) text = await readSubPlaylist(text, sub.url, (u) => readText(u, used.headers ?? {}, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)])));
           text = subToVtt(text);
           if (!/-->/.test(text)) throw new Error('not a subtitle file');
           const file = `sub${i}.vtt`;

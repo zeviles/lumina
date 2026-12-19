@@ -133,6 +133,8 @@ export interface ExtStream {
   /** Extra request headers (e.g. Referer) needed to load the stream. */
   headers?: Record<string, string>;
   subtitles?: ExtSubtitle[];
+  /** The sound, when `url` has only the picture (soundTracks.ts). */
+  audioTracks?: ExtSubtitle[];
   /** Opening / ending (and recap) times the source knows for this exact video, in seconds. */
   skips?: { type: 'op' | 'ed' | 'recap'; start: number; end: number }[];
 }

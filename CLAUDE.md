@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.7 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.8 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -92,6 +92,9 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Never cancel or compete with a piece that is still coming in**: `pieceLoader.ts` reports progress (`followPieces`), and the watchdog only measures other servers or asks again when nothing arrives or it will take long. Extra downloads (skip targets, a second source) wait until plenty is buffered, `stopMeasuring` ends checks when an episode starts, `?stop=1` ends read-ahead when the player closes.
 - Resuming passes `startPosition` to hls.js, so the beginning isn't loaded first. A 401/403/404/410 on pieces is final: leave at once.
 - **Error logs** (`logError`, `diagnostics.ts`): repeats are counted on one line; a lost connection, a check waiting for a tick, and optional features a source lacks are not errors. Several sources losing their site at once means this connection, not the sites.
+- **Subtitle sync** (`subSync.ts`, sound from `subSound.ts`): finds the shift at which a subtitle file fits the speech in the sound already buffered, and applies it only when it stands out clearly (`SURE`); unsure means leaving the file alone. Tested on full episodes: no wrong shift, also not for subtitles of another episode. Don't lower `SURE` without testing that again. The shift is kept per episode, source and track (`savedShift`); Z/X come on top of it. `checkClock` corrects playlists with wrong piece lengths when resuming.
+- **Separate sound** (`audioTracks`, `soundTracks.ts`, `withSoundTracks` in `Hls.java`): extensions may give picture and sound as two playlists. Both bridges pass the sound on and it is joined under a small main playlist; up to 1.0.7 it was dropped and such episodes were silent.
+- **Subtitle playlists** (`.m3u8` of WebVTT pieces) are put together by `subPlaylist.ts` (player, desktop downloads) and `joinVtt` in `Hls.java`: keep both the same.
 - **Trailers** (`src/lib/trailers.ts`): AniList's if it's still up, else Kitsu by AniList id, else a YouTube search scored by name, season, length and channel (fan-made trailers are common, so only known publishers count). YouTube refuses quick repeated searches: keep them queued, only from a title's page, with the pause after a refusal.
 - `src/lib/autoSource.ts` asks every installed source at once, checks that the video really plays and takes the best quality; Manual (`manualSource`) keeps the user's pick.
 - **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. Results are reused for 90 s (dead ones 45 s) via `measureOnce`; `markMirrorDead` on a playback failure, `forgetMeasured` when links are refreshed. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.

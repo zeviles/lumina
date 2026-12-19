@@ -15,6 +15,8 @@ import type {
   ExtStream,
 } from '../types';
 import type { Media } from './anilist';
+import { withSoundTracks } from './soundTracks';
+import { isPlaylist, readSubPlaylist } from './subPlaylist';
 import { detectLang } from './subtitles';
 import { isDubTitle as isDub, labelStreams, matchesAudio, qualityNum } from './audio';
 
@@ -634,7 +636,8 @@ export async function playableUrl(url: string, headers?: Record<string, string>)
 /** What the player opens for a stream. A DASH one becomes HLS here, kept for as long as its links usually last. */
 const dashUrls = new Map<string, { at: number; p: Promise<string> }>();
 export function streamUrl(s: ExtStream): Promise<string> {
-  if (!s.dash) return playableUrl(s.url, s.headers);
+  const apart = !s.dash && !!withSoundTracks(s, (u) => u);
+  if (!s.dash && !apart) return playableUrl(s.url, s.headers);
   const key = measureKey(s);
   const had = dashUrls.get(key);
   if (had && Date.now() - had.at < 20 * 60_000) return had.p;
@@ -644,6 +647,11 @@ export function streamUrl(s: ExtStream): Promise<string> {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const proxy = src.slice(0, src.indexOf('&u=') + 3);
     const via = (u: string) => proxy + encodeURIComponent(u);
+    if (apart) {
+      // A main playlist names its own sound.
+      if (/#EXT-X-STREAM-INF/.test(await res.text())) return src;
+      return URL.createObjectURL(new Blob([withSoundTracks(s, via)!], { type: 'application/vnd.apple.mpegurl' }));
+    }
     const bytes = async (u: string, range: string) => (await fetch(via(u), { headers: { Range: range }, signal: AbortSignal.timeout(15_000) })).arrayBuffer();
     const { dashToHls } = await import('./dash');
     return dashToHls(await res.text(), s.url, via, bytes);
@@ -1197,9 +1205,25 @@ export async function loadSubtitle(url: string, headers?: Record<string, string>
 
 /** A subtitle file as a WebVTT blob URL, with the language its text is in (when that's clear). */
 export async function loadSubtitleTrack(url: string, headers?: Record<string, string>): Promise<{ src: string; detected?: string }> {
-  const res = await fetch(await playableUrl(url, headers));
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const vtt = toVtt(await res.text());
+  const read = async (u: string): Promise<string> => {
+    let status = 0;
+    for (let i = 0; i < 3; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1500 * i));
+      const res = await fetch(await playableUrl(u, headers));
+      if (res.ok) return res.text();
+      status = res.status;
+      // Some subtitle hosts refuse the video server's headers (its Referer): once without them.
+      if (/^https?:/.test(u) && Object.keys(headers ?? {}).length) {
+        const bare = await fetch(await playableUrl(u));
+        if (bare.ok) return bare.text();
+      }
+      if (status !== 429 && status < 500) break;
+    }
+    throw new Error(`HTTP ${status}`);
+  };
+  let text = await read(url);
+  if (isPlaylist(text)) text = await readSubPlaylist(text, url, read);
+  const vtt = toVtt(text);
   if (!/-->/.test(vtt)) throw new Error('not a subtitle file');
   return { src: URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' })), detected: detectLang(vtt) };
 }

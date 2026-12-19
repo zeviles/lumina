@@ -98,6 +98,8 @@ export interface Settings {
 
   // Player
   subScale: number;
+  /** Line subtitle files up with the voices by itself (subSync.ts). */
+  subAutoSync: boolean;
   /** How subtitle lines come in (ease-out) and leave (ease-in). */
   subAnim?: import('./lib/subStyle').SubAnim;
   subAnimMs?: number;
@@ -215,6 +217,7 @@ export const defaultSettings: Settings = {
   windowEffect: 'none',
   railCollapsed: false,
   subScale: 1,
+  subAutoSync: true,
   autoSkipIntro: false,
   scrubPreview: true,
   readerMode: 'webtoon',
