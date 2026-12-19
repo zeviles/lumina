@@ -130,6 +130,8 @@ function varLen(n: number) {
 }
 const packet = (head: number, body: number[] | Uint8Array) => new Uint8Array([head, ...varLen(body.length), ...body]);
 
+/** When each relay was last reported as down (once an hour is enough). */
+const saidDown = new Map<string, number>();
 class Broker {
   ws: WebSocket | null = null;
   ready = false;
@@ -179,6 +181,8 @@ class Broker {
           this.noteTimer = undefined;
           if (this.closed || this.ready || this.noted || navigator.onLine === false || !this.othersUp()) return;
           this.noted = true;
+          if (Date.now() - (saidDown.get(this.url) ?? 0) < 3600_000) return;
+          saidDown.set(this.url, Date.now());
           logNote('warn', `Relay unreachable: ${this.url}`);
         }, 20_000);
       }
@@ -315,6 +319,8 @@ export class Relay {
   private seen = new Map<string, number>();
   /** Messages sent through each broker on a topic we listen to, waiting for it to bring them back. */
   private waiting = new Map<Broker, Map<string, number>>();
+  /** When each relay was last reported as slow. */
+  private saidSlow = new Map<string, number>();
   private watchdog: ReturnType<typeof setInterval>;
   /** Called when a broker (re)connects and has subscribed: messages sent while all were down were lost. */
   onUp: (() => void) | null = null;
@@ -346,7 +352,13 @@ export class Relay {
         }
       }
       // All of them at once is this device's connection, not the relays.
-      if (slow.length && slow.length < Math.max(2, this.brokers.length)) for (const b of slow) logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
+      // Once an hour per relay is enough to know: every time filled the whole log and pushed out what matters.
+      if (slow.length && slow.length * 2 <= this.brokers.length)
+        for (const b of slow) {
+          if (now - (this.saidSlow.get(b.url) ?? 0) < 3600_000) continue;
+          this.saidSlow.set(b.url, now);
+          logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
+        }
     }, 4000);
     window.addEventListener('online', this.onOnline);
   }

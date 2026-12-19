@@ -7,40 +7,64 @@ import java.util.*;
 import java.util.concurrent.*;
 
 /**
- * Read-ahead for HLS video. hls.js asks for one piece at a time, so a server that is slow per connection starves
- * the player. When a piece is asked for, the next ones are fetched in parallel and handed over from memory.
- * A jump drops the pieces that are no longer needed. (The desktop app does the same in electron/main.ts.)
+ * Read-ahead for HLS video. The piece the player waits for has the connection to itself; the next ones queue behind it
+ * and are handed over from memory, also while they are still coming in. Several at once only for a server that is
+ * slower per connection than the line. A jump drops the pieces that are no longer needed.
+ * (The desktop app does the same in electron/main.ts: keep the rules of both the same.)
  */
 final class SegAhead {
     private static final int AHEAD = 2;
     private static final long MAX_BYTES = 40L * 1024 * 1024;
     private static final int MAX_ITEM = 16 * 1024 * 1024;
     private static final long TTL_MS = 3 * 60_000;
+    private static final int LOADING = 0, DONE = 1, FAILED = 2;
 
     static final class Seg {
-        final String type;
-        final byte[] body;
-        Seg(String type, byte[] body) { this.type = type; this.body = body; }
-    }
-    private static final class Entry {
-        final List<String> list;
+        final String ck;
+        final Place place;
         final long at = System.currentTimeMillis();
-        volatile boolean dropped;
-        volatile HttpURLConnection conn;
-        volatile int size;
-        Future<Seg> job;
-        Entry(List<String> list) { this.list = list; }
+        String type;
+        int length = -1;
+        private byte[] body;
+        private int size;
+        private int state = LOADING;
+        private long took;
+        private long bytesBefore;
+        private int company = 1;
+        private boolean asked;
+        private volatile boolean dropped;
+        private volatile HttpURLConnection conn;
+
+        Seg(String ck, Place place) { this.ck = ck; this.place = place; }
+
+        /** Waits until the server has answered; false when it refused. */
+        synchronized boolean begun() throws InterruptedException {
+            while (length < 0 && state == LOADING) wait(1000);
+            return length >= 0 && state != FAILED;
+        }
+        /** How long it took, or has been on its way until now. */
+        synchronized long ms() { return state == DONE ? took : System.currentTimeMillis() - at; }
     }
     private static final class Place {
         final List<String> list;
         final int i;
-        Place(List<String> list, int i) { this.list = list; this.i = i; }
+        /** How long a piece plays. */
+        final double secs;
+        Place(List<String> list, int i, double secs) { this.list = list; this.i = i; this.secs = secs; }
     }
+    /** Where the player is in a playlist, and how many pieces it has had in a row. */
+    private static final class Spot { int i; int run; long asked; }
+    private static final class Speed { boolean plain; double solo, took, multi; int samples; int lanes = 1; long wait; }
 
     private final Map<String, Map<String, String>> headerSets;
-    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    private final ExecutorService pool = Executors.newCachedThreadPool();
     private final LinkedHashMap<String, Place> places = new LinkedHashMap<>();
-    private final LinkedHashMap<String, Entry> got = new LinkedHashMap<>();
+    private final LinkedHashMap<String, Seg> got = new LinkedHashMap<>();
+    private final Map<List<String>, Spot> spots = new IdentityHashMap<>();
+    private final Map<String, Speed> speeds = new HashMap<>();
+    private final Set<Seg> loading = new HashSet<>();
+    private long videoBytes;
+    private double lineRate;
 
     SegAhead(Map<String, Map<String, String>> headerSets) { this.headerSets = headerSets; }
 
@@ -48,89 +72,222 @@ final class SegAhead {
     synchronized void note(String text, String base, String key) {
         if (text.contains("#EXT-X-STREAM-INF") || text.contains("#EXT-X-BYTERANGE")) return;
         List<String> list = new ArrayList<>();
+        double time = 0;
         for (String line : text.split("\\r?\\n")) {
             String t = line.trim();
+            if (t.startsWith("#EXTINF:")) {
+                try { time += Double.parseDouble(t.substring(8).split(",")[0].trim()); } catch (NumberFormatException ignored) { }
+            }
             if (t.isEmpty() || t.startsWith("#")) continue;
             try { list.add(key + " " + new URL(new URL(base), t)); } catch (IOException ignored) { }
         }
         if (list.size() < 2 || list.size() > 20000) return;
         for (int i = 0; i < list.size(); i++) {
             places.remove(list.get(i));
-            places.put(list.get(i), new Place(list, i));
+            places.put(list.get(i), new Place(list, i, time > 0 ? time / list.size() : 6));
         }
         Iterator<String> it = places.keySet().iterator();
         while (places.size() > 30000 && it.hasNext()) { it.next(); it.remove(); }
     }
 
-    /** The piece if it is here or on its way (waits for it), else null. It is handed over, not kept. */
-    Seg take(String ck) {
-        Entry e;
-        synchronized (this) { e = got.remove(ck); }
-        if (e == null) return null;
-        try {
-            return e.job.get(13, TimeUnit.SECONDS);
-        } catch (Exception x) {
-            drop(e);
-            return null;
-        }
-    }
-
-    /** The player is at this piece: fetch the next ones, drop what it jumped away from. */
-    synchronized void after(String ck) {
+    /** The player wants this piece: the one on its way, or one that starts now. Null when it isn't part of a playlist. */
+    synchronized Seg ask(String ck) {
         Place p = places.get(ck);
-        if (p == null) return;
-        Set<String> want = new LinkedHashSet<>(p.list.subList(Math.min(p.i + 1, p.list.size()), Math.min(p.i + 1 + AHEAD, p.list.size())));
-        long now = System.currentTimeMillis();
-        long bytes = 0;
-        for (Iterator<Map.Entry<String, Entry>> it = got.entrySet().iterator(); it.hasNext(); ) {
-            Map.Entry<String, Entry> x = it.next();
-            if (want.contains(x.getKey()) && now - x.getValue().at < TTL_MS) { bytes += x.getValue().size; continue; }
-            it.remove();
-            drop(x.getValue());
-        }
-        for (String next : want) {
-            if (got.containsKey(next) || bytes > MAX_BYTES) continue;
-            Entry e = new Entry(p.list);
-            got.put(next, e);
-            e.job = pool.submit(() -> load(next, e));
+        if (p == null) return null;
+        if (speedOf(ck).plain) return null;
+        Spot s = spots.get(p.list);
+        if (s == null) {
+            if (spots.size() > 8) spots.clear();
+            spots.put(p.list, s = new Spot());
+        } else if (p.i != s.i) s.run = p.i == s.i + 1 ? s.run + 1 : 0;
+        s.i = p.i;
+        s.asked = System.currentTimeMillis();
+        Set<String> want = new HashSet<>(window(p.list, p.i, 0));
+        for (Seg x : new ArrayList<>(got.values()))
+            if (!x.asked && (x.place.list == p.list ? !want.contains(x.ck) : s.asked - x.at > TTL_MS)) drop(x);
+        Seg e = got.get(ck);
+        if (e == null || e.dropped) e = start(ck, p);
+        e.asked = true;
+        if (e.state == DONE) pump(p.list);
+        return e;
+    }
+
+    /** Sends what has arrived of a piece, then the rest as it comes. */
+    void send(Seg e, OutputStream out) throws IOException {
+        synchronized (this) { pump(e.place.list); }
+        int sent = 0;
+        try {
+            while (true) {
+                int to;
+                synchronized (e) {
+                    while (e.size <= sent && e.state == LOADING) e.wait(1000);
+                    if (e.size <= sent) {
+                        if (e.state == FAILED) throw new IOException("the connection was lost");
+                        break;
+                    }
+                    to = e.size;
+                }
+                // The array never moves: its size is known from the start.
+                out.write(e.body, sent, to - sent);
+                sent = to;
+            }
+        } catch (InterruptedException x) {
+            throw new IOException(x);
+        } finally {
+            // The player has it, or doesn't want it any more.
+            synchronized (this) { drop(e); }
         }
     }
 
-    private static void drop(Entry e) {
+    /** The player was closed or went to another video. */
+    synchronized void stop() { for (Seg x : new ArrayList<>(got.values())) drop(x); }
+
+    private static List<String> window(List<String> list, int i, int from) {
+        return list.subList(Math.min(i + from, list.size()), Math.min(i + 1 + AHEAD, list.size()));
+    }
+
+    private void pump(List<String> list) {
+        Spot s = spots.get(list);
+        if (s == null || System.currentTimeMillis() - s.asked > 90_000) return;
+        int lanes = lanes(list.get(s.i), s.run), busy = 0;
+        long bytes = 0;
+        for (Seg x : loading) if (x.place.list == list) busy++;
+        for (Seg x : got.values()) bytes += x.size;
+        for (String next : window(list, s.i, 1)) {
+            if (busy >= lanes || bytes > MAX_BYTES) return;
+            if (got.containsKey(next)) continue;
+            Place p = places.get(next);
+            if (p == null) return;
+            start(next, p);
+            busy++;
+        }
+    }
+
+    private Speed speedOf(String ck) {
+        String host;
+        try { host = new URL(ck.substring(ck.indexOf(' ') + 1)).getHost(); } catch (IOException x) { host = ""; }
+        Speed h = speeds.get(host);
+        if (h == null) speeds.put(host, h = new Speed());
+        return h;
+    }
+    private int lanes(String ck, int run) {
+        Speed h = speedOf(ck);
+        long now = System.currentTimeMillis();
+        Place p = places.get(ck);
+        double pace = h.took / (p == null ? 6 : p.secs);
+        // The first pieces after a start or a jump are waited for: alone.
+        if (run < 1 || (run < 2 && pace <= 1)) return 1;
+        if (h.lanes > 1) {
+            if (h.samples < 3) return h.lanes;
+            h.lanes = h.multi > h.solo * 1.3 ? 3 : 1;
+            if (h.lanes == 1) h.wait = now + 180_000;
+            h.samples = 0;
+            return h.lanes;
+        }
+        // Trying two at once makes the next piece later: only with enough in hand for that, when it can't get worse, or
+        // for a server known to be far slower than the line.
+        if (h.solo > 0 && now > h.wait && (h.solo < lineRate * 0.45 || pace > 1 || run >= (pace < 0.6 ? 4 : 10))) {
+            h.lanes = h.solo < lineRate * 0.45 ? 3 : 2;
+            h.multi = 0;
+            h.samples = 0;
+        }
+        return h.lanes;
+    }
+
+    private Seg start(String ck, Place p) {
+        Seg e = new Seg(ck, p);
+        e.bytesBefore = videoBytes;
+        loading.add(e);
+        for (Seg x : loading) x.company = Math.max(x.company, loading.size());
+        got.put(ck, e);
+        pool.execute(() -> {
+            boolean ok = load(ck, e);
+            synchronized (this) {
+                loading.remove(e);
+                synchronized (e) {
+                    e.state = ok ? DONE : FAILED;
+                    e.took = System.currentTimeMillis() - e.at;
+                    e.notifyAll();
+                }
+                if (ok) {
+                    noteSpeed(e);
+                    pump(p.list);
+                } else if (got.get(ck) == e) got.remove(ck);
+            }
+        });
+        return e;
+    }
+
+    private void noteSpeed(Seg e) {
+        if (e.took < 50 || e.size < 100_000) return;
+        double rate = (videoBytes - e.bytesBefore) * 1000.0 / e.took;
+        lineRate = Math.max(lineRate * 0.97, rate);
+        Speed h = speedOf(e.ck);
+        if (e.company < 2) {
+            h.solo = h.solo > 0 ? h.solo * 0.6 + rate * 0.4 : rate;
+            h.took = e.took / 1000.0;
+        } else {
+            h.multi = h.multi > 0 ? h.multi * 0.6 + rate * 0.4 : rate;
+            h.samples++;
+        }
+    }
+
+    private void drop(Seg e) {
+        if (got.get(e.ck) == e) got.remove(e.ck);
+        if (e.state != LOADING) return;
         e.dropped = true;
-        if (e.job != null) e.job.cancel(false);
         HttpURLConnection c = e.conn;
         // Closing the connection can touch the network: never on the caller's thread.
-        if (c != null) new Thread(c::disconnect).start();
+        if (c != null) pool.execute(c::disconnect);
     }
 
-    private Seg load(String ck, Entry e) {
+    private boolean load(String ck, Seg e) {
         int sp = ck.indexOf(' ');
-        for (int attempt = 0; attempt < 2 && !e.dropped; attempt++) {
+        for (int attempt = 0; attempt < 3 && !e.dropped; attempt++) {
             HttpURLConnection c = null;
             try {
                 c = MediaServer.open(ck.substring(sp + 1), headerSets.get(ck.substring(0, sp)), null);
                 e.conn = c;
-                c.setReadTimeout(8000);
-                if (c.getResponseCode() != 200 || c.getContentLengthLong() > MAX_ITEM) return null;
-                ByteArrayOutputStream bo = new ByteArrayOutputStream(Math.max(65536, c.getContentLength()));
+                // Nothing at all for this long: it hangs. One that still sends is never cut off.
+                c.setReadTimeout(12_000);
+                int code = c.getResponseCode();
+                if (code == 429 || code >= 500) throw new IOException("HTTP " + code);
+                int len = c.getContentLength();
+                // Without a length (or a huge one) it goes straight through, see MediaServer.
+                if (code != 200 || len <= 0 || len > MAX_ITEM) {
+                    // This server never says how long a piece is: no use asking twice for each.
+                    if (code == 200) synchronized (this) { speedOf(ck).plain = true; }
+                    c.disconnect();
+                    return false;
+                }
+                synchronized (e) {
+                    String ct = c.getContentType();
+                    e.type = ct == null ? "video/mp2t" : ct;
+                    e.body = new byte[len];
+                    e.length = len;
+                    e.notifyAll();
+                }
                 try (InputStream in = c.getInputStream()) {
                     byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) != -1) {
-                        if (e.dropped || bo.size() > MAX_ITEM) return null;
-                        bo.write(buf, 0, n);
+                        if (e.dropped || e.size + n > len) return false;
+                        synchronized (e) {
+                            System.arraycopy(buf, 0, e.body, e.size, n);
+                            e.size += n;
+                            e.notifyAll();
+                        }
+                        synchronized (this) { videoBytes += n; }
                     }
                 }
-                long len = c.getContentLengthLong();
-                if (len >= 0 && bo.size() != len) continue; // cut off on the way
-                e.size = bo.size();
-                String ct = c.getContentType();
-                return new Seg(ct == null ? "video/mp2t" : ct, bo.toByteArray());
+                return e.size == len;
             } catch (IOException x) {
                 if (c != null) c.disconnect();
+                // Part of it is already with the player: it asks again itself.
+                if (e.length >= 0) return false;
+                try { Thread.sleep(300L * (attempt + 1) * (attempt + 1)); } catch (InterruptedException y) { return false; }
             }
         }
-        return null;
+        return false;
     }
 }

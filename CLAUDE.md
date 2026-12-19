@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.6 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.7 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -88,7 +88,10 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - Both media proxies recognise a playlist by its first bytes when the server labels it plain text or a download. Request headers only a browser may set (`BROWSER_OWNED`) are dropped: Chromium refuses the whole request otherwise.
 - A source also counts as failing when its lists work but its videos don't (`notePlayback`), except on a slow line. "It works" in `replaceSource.ts` means a hidden player showed a moving picture (`playCheck.ts`).
 - **5-second rule** (watchdog in `Player.tsx`): other mirrors are measured as the buffer runs low; a dead server is left in about a second once another is known to be fast, and at 5 s at the latest. If all are equally slow it is the connection: quality goes down instead, and a stream that still sends pieces gets up to 45 s. A second source is looked for while playing when this one has no spare mirror.
-- **Read-ahead**: desktop in `electron/main.ts`, Android in `SegAhead.java`.
+- **Read-ahead**: desktop in `electron/main.ts`, Android in `SegAhead.java` (same rules in both). The piece being waited for has the line to itself, the next ones queue behind it. Until 1.0.6 three more were fetched beside the first one: a start that needs 3 s took 16 s. Several at once only for a server measured to be slower per connection than the line (`lanesFor`).
+- **Never cancel or compete with a piece that is still coming in**: `pieceLoader.ts` reports progress (`followPieces`), and the watchdog only measures other servers or asks again when nothing arrives or it will take long. Extra downloads (skip targets, a second source) wait until plenty is buffered, `stopMeasuring` ends checks when an episode starts, `?stop=1` ends read-ahead when the player closes.
+- Resuming passes `startPosition` to hls.js, so the beginning isn't loaded first. A 401/403/404/410 on pieces is final: leave at once.
+- **Error logs** (`logError`, `diagnostics.ts`): repeats are counted on one line; a lost connection, a check waiting for a tick, and optional features a source lacks are not errors. Several sources losing their site at once means this connection, not the sites.
 - **Trailers** (`src/lib/trailers.ts`): AniList's if it's still up, else Kitsu by AniList id, else a YouTube search scored by name, season, length and channel (fan-made trailers are common, so only known publishers count). YouTube refuses quick repeated searches: keep them queued, only from a title's page, with the pause after a refusal.
 - `src/lib/autoSource.ts` asks every installed source at once, checks that the video really plays and takes the best quality; Manual (`manualSource`) keeps the user's pick.
 - **Mirrors** (`rankStreams` in `extensions.ts`): each one is measured by downloading part of a video piece; "it answers" isn't enough, a server can send first bytes and then crawl. Results are reused for 90 s (dead ones 45 s) via `measureOnce`; `markMirrorDead` on a playback failure, `forgetMeasured` when links are refreshed. The watchdog in `Player.tsx` leaves a mirror that doesn't start or keeps stopping. Nothing may load without a time limit.

@@ -24,6 +24,8 @@ export interface ExtLogEntry {
   method: string;
   args: string;
   error: string;
+  /** How many times in a row. */
+  n?: number;
 }
 const LOG_KEY = 'lumina.extlog';
 let extLog: Record<string, ExtLogEntry[]> = (() => {
@@ -35,8 +37,12 @@ let extLog: Record<string, ExtLogEntry[]> = (() => {
 })();
 const logListeners = new Set<() => void>();
 function logError(id: string, method: string, args: unknown[], error: string) {
-  const entry = { at: Date.now(), method, args: JSON.stringify(args).slice(0, 200), error };
-  extLog = { ...extLog, [id]: [entry, ...(extLog[id] ?? [])].slice(0, 50) };
+  const entry: ExtLogEntry = { at: Date.now(), method, args: JSON.stringify(args).slice(0, 200), error };
+  const old = extLog[id] ?? [];
+  // The same failure again is one line with a count: a site that was gone for a day filled the whole log.
+  const same = old.findIndex((e) => e.method === method && e.error === error);
+  if (same >= 0) entry.n = (old[same].n ?? 1) + 1;
+  extLog = { ...extLog, [id]: [entry, ...old.filter((_, i) => i !== same)].slice(0, 50) };
   try {
     localStorage.setItem(LOG_KEY, JSON.stringify(extLog));
   } catch {
@@ -120,6 +126,27 @@ export async function withoutChecks<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+// ───────────── Is it the site, or this connection? ─────────────
+/** Something a source simply doesn't have: not an error. */
+const NOT_OFFERED = /does not implement (getFilters|getLatest|getPopular)/i;
+const NO_HOST = /no such host|enotfound|eai_again|name_not_resolved|unable to resolve host|no address associated/i;
+/** Sources that couldn't find their site in the last moments. Several at once: it's this connection, not the sites. */
+const lost = new Map<string, number>();
+const LOST_MS = 30_000;
+function lineIsDown(id: string) {
+  const now = Date.now();
+  lost.set(id, now);
+  for (const [k, at] of lost) if (now - at > LOST_MS) lost.delete(k);
+  return navigator.onLine === false || lost.size > 1;
+}
+/** Java only gives the name of a site it couldn't find ("weebcentral.com"): say what that means. */
+const plainError = (msg: string) => (/^[\w-]+(\.[\w-]+)+$/.test(msg.trim()) ? `No such host is known (${msg.trim()})` : msg);
+// Back online: what failed meanwhile says nothing about the sites.
+window.addEventListener('online', () => {
+  lost.clear();
+  for (const [id, d] of downUntil) if (NO_HOST.test(d.why)) (downUntil.delete(id), strikes.delete(id));
+});
+
 // ───────────── Calls ─────────────
 export async function callExt<T>(id: string, method: string, args: unknown[], audio?: Audio): Promise<T> {
   const tracked = !method.startsWith('__');
@@ -129,8 +156,19 @@ export async function callExt<T>(id: string, method: string, args: unknown[], au
     return r;
   } catch (e: any) {
     const raw = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
-    const msg = /[\w.-]+ needs a quick check first.*/i.exec(raw)?.[0] ?? raw;
-    logError(id, method, args, msg);
+    const msg = plainError(/[\w.-]+ needs a quick check first.*/i.exec(raw)?.[0] ?? raw);
+    if (NO_HOST.test(msg)) {
+      // Looked at a moment later: by then it's clear whether other sources are lost too.
+      const down = lineIsDown(id);
+      setTimeout(() => {
+        if (down || lost.size > 1 || navigator.onLine === false) return;
+        logError(id, method, args, msg);
+        if (tracked) recordOutcome(id, false);
+      }, 4000);
+      throw new Error(msg);
+    }
+    // A site's check is something to do, not a fault: the source page says so and has the button.
+    if (!NEEDS_CHECK.test(msg) && !NOT_OFFERED.test(msg) && navigator.onLine !== false) logError(id, method, args, msg);
     // Being offline, a feature the source doesn't have, or a setting you haven't filled in isn't an outage.
     if (tracked && navigator.onLine !== false && !NOT_AN_OUTAGE.test(msg)) recordOutcome(id, false);
     throw new Error(msg);
@@ -673,15 +711,16 @@ export interface Measured extends Probe {
   rate: number;
 }
 /** Enough of one piece of video to tell its speed, without using up a phone's data. */
-const SAMPLE = 900_000;
+const SAMPLE = 500_000;
 const SAMPLE_SLOW = 250_000;
 /**
  * Downloads part of a piece of the video and compares the speed with what watching it needs. A server that sends
  * its first bytes and then crawls looks fine to a simple check, but never gets an episode going.
  */
-export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Measured> {
+export async function measureStream(s: ExtStream, timeoutMs: number, given?: AbortSignal): Promise<Measured> {
   const started = performance.now();
   const ctl = new AbortController();
+  given?.addEventListener('abort', () => ctl.abort(), { once: true });
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   // On a slow connection a smaller piece says as much, and leaves room for the other sources.
   const sample = slowLine() ? SAMPLE_SLOW : SAMPLE;
@@ -723,7 +762,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
       }
     } catch (e) {
       // Time's up: what arrived until now tells the speed.
-      if (!bytes) throw e;
+      if (!bytes || given?.aborted) throw e;
     }
     void reader?.cancel().catch(() => {});
     if (!bytes) throw new Error('no data');
@@ -746,19 +785,25 @@ const MEASURED_OK_MS = 90_000;
 const MEASURED_DEAD_MS = 45_000;
 const measured = new Map<string, { at: number; m: Measured | null }>();
 const measuring = new Map<string, Promise<Measured>>();
+/** Checks still running for other things (the title's page, sources compared in the background). */
+const checks = new Set<AbortController>();
+/** An episode starts now: whatever is still being measured would take the connection from it. */
+export function stopMeasuring() {
+  for (const c of checks) c.abort();
+}
 const measureKey = (s: ExtStream) => `${s.url}\u0000${JSON.stringify(s.headers ?? {})}`;
-function measureOnce(s: ExtStream, timeoutMs: number): Promise<Measured> {
+function measureOnce(s: ExtStream, timeoutMs: number, given?: AbortSignal): Promise<Measured> {
   const key = measureKey(s);
   const c = measured.get(key);
   if (c && Date.now() - c.at < (c.m ? MEASURED_OK_MS : MEASURED_DEAD_MS)) return c.m ? Promise.resolve(c.m) : Promise.reject(new Error('dead a moment ago'));
   let p = measuring.get(key);
   if (!p) {
-    p = measureStream(s, timeoutMs);
+    p = measureStream(s, timeoutMs, given);
     measuring.set(key, p);
     p.then(
       (m) => measured.set(key, { at: Date.now(), m }),
       // Offline isn't the mirror's fault: not remembered as dead.
-      () => navigator.onLine !== false && measured.set(key, { at: Date.now(), m: null }),
+      () => navigator.onLine !== false && !given?.aborted && measured.set(key, { at: Date.now(), m: null }),
     ).finally(() => measuring.delete(key));
     if (measured.size > 300) measured.delete(measured.keys().next().value!);
   }
@@ -792,6 +837,9 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
   const got = new Map<ExtStream, Measured | null>();
   const GROUP = 4;
   const began = performance.now();
+  // Once it's decided, the others stop: they would share the connection with the video that starts now.
+  const ctl = new AbortController();
+  checks.add(ctl);
   for (let from = 0; from < Math.min(sorted.length, 12); from += GROUP) {
     // One that plays, even slowly, after the whole budget and a half: start with it instead of measuring a third
     // group (that alone took up to 18 s before the episode began).
@@ -801,7 +849,7 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
       let left = group.length;
       let grace: ReturnType<typeof setTimeout> | undefined;
       for (const s of group) {
-        void measureOnce(s, budgetMs)
+        void measureOnce(s, budgetMs, ctl.signal)
           .then((m) => {
             got.set(s, m);
             // A smooth one of the best quality here: a moment for an equal, quicker one, then go.
@@ -810,20 +858,20 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
               grace = setTimeout(resolve, 350);
             } else if (m.speed >= SMOOTH) grace ??= setTimeout(resolve, 2000); // a good one is there: better ones get 2 s
           })
-          .catch(() => got.set(s, null))
+          .catch(() => ctl.signal.aborted || got.set(s, null))
           .finally(() => --left === 0 && resolve());
       }
     });
     if ([...got.values()].some((m) => m && m.speed >= SMOOTH)) break;
   }
+  ctl.abort();
+  checks.delete(ctl);
   const ok = sorted.filter((s) => got.get(s));
   const m = (s: ExtStream) => got.get(s)!;
-  let smooth = ok.filter((s) => m(s).speed >= SMOOTH);
-  if (!smooth.length && ok.length > 1) {
-    // All slow at the same pace: they were sharing your connection, not slow themselves. Count it as theirs alone.
-    const rates = ok.map((s) => m(s).rate);
-    if (Math.max(...rates) < Math.min(...rates) * 3) smooth = ok.filter((s) => m(s).speed * ok.length * 0.8 >= SMOOTH);
-  }
+  // All slow at the same pace: they were sharing your connection, not slow themselves. Count it as theirs alone.
+  const rates = ok.map((s) => m(s).rate);
+  const alone = ok.length > 1 && !ok.some((s) => m(s).speed >= SMOOTH) && Math.max(...rates) < Math.min(...rates) * 3 ? ok.length * 0.9 : 1;
+  const smooth = ok.filter((s) => m(s).speed * alone >= SMOOTH);
   // Equal quality: the clearly faster server first, else the order they came in.
   const tier = (s: ExtStream) => (m(s).speed >= 4 ? 2 : m(s).speed >= 2 ? 1 : 0);
   smooth.sort((a, b) => q(b, m(b)) - q(a, m(a)) || tier(b) - tier(a));
@@ -833,7 +881,7 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise
   const streams = [...smooth, ...unknown, ...slow, ...dead];
   const top = smooth[0] ?? slow[0];
   if (!smooth.length && slow.length) streams.sort((a, b) => Number(b === top) - Number(a === top));
-  const speeds = new Map(sorted.map((s) => [s, got.get(s)?.speed ?? 0] as const));
+  const speeds = new Map(sorted.map((s) => [s, (got.get(s)?.speed ?? 0) * alone] as const));
   return { streams, played: ok.length, smooth: !!smooth.length, quality: top ? q(top, m(top)) : 0, ms: top ? m(top).ms : 0, speeds };
 }
 

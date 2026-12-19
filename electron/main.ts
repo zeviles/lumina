@@ -1204,18 +1204,47 @@ function imageHeaders(type: string, length: number) {
 }
 
 // ── HLS read-ahead ──
-// hls.js downloads one segment at a time, so a host that is slow per connection starves the buffer.
-// When a segment is requested, the proxy also starts the next few in parallel and keeps them in memory
-// until the player asks for them. A seek drops read-ahead that is no longer needed.
+// hls.js downloads one piece at a time. While one is on its way or being watched, the proxy gets the next few ready.
+// The piece the player waits for has the connection to itself: fetching the next three beside it (as it was until
+// 1.0.6) left it a quarter of the line, so an episode took 16 s to start that needed 3. The next ones queue behind
+// it, one at a time. More at once only for a host that is slower per connection than the line (see `lanesFor`).
 const READ_AHEAD = 3;
 const SEG_CACHE_MAX = 192 * 1024 * 1024;
 const SEG_TTL = 3 * 60_000;
-type SegBody = { status: number; type: string; body: Buffer };
-type SegEntry = { p: Promise<SegBody | null>; ctl: AbortController; at: number; size: number };
+/** Nothing at all arriving for this long: the connection hangs. One that still sends is never cut off. */
+const SEG_SILENT_MS = 12_000;
+type SegHead = { status: number; type: string; length: number };
+interface SegEntry {
+  ck: string;
+  ctl: AbortController;
+  at: number;
+  /** How long it took, once it's here. */
+  took: number;
+  size: number;
+  chunks: Uint8Array[];
+  state: 'loading' | 'done' | 'failed';
+  /** The host's answer when it refused this piece for good (403, 404…). */
+  refused: number;
+  /** Null when the host refused it, or couldn't be reached. */
+  head: Promise<SegHead | null>;
+  wake: Set<() => void>;
+  /** Requests of the player reading it right now. */
+  readers: number;
+  /** All video bytes received when this one began, to tell how much the whole line carried meanwhile. */
+  bytesBefore: number;
+  /** The most pieces that were on their way at the same time as this one. */
+  company: number;
+}
+/** `secs`: how long a piece of this playlist plays. */
+type SegPlace = { list: string[]; i: number; audio: boolean; secs: number };
 /** Cache key → its position in the media playlist it came from. */
-const segOrder = new Map<string, { list: string[]; i: number }>();
+const segOrder = new Map<string, SegPlace>();
 const segCache = new Map<string, SegEntry>();
 let segBytes = 0;
+/** Where the player is in each playlist. */
+const segAt = new WeakMap<string[], { i: number; run: number; asked: number }>();
+/** Playlists that only hold sound: played next to the video, not instead of it. */
+const audioLists = new Set<string>();
 
 /**
  * Segments fetched ahead of a jump the player expects (the end of the intro, a spot you hover on the seek bar):
@@ -1234,80 +1263,228 @@ function warmSeg(ck: string) {
   }
   if (!segCache.has(ck)) startSeg(ck);
 }
-function dropSeg(ck: string, abort = true) {
+function dropSeg(ck: string) {
   pinned.delete(ck);
   const e = segCache.get(ck);
   if (!e) return;
   segCache.delete(ck);
   segBytes -= e.size;
-  if (abort) e.ctl.abort();
+  if (e.state === 'loading') e.ctl.abort();
+}
+/** The player was closed or went to another video: nothing more is needed, and it would slow down the next one. */
+function dropAllSegs() {
+  for (const ck of [...segCache.keys()]) dropSeg(ck);
 }
 
 function trimSegCache() {
   const now = Date.now();
   for (const [k, e] of segCache) {
     if (segBytes <= SEG_CACHE_MAX && now - e.at < SEG_TTL) break;
-    dropSeg(k);
+    if (!e.readers) dropSeg(k);
   }
 }
 
 /** Remembers the segment order of a media playlist (not byte-range playlists, where segments share a file). */
-function noteSegments(text: string, base: string, key: string) {
-  if (/#EXT-X-STREAM-INF|#EXT-X-BYTERANGE/.test(text)) return;
+function noteSegments(text: string, base: string, key: string, asked = base) {
+  if (/#EXT-X-STREAM-INF/.test(text)) {
+    for (const m of text.matchAll(/#EXT-X-MEDIA:[^\n]*TYPE=AUDIO[^\n]*/g)) {
+      const uri = /URI="([^"]+)"/.exec(m[0])?.[1];
+      if (uri && URL.canParse(uri, base)) audioLists.add(new URL(uri, base).href);
+    }
+    while (audioLists.size > 400) audioLists.delete(audioLists.values().next().value!);
+    return;
+  }
+  if (/#EXT-X-BYTERANGE/.test(text)) return;
   const list: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     const t = line.trim();
     if (!t || t.startsWith('#')) continue;
-    try {
-      list.push(`${key} ${new URL(t, base).href}`);
-    } catch {
-      /* skip */
-    }
+    if (URL.canParse(t, base)) list.push(`${key} ${new URL(t, base).href}`);
   }
   if (list.length < 2 || list.length > 20000) return;
-  list.forEach((ck, i) => segOrder.set(ck, { list, i }));
+  const audio = audioLists.has(base) || audioLists.has(asked);
+  const times = [...text.matchAll(/#EXTINF:([\d.]+)/g)].map((m) => Number(m[1]) || 0);
+  const secs = times.reduce((a, b) => a + b, 0) / Math.max(1, times.length) || 6;
+  list.forEach((ck, i) => segOrder.set(ck, { list, i, audio, secs }));
   // Bound the index across many episodes.
   if (segOrder.size > 60000) for (const k of [...segOrder.keys()].slice(0, segOrder.size - 60000)) segOrder.delete(k);
 }
 
-function prefetchAfter(ck: string) {
+// How many pieces at once help, per host: `solo` is what one connection carries, `multi` what several do together.
+interface HostSpeed {
+  solo: number;
+  /** Seconds the last piece took on its own. */
+  took: number;
+  multi: number;
+  samples: number;
+  lanes: number;
+  /** Not tried again before this: several at once didn't help. */
+  wait: number;
+}
+const hostSpeeds = new Map<string, HostSpeed>();
+const speedOf = (ck: string) => {
+  const host = new URL(ck.slice(ck.indexOf(' ') + 1)).host;
+  let h = hostSpeeds.get(host);
+  if (!h) hostSpeeds.set(host, (h = { solo: 0, took: 0, multi: 0, samples: 0, lanes: 1, wait: 0 }));
+  return h;
+};
+const loadingSegs = new Set<SegEntry>();
+let videoBytes = 0;
+/** The most this connection carried lately, whatever the host (bytes per second). */
+let lineRate = 0;
+function noteSpeed(e: SegEntry) {
+  const secs = e.took / 1000;
+  if (secs < 0.05 || e.size < 100_000) return;
+  const rate = (videoBytes - e.bytesBefore) / secs;
+  lineRate = Math.max(lineRate * 0.97, rate);
+  const h = speedOf(e.ck);
+  const mix = (old: number) => (old ? old * 0.6 + rate * 0.4 : rate);
+  if (e.company < 2) (h.solo = mix(h.solo)), (h.took = secs);
+  else (h.multi = mix(h.multi)), h.samples++;
+}
+/** Pieces at the same time for this host. `run`: how many the player has had in a row since it started or jumped. */
+function lanesFor(ck: string, run: number): number {
+  const h = speedOf(ck);
+  const now = Date.now();
+  const pace = h.took / (segOrder.get(ck)?.secs ?? 6);
+  // The first pieces after a start or a jump are waited for: alone.
+  if (run < 1 || (run < 2 && pace <= 1)) return 1;
+  if (h.lanes > 1) {
+    if (h.samples < 3) return h.lanes;
+    h.lanes = h.multi > h.solo * 1.3 ? 3 : 1;
+    if (h.lanes === 1) h.wait = now + 180_000;
+    h.samples = 0;
+    return h.lanes;
+  }
+  // Trying two at once makes the next piece later. So only with enough in hand for that, when it can't get worse
+  // (pieces take longer than they play), or for a host known to be far slower than the line.
+  if (h.solo && now > h.wait && (h.solo < lineRate * 0.45 || pace > 1 || run >= (pace < 0.6 ? 4 : 10))) {
+    h.lanes = h.solo < lineRate * 0.45 ? 3 : 2;
+    h.multi = h.samples = 0;
+  }
+  return h.lanes;
+}
+
+/** The player asks for this piece: the window moves here, and what it left behind is dropped. */
+function segAsked(ck: string) {
   const pos = segOrder.get(ck);
   if (!pos) return;
-  const want = new Set(pos.list.slice(pos.i + 1, pos.i + 1 + READ_AHEAD));
-  // A seek: read-ahead of this playlist outside the new window is wasted bandwidth. So is read-ahead of another
+  const was = segAt.get(pos.list);
+  segAt.set(pos.list, { i: pos.i, run: !was ? 0 : pos.i === was.i ? was.run : pos.i === was.i + 1 ? was.run + 1 : 0, asked: Date.now() });
+  const want = new Set(pos.list.slice(pos.i, pos.i + 1 + READ_AHEAD));
+  // A jump: read-ahead of this playlist outside the new window is wasted bandwidth. So is read-ahead of another
   // quality of the same video once the player switched away from it (on a slow connection it would compete
   // with the quality actually playing, and stall it).
-  const hk = ck.slice(0, ck.indexOf(' '));
-  for (const k of segCache.keys()) {
+  const hk = ck.slice(0, ck.indexOf(' ') + 1);
+  for (const [k, e] of segCache) {
     const o = segOrder.get(k);
-    if (!o || k === ck || pinned.has(k)) continue;
-    if (o.list === pos.list ? !want.has(k) : k.startsWith(hk + ' ')) dropSeg(k);
+    if (!o || e.readers || pinned.has(k)) continue;
+    if (o.list === pos.list ? !want.has(k) : o.audio === pos.audio && k.startsWith(hk)) dropSeg(k);
   }
-  for (const next of want) if (!segCache.has(next)) startSeg(next);
 }
-/** Starts fetching one segment into the read-ahead store. */
-function startSeg(next: string) {
-  const sp = next.indexOf(' ');
-  const key = next.slice(0, sp);
-  const target = next.slice(sp + 1);
+/** Starts the next pieces of a playlist, as many at once as help. */
+function pumpSegs(list: string[]) {
+  const at = segAt.get(list);
+  if (!at || Date.now() - at.asked > 90_000) return;
+  const lanes = lanesFor(list[at.i], at.run);
+  let busy = 0;
+  for (const e of loadingSegs) if (segOrder.get(e.ck)?.list === list) busy++;
+  for (const next of list.slice(at.i + 1, at.i + 1 + READ_AHEAD)) {
+    if (busy >= lanes) return;
+    if (segCache.has(next)) continue;
+    startSeg(next);
+    busy++;
+  }
+}
+/** Starts fetching one piece. It can be read while it comes in (`segBody`). */
+function startSeg(ck: string): SegEntry {
+  const sp = ck.indexOf(' ');
   const ctl = new AbortController();
-  const entry: SegEntry = { ctl, at: Date.now(), size: 0, p: Promise.resolve(null) };
-  // A connection that hangs would hold up the player, which waits for this: give up and let it ask afresh.
-  const hang = setTimeout(() => ctl.abort(), 12_000);
-  entry.p = fetchRetry(target, { ...(headerSets.get(key) ?? {}) }, ctl.signal)
-    .then(async (r) => {
-      if (!r.ok) return null;
-      const body = Buffer.from(await r.arrayBuffer());
-      if (segCache.get(next) === entry) {
-        entry.size = body.length;
-        segBytes += body.length;
-        trimSegCache();
+  const e: SegEntry = { ck, ctl, at: Date.now(), took: 0, size: 0, chunks: [], state: 'loading', refused: 0, head: Promise.resolve(null), wake: new Set(), readers: 0, bytesBefore: videoBytes, company: 1 };
+  let silent = setTimeout(() => ctl.abort(), SEG_SILENT_MS);
+  loadingSegs.add(e);
+  for (const x of loadingSegs) x.company = Math.max(x.company, loadingSegs.size);
+  const end = (state: 'done' | 'failed') => {
+    if (e.state !== 'loading') return;
+    clearTimeout(silent);
+    e.state = state;
+    e.took = Date.now() - e.at;
+    loadingSegs.delete(e);
+    if (state === 'done') noteSpeed(e);
+    else if (segCache.get(ck) === e) dropSeg(ck);
+    for (const w of e.wake) w();
+    const list = segOrder.get(ck)?.list;
+    if (state === 'done' && list) pumpSegs(list);
+  };
+  e.head = fetchRetry(ck.slice(sp + 1), { ...(headerSets.get(ck.slice(0, sp)) ?? {}) }, ctl.signal)
+    .then((r) => {
+      if (!r.ok || !r.body) {
+        void r.body?.cancel().catch(() => {});
+        if ([401, 403, 404, 410].includes(r.status) && !isCfChallenge(r)) e.refused = r.status;
+        end('failed');
+        return null;
       }
-      return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', body };
+      const reader = r.body.getReader();
+      void (async () => {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) return end('done');
+          clearTimeout(silent);
+          silent = setTimeout(() => ctl.abort(), SEG_SILENT_MS);
+          e.chunks.push(value);
+          e.size += value.length;
+          videoBytes += value.length;
+          if (segCache.get(ck) === e) {
+            segBytes += value.length;
+            trimSegCache();
+          }
+          for (const w of e.wake) w();
+        }
+      })().catch(() => end('failed'));
+      // Packed on the way: the length is the packed one, and what arrives here is not.
+      const length = r.headers.get('content-encoding') ? 0 : Number(r.headers.get('content-length') || 0);
+      return { status: r.status, type: r.headers.get('content-type') || 'video/mp2t', length };
     })
-    .catch(() => null)
-    .finally(() => clearTimeout(hang));
-  segCache.set(next, entry);
+    .catch(() => (end('failed'), null));
+  segCache.set(ck, e);
+  return e;
+}
+/** What has arrived of a piece, then the rest as it comes. */
+function segBody(e: SegEntry): { body: ReadableStream<Uint8Array>; stop: () => void } {
+  let i = 0;
+  e.readers++;
+  let open = true;
+  const close = (whole: boolean) => {
+    if (!open) return;
+    open = false;
+    e.readers--;
+    if (e.readers || segCache.get(e.ck) !== e) return;
+    // Handed over: the player has it now. One it stopped reading may be asked for again in a moment.
+    if (whole) dropSeg(e.ck);
+    else setTimeout(() => !e.readers && segCache.get(e.ck) === e && dropSeg(e.ck), 1500);
+  };
+  const stop = () => {
+    close(false);
+    for (const w of e.wake) w();
+  };
+  const body = new ReadableStream<Uint8Array>(
+    {
+      async pull(c) {
+        while (i >= e.chunks.length && e.state === 'loading' && open) await new Promise<void>((r) => {
+          const w = () => (e.wake.delete(w), r());
+          e.wake.add(w);
+        });
+        if (!open) return;
+        if (i < e.chunks.length) return c.enqueue(e.chunks[i++]);
+        close(e.state === 'done');
+        if (e.state === 'done') c.close();
+        else c.error(new Error('the connection was lost'));
+      },
+      cancel: stop,
+    },
+    { highWaterMark: 4 },
+  );
+  return { body, stop };
 }
 
 /**
@@ -1376,6 +1553,10 @@ function cancellable(body: ReadableStream<Uint8Array>, ctl: AbortController): Re
 async function handleMediaProtocol(req: Request): Promise<Response> {
   const u = new URL(req.url);
   if (u.host === 'proxy') {
+    if (u.searchParams.get('stop') === '1') {
+      dropAllSegs();
+      return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*' } });
+    }
     const target = u.searchParams.get('u') || '';
     const key = u.searchParams.get('k') || '0';
     if (!/^https?:\/\//.test(target)) return new Response('Bad target', { status: 400 });
@@ -1402,28 +1583,34 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
       warmSeg(ck);
       return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*' } });
     }
-    // Video segments the read-ahead already has (or is fetching).
-    if (!range) {
-      const pre = segCache.get(ck);
-      if (pre) {
-        dropSeg(ck, false);
-        const got = await pre.p;
-        if (got) {
-          prefetchAfter(ck);
-          const h = new Headers({ 'content-type': got.type, 'content-length': String(got.body.length) });
-          h.set('access-control-allow-origin', '*');
-          h.set('access-control-expose-headers', '*');
-          return new Response(new Uint8Array(got.body), { status: got.status, headers: h });
-        }
+    // A piece of a known playlist: the read-ahead has it, is fetching it, or starts now.
+    if (!range && segOrder.has(ck)) {
+      segAsked(ck);
+      const e = segCache.get(ck) ?? startSeg(ck);
+      const { body, stop } = segBody(e);
+      req.signal?.addEventListener('abort', stop, { once: true });
+      const list = segOrder.get(ck)!.list;
+      if (e.state === 'done') pumpSegs(list);
+      const head = await e.head;
+      if (head) {
+        pumpSegs(list);
+        const h = new Headers({ 'content-type': head.type });
+        if (head.length) h.set('content-length', String(head.length));
+        h.set('access-control-allow-origin', '*');
+        h.set('access-control-expose-headers', '*');
+        // How long this piece has been (or was) on its way: the player judges the connection by it.
+        h.set('x-lumina-ms', String(e.state === 'done' ? e.took : Date.now() - e.at));
+        return new Response(body, { status: head.status, headers: h });
       }
+      stop();
+      if (e.refused) return new Response(null, { status: e.refused, headers: { 'access-control-allow-origin': '*' } });
+      // Anything else is asked once more below, so the player gets the host's own answer.
     }
-    // The player's abort (seek, quality change, closing) cancels the upstream download too.
     // The player's abort (seek, quality change, closing) must cancel the upstream download too, or each
     // abandoned request keeps a connection busy and the host soon has none left for new ones.
     const ctl = new AbortController();
     req.signal?.addEventListener('abort', () => ctl.abort(), { once: true });
     const r = await fetchRetry(target, headers, ctl.signal);
-    if (!range && r.ok && segOrder.has(ck)) prefetchAfter(ck);
     const out = passHeaders(r.headers);
     const ct = r.headers.get('content-type') || '';
     const len = Number(r.headers.get('content-length') || 0);
@@ -1454,7 +1641,7 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     }
     if (playlist) {
       const text = await new Response(body).text();
-      noteSegments(text, r.url || target, key);
+      noteSegments(text, r.url || target, key, target);
       out.set('content-type', 'application/vnd.apple.mpegurl');
       out.delete('content-length');
       return new Response(rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key)), { status: r.status, headers: out });

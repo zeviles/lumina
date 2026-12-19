@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { slowLine } from '../lib/images';
 import Hls, { FetchLoader } from 'hls.js';
+import { followPieces, PieceLoader } from '../lib/pieceLoader';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
 import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, saveDelay } from '../lib/ownSubs';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
@@ -41,6 +42,12 @@ interface SubTrack {
  * track before Signs & Songs / Forced), else the first. `want` is what was saved: JSON {lang, label}, or an older
  * plain language word.
  */
+/** Seconds of video ready from here on. */
+function bufferAhead(v: HTMLVideoElement): number {
+  for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) return v.buffered.end(i) - v.currentTime;
+  return 0;
+}
+
 function pickSub(list: SubTrack[], want: string | null): number {
   if (!list.length) return -1;
   const base = (x?: string) => (x ?? '').toLowerCase().split('-')[0];
@@ -515,13 +522,15 @@ export function Player(props: PlayerProps) {
         }
         const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(usable, audio)) : sortStreams(usable, audio);
         const checked = checkedStreams(props.extId, ep!.id, audio);
-        // Start on a mirror that is fast enough to watch (the best ones are measured at once).
-        if (!checked) setPhase('mirror');
-        const rank = checked ? null : await rankStreams(sorted).catch(() => null);
+        // Start on a mirror that is fast enough to watch (the best ones are measured at once). With only one there is
+        // nothing to choose: it starts right away, and the watchdog below sees to it if it doesn't play.
+        const only = sorted.length === 1;
+        if (!checked && !only) setPhase('mirror');
+        const rank = checked || only ? null : await rankStreams(sorted).catch(() => null);
         if (!alive) return;
         const ranked = checked ?? rank?.streams ?? sorted;
         const me = `${props.extId}|${ep!.id}`;
-        if (rank && !rank.smooth && mayRefetch(me) && navigator.onLine) {
+        if (rank && !rank.smooth && Math.max(0, ...rank.speeds.values()) < 0.9 && mayRefetch(me) && navigator.onLine) {
           // Nothing here plays well. The list may be old, or missing servers that answered late: ask once more.
           refetched.current = { key: me, at: Date.now() };
           forgetStreams(props.extId, ep!.id);
@@ -837,13 +846,14 @@ export function Player(props: PlayerProps) {
       );
 
       srcInfo.current = { src, isHls };
+      stopMeasuring();
       if (isHls && Hls.isSupported()) {
         // A link that has expired or is gone won't come back by asking again: leave it at once.
         const shouldRetry = (cfg: any, n: number, _timeout: boolean, res: any, again: boolean) => !!cfg && n < cfg.maxNumRetry && ([401, 403, 404, 410].includes(res?.code) ? n < 1 : again);
         const phone = window.lumina.platform === 'android';
         const retry = (maxNumRetry: number, maxLoadTimeMs: number) => ({
           default: {
-            maxTimeToFirstByteMs: 10_000,
+            maxTimeToFirstByteMs: 15_000,
             maxLoadTimeMs,
             timeoutRetry: { maxNumRetry: 2, retryDelayMs: 0, maxRetryDelayMs: 0 },
             errorRetry: { maxNumRetry, retryDelayMs: 600, maxRetryDelayMs: 6_000, backoff: 'exponential' as const, shouldRetry },
@@ -856,8 +866,13 @@ export function Player(props: PlayerProps) {
         const reported = conn?.downlink > 0 ? conn.downlink * 1_000_000 * 0.8 : 0;
         const estimate = Math.max(300_000, Math.min(remembered || reported || 1_500_000, 50_000_000));
         const slowNet = estimate < 2_500_000 || conn?.saveData || /(^|-)2g|3g/.test(conn?.effectiveType ?? '');
+        // Where this video will start: loading its beginning first only to jump away from it took as long again.
+        const spot = getState().watch[watchKey];
+        const guest = getParty().status === 'live' && getParty().role === 'guest';
+        const from = swapRef.current ? swapTarget(v.playbackRate) : (pendingSeek.current ?? (!guest && spot && spot.t > 5 && spot.t < spot.d - 60 ? spot.t : 0));
         hls = hlsRef.current = new Hls({
-          loader: FetchLoader as any,
+          loader: PieceLoader as any,
+          startPosition: from > 0 ? from : -1,
           enableWorker: true,
           startLevel: -1,
           // Buffer well ahead so slow hosts don't stall mid-episode; drop what's far behind.
@@ -879,14 +894,24 @@ export function Player(props: PlayerProps) {
           // On a slow link, give a stalled fragment less time before switching down a quality.
           maxStarvationDelay: slowNet ? 2 : 4,
           maxLoadingDelay: slowNet ? 2 : 4,
-          testBandwidth: true,
+          // Only when the speed isn't known yet: the test loads a piece it then throws away.
+          testBandwidth: !remembered,
           capLevelToPlayerSize: false,
           // Retry flaky segment hosts instead of failing the episode.
-          fragLoadPolicy: retry(5, 30_000),
+          fragLoadPolicy: retry(5, 90_000),
           keyLoadPolicy: retry(4, 15_000),
           manifestLoadPolicy: retry(3, 15_000),
           playlistLoadPolicy: retry(4, 15_000),
         });
+        arriving.current = followPieces(hls);
+        // The first piece in a quality that's here in a moment; it climbs from the second on.
+        if (remembered)
+          hls.once(Hls.Events.MANIFEST_PARSED, (_e, d) => {
+            if (!hls || d.levels.length < 2) return;
+            let first = 0;
+            d.levels.forEach((l, i) => l.bitrate <= estimate * 0.35 && (first = i));
+            hls.startLevel = first;
+          });
         let netRetries = 0;
         let mediaRetries = 0;
         let frags = 0;
@@ -935,13 +960,18 @@ export function Player(props: PlayerProps) {
           v.removeEventListener('seeking', onSeeking);
           v.removeEventListener('waiting', onStall);
         };
+        // Pieces the server refused one after the other: it won't give the rest either, so don't wait for hls.js to
+        // have tried them all.
+        let refused = 0;
+        hls.on(Hls.Events.FRAG_LOADED, () => void (refused = 0));
         hls.on(Hls.Events.ERROR, (_e, data) => {
+          if (alive && !data.fatal && data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR && [401, 403, 404, 410].includes(data.response?.code ?? 0) && ++refused >= 2 && bufferAhead(v) < 3) return failover('The video server refused this episode.');
           if (!data.fatal || !alive) return;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
             // First try a plain recovery, then with the audio codec swapped (a common cause of decode errors).
             if (mediaRetries++ === 1) hls?.swapAudioCodec();
             hls?.recoverMediaError();
-          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < ([401, 403, 404, 410].includes(data.response?.code ?? 0) ? 1 : 4)) {
+          } else if (data.type === Hls.ErrorTypes.NETWORK_ERROR && ![401, 403, 404, 410].includes(data.response?.code ?? 0) && netRetries < 4) {
             // A dropped connection: pick up again from where the video is, a little later each time.
             netRetries++;
             setTimeout(() => alive && hls?.startLoad(videoRef.current?.currentTime ?? -1), 1200 * netRetries);
@@ -980,6 +1010,9 @@ export function Player(props: PlayerProps) {
       stopStallWatch();
       hls?.destroy();
       if (hlsRef.current === hls) hlsRef.current = null;
+      arriving.current = () => null;
+      // What was fetched ahead of this video would only slow down the next one.
+      if (hls) void fetch(`${window.lumina.proxyBase}?stop=1`).catch(() => {});
       v.removeAttribute('src');
       v.load();
       blobUrls.forEach((u) => URL.revokeObjectURL(u));
@@ -1144,6 +1177,8 @@ export function Player(props: PlayerProps) {
 
   /** When the last piece of this stream came in (on a slow line: or when its playlist did). */
   const pieceAt = useRef(0);
+  /** The piece of video coming in right now (see followPieces). */
+  const arriving = useRef<ReturnType<typeof followPieces>>(() => null);
   // Watches whether the video really moves. After 1.5 s without video the other servers are measured, and at 5 s
   // the best one takes over at the same spot (sooner if this one has been stopping). If every server is as slow as
   // this one, it's the connection: switching wouldn't help, so the quality goes down a step instead.
@@ -1164,12 +1199,12 @@ export function Player(props: PlayerProps) {
     let kicked = false;
     let check: { at: number; done: boolean; rank: Ranked | null } | null = null;
     const stops: number[] = [];
+    // A video that is one file: its own sign that data comes in.
+    let fileAt = 0;
+    const onProgress = () => void (fileAt = Date.now());
+    v.addEventListener('progress', onProgress);
     const onSeek = () => void (jumped = Date.now());
     v.addEventListener('seeking', onSeek);
-    const ahead = () => {
-      for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= v.currentTime + 0.5 && v.buffered.end(i) >= v.currentTime) return v.buffered.end(i) - v.currentTime;
-      return 0;
-    };
     /** Measures this server and the next ones, at the same time. */
     const measure = () => {
       const { list, idx } = streamsRef.current;
@@ -1188,6 +1223,8 @@ export function Player(props: PlayerProps) {
       const now = Date.now();
       const t = v.currentTime;
       const moved = t !== lastT;
+      const coming = arriving.current();
+      if (coming?.fresh) pieceAt.current = now;
       if (moved && v.readyState >= 3) {
         // Sound, but a picture this device can't show (some HEVC and AV1 files): as good as broken.
         if (t - firstT > 3 && !v.videoWidth && v.duration > 60) {
@@ -1208,14 +1245,14 @@ export function Player(props: PlayerProps) {
         counted = false;
         kicked = false;
         if (check && now - check.at > 15_000) check = null;
-        const b = ahead();
+        const b = bufferAhead(v);
         const left = (v.duration || 0) - t;
         if (started && !v.paused && left > 30) {
           // Running low: know where to go before it stops.
-          if (b < 8 && now - jumped > 5000 && !check && goodSince && now - goodSince > 1200) measure();
+          if (b < 8 && !(coming && coming.eta < b) && now - jumped > 5000 && !check && goodSince && now - goodSince > 1200) measure();
           if (b >= 8) goodSince = now;
           // Playing well, with video to spare: find a second source if this one has no other good server.
-          if (!lookedAround && b > 25 && t > 5) {
+          if (!lookedAround && b > 40 && t > 5) {
             lookedAround = true;
             const { list, idx } = streamsRef.current;
             const con = (navigator as any).connection;
@@ -1232,6 +1269,10 @@ export function Player(props: PlayerProps) {
         stops.push(now);
         while (now - stops[0] > 120_000) stops.shift();
       }
+      // The video is on its way and nearly here. Measuring other servers or asking again now would take the line away
+      // from it: that is what kept episodes buffering at the start.
+      if (still < 20_000 && coming && coming.eta < 6) return;
+      if (still < 4000 && !hlsRef.current && now - fileAt < 1000) return;
       if (still >= (started ? 900 : 2000) && !check) measure();
       // It has been stopping again and again: don't wait the full five seconds this time.
       const cur = list?.[idx];
@@ -1244,7 +1285,9 @@ export function Player(props: PlayerProps) {
       if (rank && cur) {
         const speed = (x: ExtStream) => rank.speeds.get(x) ?? 0;
         const next = rank.streams.find((x) => x !== cur && speed(x) > 0);
-        const better = next && (speed(next) >= 1.3 ? speed(cur) < 1.3 || still > 8000 : speed(next) > speed(cur) * 1.5);
+        // Clearly faster, not just a little: what has arrived from this one is lost, and two equally slow servers
+        // would hand the video back and forth.
+        const better = next && speed(next) > speed(cur) * 1.5 && (speed(cur) < 1.3 || still > 8000);
         if (next && better) {
           stop();
           return switchTo(next, rank.streams);
@@ -1266,19 +1309,21 @@ export function Player(props: PlayerProps) {
         // The server is fine, or as good as any: ask again from here, a quality step lower if it's too much.
         kicked = true;
         if (!rank || !cur || (rank.speeds.get(cur) ?? 0) < 1.3) ease();
-        hlsRef.current?.startLoad(v.currentTime || -1);
+        if (!coming) hlsRef.current?.startLoad(v.currentTime || -1);
         if (started || !slowLine()) findStandby();
       }
       // Still nothing: whatever the measurements say, this isn't working. A stream that does send pieces, only slowly
       // (a weak connection), gets longer: giving up would start the loading all over.
       const trickles = now - pieceAt.current < 30_000 || (!!rank && !!cur && (rank.speeds.get(cur) ?? 0) > 0);
-      if (still >= (trickles ? 45_000 : started ? 12_000 : 15_000)) {
+      // A piece that is still coming in isn't thrown away for a fresh start of the same.
+      if (still >= (coming ? 120_000 : trickles ? 45_000 : started ? 12_000 : 15_000)) {
         stop();
         failover(started ? 'This stream kept stopping.' : 'This stream did not start.');
       }
     }, 400);
     return () => {
       stop();
+      v.removeEventListener('progress', onProgress);
       v.removeEventListener('seeking', onSeek);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1412,8 +1457,10 @@ export function Player(props: PlayerProps) {
       toast(skips[sk].type === 'op' ? 'Skipped intro' : skips[sk].type === 'recap' ? 'Skipped recap' : 'Skipped outro');
     }
     // A skip coming up (intro, recap), or the "+85 s" button early on: have the video at its end loading already.
-    for (const r of skips) if (r.type !== 'ed' && r.start - v.currentTime < 60 && v.currentTime < r.end) warmAt(r.end);
-    if (!skips.length && v.currentTime < 240 && Date.now() - warm85.current > 40_000) {
+    // Only with plenty in hand: right after the start it took the line from the video itself.
+    const spare = bufferAhead(v) > 30;
+    if (spare) for (const r of skips) if (r.type !== 'ed' && r.start - v.currentTime < 60 && v.currentTime < r.end) warmAt(r.end);
+    if (spare && !skips.length && v.currentTime < 240 && Date.now() - warm85.current > 40_000) {
       warm85.current = Date.now();
       warmAt(v.currentTime + 85);
     }

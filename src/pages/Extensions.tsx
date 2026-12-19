@@ -611,6 +611,7 @@ function ExtLog({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) {
               <div key={i} className="log-item glass">
                 <div className="small muted">
                   {new Date(l.at).toLocaleString()} · <code>{l.method}({l.args.replace(/^\[|\]$/g, '')})</code>
+                  {l.n ? ` · ${l.n} times` : ''}
                 </div>
                 <div className="err-text small break">{l.error}</div>
               </div>

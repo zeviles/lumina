@@ -163,6 +163,11 @@ final class MediaServer {
     }
 
     private void proxy(Uri uri, Map<String, String> req, OutputStream out, boolean head) throws Exception {
+        if ("1".equals(uri.getQueryParameter("stop"))) {
+            ahead.stop();
+            writeText(out, 200, "", "text/plain");
+            return;
+        }
         String target = uri.getQueryParameter("u");
         String key = uri.getQueryParameter("k");
         if (target == null || !(target.startsWith("http://") || target.startsWith("https://"))) {
@@ -173,14 +178,14 @@ final class MediaServer {
         boolean whole = !head && req.get("range") == null;
         String ck = (key == null ? "0" : key) + " " + target;
         if (whole) {
-            SegAhead.Seg seg = ahead.take(ck);
-            if (seg != null) {
-                ahead.after(ck);
+            SegAhead.Seg seg = ahead.ask(ck);
+            if (seg != null && seg.begun()) {
                 Map<String, String> h = cors();
                 h.put("Content-Type", seg.type);
-                h.put("Content-Length", String.valueOf(seg.body.length));
+                h.put("Content-Length", String.valueOf(seg.length));
+                h.put("X-Lumina-Ms", String.valueOf(seg.ms()));
                 writeHead(out, 200, h);
-                out.write(seg.body);
+                ahead.send(seg, out);
                 return;
             }
         }
@@ -224,7 +229,6 @@ final class MediaServer {
         }
         writeHead(out, code, h);
         if (head || body == null) return;
-        if (whole && code == 200) ahead.after(ck);
         byte[] buf = new byte[64 * 1024];
         int n;
         try (InputStream is = body) {
