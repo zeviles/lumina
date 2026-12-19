@@ -130,10 +130,43 @@ const groupBase = async (g: string) => `lumina/d2/${(await hex('lumina-devices:'
 
 // ───── storage ─────
 const defaultName = () => (window.lumina.platform === 'android' ? (Math.min(screen.width, screen.height) >= 600 ? 'Tablet' : 'Phone') : 'PC');
+const whole = (s: any): s is DevStore => !!s && typeof s.g === 'string' && typeof s.k === 'string' && typeof s.me === 'string' && typeof s.code === 'string';
+/**
+ * The pairing code, the linked devices and their key also live in the app's own data file: the browser storage they
+ * are read from can be lost (a crash, a full disk), and this device would come back as a new one with another code.
+ */
+const COPY = 'deviceLink';
+let copied = '';
+function keepCopy(s: DevStore) {
+  const sig = JSON.stringify([s.g, s.k, s.me, s.name, s.code, s.on, Object.keys(s.peers), s.gone]);
+  if (sig === copied) return;
+  copied = sig;
+  void Promise.resolve(window.lumina.store.set(COPY, s)).catch(() => (copied = ''));
+}
+/** Before anything asks for this device's code (main.tsx): brings it back from the copy if it was lost. */
+export async function recoverDevices() {
+  try {
+    let s: unknown = null;
+    try {
+      s = JSON.parse(localStorage.getItem(STORE) || 'null');
+    } catch {
+      /* damaged: the copy */
+    }
+    if (!whole(s)) {
+      const copy = (await window.lumina.store.getAll())[COPY];
+      if (!whole(copy)) return;
+      localStorage.setItem(STORE, JSON.stringify(copy));
+      s = copy;
+    }
+    keepCopy(s as DevStore);
+  } catch {
+    /* starts as it can */
+  }
+}
 function load(): DevStore {
   try {
     const s = JSON.parse(localStorage.getItem(STORE) || 'null');
-    if (s && typeof s.g === 'string' && typeof s.k === 'string' && typeof s.me === 'string' && typeof s.code === 'string') return { peers: {}, on: true, ...s };
+    if (whole(s)) return { ...s, peers: s.peers ?? {}, on: s.on ?? true };
   } catch {
     /* corrupt: start fresh */
   }
@@ -165,6 +198,7 @@ function save(s: DevStore) {
   } catch {
     /* storage full */
   }
+  keepCopy(s);
   emit();
 }
 
@@ -972,6 +1006,8 @@ interface SnapState {
   at: number;
   n: number;
   seen: Record<string, number>;
+  /** The id of its last piece, to ask the relays whether they still have it. */
+  last?: string;
 }
 let snap: SnapState | null = null;
 function snapState(): SnapState {
@@ -1041,8 +1077,22 @@ async function pushOnce(force: boolean) {
     return;
   }
   if (st().g !== s.g || relay !== r) return;
-  saveSnap({ sig, at, n });
+  saveSnap({ sig, at, n, last: JSON.parse(last.text).i });
+  snapChecked = at;
   emit();
+}
+/** How often to look whether a relay still holds the last snapshot. */
+const SNAP_CHECK_MS = 30 * 60_000;
+let snapChecked = 0;
+/** Relays forget without a word (a restart is enough): then it's left again now, not at the next renewal hours later. */
+async function checkSnapshot() {
+  const r = relay;
+  const cur = snapState();
+  if (!r || !topics || !st().on || pushing || !cur.sig || !cur.last || Date.now() - snapChecked < SNAP_CHECK_MS) return;
+  snapChecked = Date.now();
+  if (await r.isKept(topics.snap(st().me, cur.n - 1), JSON.stringify({ i: cur.last }))) return;
+  if (relay !== r || snapState().at !== cur.at) return;
+  await pushSnapshot(true);
 }
 /** Takes this device's snapshot off the relays (sync turned off, or it left the group). */
 function dropSnapshot() {
@@ -1197,12 +1247,12 @@ export function removeDevice(id: string) {
   save({ ...withGone(s, id), peers });
   void pushRoster();
 }
-/** This device leaves the group and starts a new one of its own. */
+/** This device leaves the group and starts a new one of its own. Its pairing code stays: only "New code" changes it. */
 export function leaveGroup(tell = true) {
   if (tell) void sendGroup({ t: 'bye', id: st().me });
   dropSnapshot();
   const s = st();
-  save({ ...s, me: randId(10), gone: [], invite: undefined, g: randId(12), k: b64u(crypto.getRandomValues(new Uint8Array(32))), peers: {}, code: newCode() });
+  save({ ...s, me: randId(10), gone: [], invite: undefined, g: randId(12), k: b64u(crypto.getRandomValues(new Uint8Array(32))), peers: {} });
   void restart(false);
 }
 export const clearPairStatus = () => {
@@ -1277,7 +1327,10 @@ async function begin(announce: boolean, reuse: Relay | null = null) {
     handToSystem();
   }, 4000);
   clearInterval(tick);
-  tick = window.setInterval(() => void tickNow(), TICK_MS);
+  tick = window.setInterval(() => {
+    void tickNow();
+    void checkSnapshot();
+  }, TICK_MS);
   watchChanges();
 }
 

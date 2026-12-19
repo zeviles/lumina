@@ -54,6 +54,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Device sync with the screen off: asks Android, once you tap Allow, not to hold it back to save battery. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Lets Lumina hand a downloaded update to the system installer (the user still confirms it). -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Lumina 1.0.5 and older (another app ID): found, opened and offered for uninstalling (the user confirms it). -->

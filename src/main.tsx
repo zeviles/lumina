@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { recoverDevices } from './lib/devices';
 import { initState } from './state';
 import './styles.css';
 import { startDiagnostics } from './lib/diagnostics';
@@ -20,6 +21,7 @@ async function boot() {
     await installAndroidBridge();
   }
   await initState();
+  await recoverDevices();
   createRoot(document.getElementById('root')!).render(<App />);
 }
 

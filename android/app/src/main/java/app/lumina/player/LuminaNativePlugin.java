@@ -590,7 +590,9 @@ public class LuminaNativePlugin extends Plugin {
             android.content.pm.Signature[] a = next.signatures;
             android.content.pm.Signature[] b = pm.getPackageInfo(own, PackageManager.GET_SIGNATURES).signatures;
             if (a != null && b != null && a.length > 0 && b.length > 0 && !a[0].equals(b[0])) {
-                call.reject("Android can't put this update over the Lumina on this phone, because they are signed with different keys. Make a backup in Settings, uninstall Lumina, then install the new APK from GitHub and restore the backup.");
+                // Never a reason to uninstall: releases are checked for the right key (scripts/apk-check.mjs), so this file is wrong, not the app.
+                f.delete();
+                call.reject("This file isn't a proper Lumina update (it's signed with another key), so it was deleted. Your Lumina is fine: keep it, don't uninstall it, and check for updates again later.");
                 return;
             }
         } catch (PackageManager.NameNotFoundException ignored) {
@@ -640,6 +642,30 @@ public class LuminaNativePlugin extends Plugin {
     public void takeSynced(PluginCall call) {
         JSObject r = new JSObject();
         r.put("list", SyncWorker.take(getContext().getApplicationContext()));
+        call.resolve(r);
+    }
+
+    /** Whether battery saving leaves Lumina's background sync alone; with `ask`, Android's own question for it first. */
+    @PluginMethod
+    public void syncPower(PluginCall call) {
+        android.os.PowerManager pm = (android.os.PowerManager) getContext().getSystemService(android.content.Context.POWER_SERVICE);
+        String own = getContext().getPackageName();
+        boolean free = pm == null || pm.isIgnoringBatteryOptimizations(own);
+        if (!free && Boolean.TRUE.equals(call.getBoolean("ask", false))) {
+            try {
+                getContext().startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + own)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (android.content.ActivityNotFoundException e) {
+                try {
+                    // Some phones leave that question out: their list of apps has the same switch.
+                    getContext().startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                } catch (android.content.ActivityNotFoundException e2) {
+                    call.reject("Your phone didn't open it. Look for Lumina under Battery in Android's settings and choose Unrestricted.");
+                    return;
+                }
+            }
+        }
+        JSObject r = new JSObject();
+        r.put("free", free);
         call.resolve(r);
     }
 

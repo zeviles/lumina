@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { checkApk } from './apk-check.mjs';
 
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 const version = pkg.version;
@@ -52,6 +53,14 @@ if (manifest) {
       const sum = await sha256(file);
       if (sum !== p.sha256) bad(`${target}: checksum doesn't match latest.json (the app would refuse this update)`);
       else ok(`${target}: ${p.url} (${(size / 1048576).toFixed(1)} MB) matches`);
+      if (target === 'android') {
+        try {
+          checkApk(file, version);
+          ok('android: same key and app ID as on phones, so it installs as an update');
+        } catch (e) {
+          bad(`android: ${e.message}`);
+        }
+      }
     }
   }
 }

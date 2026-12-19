@@ -93,9 +93,40 @@ function OwnRelay() {
   );
 }
 
+/** Android: battery saving stops background sync on many phones. One tap takes Lumina out of it. */
+function BackgroundSync() {
+  const [free, setFree] = useState<boolean | null>(null);
+  useEffect(() => {
+    const look = () => void window.lumina.syncPower?.(false).then(setFree, () => {});
+    look();
+    // Back from Android's question.
+    const onVis = () => document.visibilityState === 'visible' && look();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', look);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', look);
+    };
+  }, []);
+  if (free !== false)
+    return <p className="small muted">Closed or with the screen off, this device still syncs about every 15 minutes, when Android allows it.</p>;
+  return (
+    <div className="device-tray">
+      <span>
+        <b>Let Lumina sync with the screen off</b>
+        <span className="muted small">Battery saving can hold back sync on this phone. Allow Lumina to run in the background; it only wakes up briefly.</span>
+      </span>
+      <button className="btn sm glass" onClick={() => void window.lumina.syncPower?.(true).then(setFree, (e) => toast(String(e?.message ?? e), 'error'))}>
+        Allow
+      </button>
+    </div>
+  );
+}
+
 export function DeviceSync() {
   const d = useDevices();
   const tray = useAppState((s) => s.settings.closeToTray);
+  const withPc = useAppState((s) => s.settings.startWithPc);
   const auth = useAppState((s) => s.auth);
   const [code, setCode] = useState('');
   const [name, setName] = useState(d.name);
@@ -191,7 +222,7 @@ export function DeviceSync() {
                 <code className="pair-code big">{formatCode(d.code)}</code>
                 <div className="row-actions">
                   <button className="btn sm glass" onClick={() => void copy()}>Copy</button>
-                  <button className="btn sm ghost" onClick={newPairingCode} title="The old code stops working. Devices already linked stay linked.">
+                  <button className="btn sm ghost" onClick={() => confirm('Change the pairing code? The old one stops working. Devices already linked stay linked.') && newPairingCode()} title="The old code stops working. Devices already linked stay linked.">
                     New code
                   </button>
                 </div>
@@ -329,9 +360,16 @@ export function DeviceSync() {
                 <Toggle checked={!!tray} onChange={(v) => updateSettings({ closeToTray: v })} />
               </label>
             )}
-            {window.lumina.syncJob && (
-              <p className="small muted">Closed or locked, this device still syncs about every 15 minutes, when Android allows it.</p>
+            {window.lumina.platform === 'win32' && (
+              <label className="device-tray">
+                <span>
+                  <b>Start with Windows</b>
+                  <span className="muted small">Lumina starts quietly in the tray when you sign in, so this PC is up to date before you open it.</span>
+                </span>
+                <Toggle checked={!!withPc} onChange={(v) => updateSettings({ startWithPc: v })} />
+              </label>
             )}
+            {window.lumina.syncJob && <BackgroundSync />}
             <OwnRelay />
             {d.problem && <p className="small" style={{ color: 'var(--warn, #ffcf7a)' }}>{d.problem}</p>}
             {d.peers.length > 0 && (

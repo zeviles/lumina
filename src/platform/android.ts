@@ -23,6 +23,7 @@ interface NativePlugin {
   takeOpen(): Promise<{ open: string }>;
   setSyncJob(o: { job: string }): Promise<void>;
   takeSynced(): Promise<{ list: string }>;
+  syncPower(o: { ask: boolean }): Promise<{ free: boolean }>;
   openVideo(o: { url: string; headers: Record<string, string>; title: string; hls: boolean }): Promise<void>;
   secureGet(o: { key: string }): Promise<{ value?: string }>;
   secureSet(o: { key: string; value: string }): Promise<void>;
@@ -520,6 +521,7 @@ export async function installAndroidBridge() {
     saveFile: async (name, text) => (await Native.saveFile({ name, text })).path,
     watchList: (list, enabled, ask) => Native.setWatchList({ list: JSON.stringify(list), enabled, ask }),
     syncJob: (job) => Native.setSyncJob({ job: JSON.stringify(job) }),
+    syncPower: async (ask) => (await Native.syncPower({ ask })).free,
     syncTake: async () => JSON.parse((await Native.takeSynced()).list || '[]'),
     takeOpen: async () => (await Native.takeOpen()).open,
     castVideo: (url, headers, title, hls) => Native.openVideo({ url, headers: headers ?? {}, title, hls }),

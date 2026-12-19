@@ -2375,6 +2375,10 @@ function openAuth(value: any) {
 function registerIpc() {
   ipcMain.handle('store:getAll', () => ({ ...store, auth: openAuth(store.auth) }));
   ipcMain.handle('store:set', (_e, key: string, value: unknown) => {
+    if (key === 'settings') {
+      const on = !!(value as any)?.startWithPc;
+      if (on !== !!store.settings?.startWithPc) startWithPc(on);
+    }
     store[key] = key === 'auth' ? sealAuth(value) : value;
     if (key === 'auth') saveAuth();
     saveStore();
@@ -2896,7 +2900,9 @@ function createWindow() {
     },
     ...windowEffectOptions(effect),
   });
-  win.once('ready-to-show', () => win?.show());
+  if (quietStart) showTray();
+  else win.once('ready-to-show', () => win?.show());
+  quietStart = false;
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) void shell.openExternal(url);
     return { action: 'deny' };
@@ -2948,6 +2954,15 @@ function createWindow() {
   else void win.loadFile(path.join(__dirname, '../dist/index.html'));
 }
 
+/** Started by Windows at sign-in: in the tray, without a window in your face. */
+let quietStart = process.argv.includes('--hidden');
+/** "Start with Windows" (Settings → Your devices). Only on a change: switched off in the Task Manager, it stays off. */
+function startWithPc(on: boolean) {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  // The portable .exe unpacks itself somewhere else on every start: the file you keep is the one to open.
+  const exe = process.env.PORTABLE_EXECUTABLE_FILE ?? process.execPath;
+  app.setLoginItemSettings({ openAtLogin: on, path: exe, args: ['--hidden'], name: 'Lumina' });
+}
 /** Lumina is really quitting (from the tray, an update, the system), not just closing its window. */
 let quitting = false;
 let tray: Tray | null = null;
@@ -2990,7 +3005,7 @@ function updateInstalling(): boolean {
 // write over each other's library.
 const firstCopy = (!app.isPackaged && !!process.env.LUMINA_USER_DATA) || app.requestSingleInstanceLock();
 if (!firstCopy) app.quit();
-app.on('second-instance', () => openFromTray());
+app.on('second-instance', (_e, argv) => void (argv.includes('--hidden') || openFromTray()));
 
 app.whenReady().then(() => {
   if (!firstCopy) return;
@@ -3008,12 +3023,13 @@ app.whenReady().then(() => {
   // Opened while an update installs: don't start the old copy (it would offer the same update again and
   // keep its files locked, so the install fails). The installer opens Lumina itself when it's done.
   if (app.isPackaged && updateInstalling()) {
-    dialog.showMessageBoxSync({
-      type: 'info',
-      title: 'Lumina',
-      message: 'Lumina is updating',
-      detail: 'Lumina opens again by itself as soon as the update has finished installing.',
-    });
+    if (!quietStart)
+      dialog.showMessageBoxSync({
+        type: 'info',
+        title: 'Lumina',
+        message: 'Lumina is updating',
+        detail: 'Lumina opens again by itself as soon as the update has finished installing.',
+      });
     app.quit();
     return;
   }

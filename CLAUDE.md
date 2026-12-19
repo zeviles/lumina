@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.8 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.9 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -24,7 +24,7 @@ Only when the owner says to release. One release covers Windows and Android; a r
 1. `git fetch`, start from the newest `main`, and check the newest release and `git branch -r`: another chat may be working on the same version.
 2. Version in `package.json` and `package-lock.json`, notes in `release/notes-<version>.md` (the update prompt shows them).
 3. Needs Node 24+, JDK 21 (`JAVA_HOME`), the Android SDK (`ANDROID_HOME`, platform 37) and `gh auth login`. A fresh clone also needs `npm run build:bridge`, or the Windows app is built without Aniyomi extensions (about 116 MB instead of 200).
-4. **Signing key**: `lumina-release.jks` and `keystore.properties` go into `android/`. The owner has them in a folder named "Lumina signing key"; ask for it. **Never make a new key**, never commit it, never paste it in a chat. `build-android.mjs` refuses any other key.
+4. **Signing key**: `lumina-release.jks` and `keystore.properties` go into `android/`. The owner has them in a folder named "Lumina signing key"; ask for it. **Never make a new key**, never commit it, never paste it in a chat. `apk-check.mjs` (used by `build-android.mjs` and `check-release.mjs`) refuses any other key, app ID or version code: with any of them wrong, phones can only go on by uninstalling, and the owner never wants that again.
 5. Use a short folder path (such as `C:\lumina`): NSIS and the Java runtime fail on long ones.
 6. One after the other, never at once: `npm run dist:android`, then `npm run dist:win` (it writes `latest.json`, which must list the APK), then `npm run check:release`.
 7. Commit, push `main`, `gh release create v<version>` with setup, portable, APK and `latest.json`, then `node scripts/check-release.mjs --online`.
@@ -35,6 +35,9 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Not every relay keeps messages** (measured: both EMQX names take a retained message and forget it; HiveMQ and test.mosquitto.org hold it). A snapshot or invite only counts as left once `Relay.isKept` got it back from a relay; until then it is retried every minute and at the next start. `SyncWorker.java` checks the same way.
 - **What syncs**: every setting except those in `DEVICE_SETTINGS` (`state.ts`: text size, sidebar, background file, AniList client ID, update source), plus Auto/Manual per title. A changed switch goes out at once as a small `{t:'set'}` message. The newest change wins (stamps in `state.ts`), undoing included. 18+ isn't switched on from outside on a device with a PIN the sender doesn't know.
 - **Background**: Android `SyncWorker.java` (WorkManager, 15 min, plus once on leaving the app) only carries sealed bytes. Desktop: `closeToTray`, and closing waits up to 10 s (window hidden) until a relay holds the last copy (`app:closing`).
+- **The pairing code never changes by itself** (updates, unlinking, being removed): only "New code" does it, after a question. Code, group and key also sit in the app's data file (`deviceLink`, `recoverDevices`) in case localStorage is lost. Never put that key in a backup file or in what syncs.
+- **Forgotten copies**: both `checkSnapshot` (`devices.ts`, every 30 min) and `SyncWorker.java` (every run) ask the relays for the last snapshot piece and leave it again when none has it. Until 1.0.8 only a 6-hour renewal did.
+- **On without being opened**: Windows `startWithPc` (login item `Lumina`, started with `--hidden` into the tray; the uninstaller removes it), Android `syncPower` (battery saving exemption, only asked after a tap).
 - **Relay list**: `relays.json` on GitHub `main` (raw.githubusercontent.com, jsDelivr as backup) lists the sync relays. Every copy re-reads it hourly, so a dead relay is replaced by editing that file, with no app release. `scripts/check-release.mjs --online` checks it.
 - **AniList** (Settings → Log in with AniList): watch and read progress live on AniList. Offline changes queue and send when back online. Use the same Client ID on each device.
 

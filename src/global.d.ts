@@ -69,6 +69,8 @@ declare global {
       syncJob?(job: { on: boolean; relays: string[]; fetch: string[]; send: { topic: string; text: string }[]; now: boolean }): Promise<void>;
       /** Android: what it fetched since, once. */
       syncTake?(): Promise<{ topic: string; text: string }[]>;
+      /** Android: whether Lumina may work in the background whatever the battery saver thinks; `ask` shows Android's question. */
+      syncPower?(ask: boolean): Promise<boolean>;
       /** Desktop: the window is closing; what `fn` returns is waited for, briefly. */
       onClosing?(fn: () => Promise<unknown>): () => void;
       /** Android: a page a tapped notification asked to open ('updates'), once. */

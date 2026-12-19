@@ -126,6 +126,8 @@ export interface Settings {
   customTheme?: { c: [string, string, string, string]; base: string };
   /** Desktop: closing the window keeps Lumina (and device sync) running in the tray. */
   closeToTray?: boolean;
+  /** Windows: Lumina starts in the tray when you sign in, so this PC is in sync without opening it. */
+  startWithPc?: boolean;
   /** Put new library titles into the categories their names fit (see autoSort.ts). */
   autoCategories?: boolean;
   /** Interface text size, 0.85 – 1.2. */
@@ -500,7 +502,7 @@ export const getState = () => state;
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
  * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

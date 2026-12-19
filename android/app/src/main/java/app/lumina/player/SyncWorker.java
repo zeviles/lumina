@@ -130,11 +130,14 @@ public class SyncWorker extends Worker {
             if (relays == null || relays.length() == 0) return Result.success();
             boolean due = send != null && System.currentTimeMillis() - send.optLong("at") > RENEW_MS;
             JSONArray out = due ? send.getJSONArray("list") : new JSONArray();
+            // The last piece is always asked for again: relays forget without a word, a restart is enough.
+            JSONArray left = send == null ? new JSONArray() : send.getJSONArray("list");
+            JSONObject mine = left.length() > 0 ? left.optJSONObject(left.length() - 1) : null;
 
             // Relay names some providers' DNS won't find are looked up over encrypted DNS (FallbackDns).
             OkHttpClient http = new OkHttpClient.Builder().dns(app.lumina.apkhost.FallbackDns.INSTANCE).connectTimeout(12, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build();
             List<Link> links = new ArrayList<>();
-            for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch));
+            for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch, mine));
             long end = System.currentTimeMillis() + 30_000;
             boolean any = false;
             boolean kept = false;
@@ -151,9 +154,15 @@ public class SyncWorker extends Worker {
             http.dispatcher().executorService().shutdown();
             if (!any) return Result.retry();
 
+            boolean again = false;
             synchronized (FILES) {
                 // Only if the app hasn't handed in something newer meanwhile.
                 if (due && kept && sendText.equals(read(ctx, "send"))) write(ctx, "send", send.put("at", System.currentTimeMillis()).toString());
+                // Forgotten everywhere: left again in half a minute instead of hours from now.
+                if (!due && mine != null && !kept && sendText.equals(read(ctx, "send"))) {
+                    write(ctx, "send", send.put("at", 0).toString());
+                    again = true;
+                }
                 // Pieces in the order asked for: the first one tells the app which others belong to it.
                 JSONArray all = new JSONArray();
                 int size = 0;
@@ -169,7 +178,7 @@ public class SyncWorker extends Worker {
                 if (all.length() > 0 && file(ctx, "job").exists()) write(ctx, "got", all.toString());
             }
             // Some relays take a message and forget it: only one that gives it back counts.
-            return due && out.length() > 0 && !kept ? Result.retry() : Result.success();
+            return again || (due && out.length() > 0 && !kept) ? Result.retry() : Result.success();
         } catch (Exception e) {
             return Result.retry();
         }
@@ -184,11 +193,13 @@ public class SyncWorker extends Worker {
         volatile boolean kept = false;
         private final JSONArray out;
         private final JSONArray fetch;
+        private final JSONObject mine;
         private final WebSocket ws;
         private byte[] buf = new byte[0];
 
-        Link(OkHttpClient http, String url, JSONArray out, JSONArray fetch) {
+        Link(OkHttpClient http, String url, JSONArray out, JSONArray fetch, JSONObject mine) {
             this.out = out;
+            this.mine = mine;
             this.fetch = fetch;
             // OkHttp speaks WebSocket over https addresses.
             Request req = new Request.Builder().url(url.replaceFirst("^ws", "http")).header("Sec-WebSocket-Protocol", "mqtt").build();
@@ -259,11 +270,11 @@ public class SyncWorker extends Worker {
                     }
                     s.send(packet(0x82, p.toByteArray()));
                 }
-                if (out.length() > 0) {
+                if (mine != null) {
                     ByteArrayOutputStream p = new ByteArrayOutputStream();
                     p.write(0);
                     p.write(2);
-                    str(p, out.optJSONObject(out.length() - 1).optString("topic"));
+                    str(p, mine.optString("topic"));
                     p.write(0);
                     s.send(packet(0x82, p.toByteArray()));
                 }
@@ -275,7 +286,6 @@ public class SyncWorker extends Worker {
                 if (start >= body.length) return;
                 String topic = new String(body, 2, tl, StandardCharsets.UTF_8);
                 String text = new String(body, start, body.length - start, StandardCharsets.UTF_8);
-                JSONObject mine = out.length() > 0 ? out.optJSONObject(out.length() - 1) : null;
                 if (mine != null && topic.equals(mine.optString("topic"))) {
                     if ((head & 1) == 1 && text.equals(mine.optString("text"))) kept = true;
                     return;
