@@ -26,7 +26,12 @@ export interface ExtMeta {
   installedAt?: number;
   /** Set for entries from an Aniyomi/Mihon/Tachiyomi repository: `script` is an Android APK that Lumina can list but not run. */
   apk?: 'Aniyomi' | 'Mihon/Tachiyomi';
+  /** Written for another app: run through its adapter (src/extRuntime). */
+  format?: ForeignFormat;
+  /** What the repository says about it that the adapter needs (the site's address, how its script is called…). */
+  info?: Record<string, any>;
 }
+export type ForeignFormat = 'sora' | 'mangayomi' | 'miru' | 'seanime' | 'stremio';
 
 export interface RepoResult {
   url: string;
@@ -121,6 +126,8 @@ export type StreamAudio = Audio | 'dual';
 export interface ExtStream {
   url: string;
   type: 'hls' | 'mp4';
+  /** A DASH video (.mpd): played as HLS, see streamUrl in extensions.ts. */
+  dash?: boolean;
   quality?: string;
   audio?: StreamAudio;
   /** Extra request headers (e.g. Referer) needed to load the stream. */

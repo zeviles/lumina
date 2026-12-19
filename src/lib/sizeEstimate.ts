@@ -2,7 +2,7 @@
 // really sends, then what your own downloads took, then usual sizes.
 import type { Audio, DownloadTask, ExtStream } from '../types';
 import { bestVariant } from '../../electron/hls';
-import { playableUrl, readText, sourcePages, sourceStreams } from './extensions';
+import { playableUrl, readText, streamUrl, sourcePages, sourceStreams } from './extensions';
 import { splitAudio } from './audio';
 import { getDownloadTasks, kindOf, streamUnder } from './downloads';
 import { getState, type MediaKind } from '../state';
@@ -35,7 +35,7 @@ async function average(urls: string[], signal: AbortSignal): Promise<number> {
 
 /** Bytes a second of this stream takes. 0 when it can't be told. `seconds`: how long the episode is. */
 async function streamRate(s: ExtStream, maxHeight: number, seconds: number, signal: AbortSignal): Promise<number> {
-  let at = await playableUrl(s.url, s.headers);
+  let at = await streamUrl(s);
   if (s.type !== 'hls') return (await sizeOfUrl(at, signal)) / seconds;
   let text = await readText(at, signal);
   const variant = bestVariant(text, at, maxHeight);

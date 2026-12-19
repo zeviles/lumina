@@ -196,6 +196,16 @@ final class MediaServer {
         String ct = c.getContentType();
         Map<String, String> h = cors();
         boolean playlist = (ct != null && ct.toLowerCase(Locale.ROOT).contains("mpegurl")) || target.matches("(?i).*\\.m3u8(\\?.*)?$");
+        // Some servers call a playlist plain text or a download ("720p.txt"): its first bytes say what it is.
+        if (!playlist && whole && code < 400 && body != null && (ct == null || ct.matches("(?i)(text/(?!html)|.*octet-stream).*"))) {
+            body = new BufferedInputStream(body);
+            body.mark(32);
+            byte[] start = new byte[16];
+            int got = 0;
+            for (int r; got < start.length && (r = body.read(start, got, start.length - got)) > 0; ) got += r;
+            body.reset();
+            playlist = new String(start, 0, got, StandardCharsets.UTF_8).trim().startsWith("#EXTM3U");
+        }
         if (playlist && code < 400 && body != null) {
             String text = readAll(body);
             final String k = key == null ? "0" : key;

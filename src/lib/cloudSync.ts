@@ -18,7 +18,7 @@ import { mergeBy, pickWatch } from './progressMerge';
 
 const MARK = 'LUMINA-SYNC:1:';
 
-type MiniExt = Pick<ExtMeta, 'id' | 'name' | 'version' | 'lang' | 'type' | 'nsfw' | 'script' | 'sha256' | 'repo' | 'repoName' | 'apk'>;
+type MiniExt = Pick<ExtMeta, 'id' | 'name' | 'version' | 'lang' | 'type' | 'nsfw' | 'script' | 'sha256' | 'repo' | 'repoName' | 'apk' | 'format' | 'info'>;
 /** When an extension or repository was last added (on: true) or removed by hand (on: false). */
 type Stamp = { on: boolean; at: number };
 interface Snapshot {
@@ -158,6 +158,8 @@ const mini = (e: ExtMeta): MiniExt => ({
   repo: e.repo,
   repoName: e.repoName,
   apk: e.apk,
+  format: e.format,
+  info: e.info,
 });
 
 /** Newest stamp wins; on a tie, "added" wins. Things present without a stamp count as added long ago. */

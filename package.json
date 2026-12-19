@@ -1,15 +1,16 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
   "license": "MIT",
   "scripts": {
-    "dev": "vite",
+    "dev": "npm run build:runtime && vite",
+    "build:runtime": "esbuild src/extRuntime/index.ts --bundle --minify --format=iife --global-name=LuminaForeign --platform=browser --target=es2020 --charset=utf8 --outfile=src/extRuntime/bundle.txt",
     "build:main": "esbuild electron/main.ts electron/preload.ts electron/extHost.ts --bundle --platform=node --format=cjs --outdir=dist-electron --external:electron",
-    "build": "tsc --noEmit && vite build && npm run build:main",
+    "build": "npm run build:runtime && tsc --noEmit && vite build && npm run build:main",
     "start": "npm run build && electron .",
     "dist:win": "node scripts/build-win.mjs",
     "dist:linux": "npm run build && electron-builder --linux AppImage",
@@ -75,13 +76,17 @@
     "@capacitor/app": "^9.0.2",
     "@capacitor/core": "^9.1.0",
     "@capacitor/preferences": "^9.0.2",
+    "cheerio": "^1.2.0",
+    "crypto-js": "^4.2.0",
     "hls.js": "^1.7.4",
     "peerjs": "^1.5.5",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "sucrase": "^3.35.1"
   },
   "devDependencies": {
     "@capacitor/cli": "^9.1.0",
+    "@types/crypto-js": "^4.2.2",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",

@@ -1,5 +1,6 @@
 // Repository index parsing, shared by the desktop main process and the Android bridge.
 import type { ContentType, ExtMeta, RepoResult } from '../types';
+import { foreignCandidates, parseForeign, sisterIndex } from './foreign';
 import { isPbUrl, parsePbRepo } from './pbRepo';
 
 /**
@@ -46,7 +47,7 @@ export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): Re
     };
     walk(data, 0);
     if (links.length) return apkLinksRepo(links, indexUrl, repoUrl);
-    throw new Error('No extensions found there: it isn’t a Lumina, Aniyomi or Mihon repository and links to no .apk files.');
+    throw new Error('No extensions found there: it isn’t a repository of any kind Lumina knows (Lumina, Aniyomi, Mihon, Mangayomi, Sora, Miru, Seanime, Stremio) and links to no .apk files.');
   }
   const name = String(data.name || repoUrl);
   const abs = (u: unknown) => (u ? new URL(String(u), indexUrl).href : undefined);
@@ -263,6 +264,11 @@ function repoNameFromUrl(indexUrl: string, kind: string): string {
  */
 export function normalizeRepoInput(u: string): string {
   u = u.trim().replace(/^["'<]+|[">']+$/g, '');
+  // Stremio writes its add-ons as stremio://host/manifest.json.
+  u = u.replace(/^stremio:\/\//i, 'https://');
+  // mangayomi://add-repo?…&anime_url=…&manga_url=…, sora://module?url=…
+  const other = /^[a-z][\w+.-]*:\/\/[\w-]+\/?\?(?:.*&)?(?:anime_url|repo_url|manga_url|module_url)=([^&]+)/i.exec(u) ?? /^(?:sora|luna|tsumi|anymex|dar)[\w+.-]*:\/\/[\w-]+\/?\?(?:.*&)?url=([^&]+)/i.exec(u);
+  if (other) return decodeURIComponent(other[1]);
   const deep = /^[a-z][\w+.-]*:\/\/add-repo\/?\?(?:.*&)?url=([^&]+)/i.exec(u);
   if (deep) u = decodeURIComponent(deep[1]);
   if (/^(www\.)?(github\.com|gitlab\.com|codeberg\.org|raw\.githubusercontent\.com)\//i.test(u) || /^[\w-]+(\.[\w-]+)+\/\S*$/.test(u)) {
@@ -291,6 +297,7 @@ export function indexCandidates(idx: string): string[] {
       push(`${gh[1]}/repo/index.json`);
       push(`${gh[1]}/repo/index.min.json`);
       push(`${gh[1]}/main/repo/index.min.json`);
+      foreignCandidates(`${gh[1]}/HEAD`).forEach(push);
       push(`https://api.github.com/repos/${gh[2]}/${gh[3]}/releases?per_page=10`);
     }
     return out;
@@ -300,6 +307,7 @@ export function indexCandidates(idx: string): string[] {
     const base = idx.replace(/[?#].*$/, '').replace(/\/?$/, '/');
     push(base + 'index.min.json');
     push(base + 'index.json');
+    push(base + 'manifest.json');
   }
   return out;
 }
@@ -346,22 +354,34 @@ export async function loadRepo(
         const { apks, indexes } = linksInPage(text, idx);
         for (const ix of indexes.slice(0, 3)) {
           try {
-            return parseRepoIndex(JSON.parse(await get(ix)), ix, repoUrl);
+            const found = JSON.parse(await get(ix));
+            return (await parseForeign(found, ix, repoUrl, get)) ?? parseRepoIndex(found, ix, repoUrl);
           } catch {
             /* try the next link */
           }
         }
         return apkLinksRepo(apks, idx, repoUrl);
       }
+      const foreign = await parseForeign(data, idx, repoUrl, get);
+      if (foreign) {
+        // Mangayomi keeps anime and manga apart: both belong to the repository you added.
+        const sister = foreign.extensions[0].format === 'mangayomi' ? sisterIndex(idx) : null;
+        const more = sister ? await get(sister).then((t) => parseForeign(JSON.parse(t), sister, repoUrl, get), () => null).catch(() => null) : null;
+        if (more) foreign.extensions.push(...more.extensions.filter((e) => !foreign.extensions.some((x) => x.id === e.id)));
+        return foreign;
+      }
       const r = parseRepoIndex(data, idx, repoUrl);
       if (isPlaceholder(r) && idx !== candidates[candidates.length - 1]) throw new Error('This repository moved to a newer index format.');
       return r;
     } catch (e) {
-      firstErr ??= e;
+      // "It's this app's repository, and here's why it can't run" says more than "nothing at index.json".
+      if (!firstErr || (KNOWN.test(String(e)) && !KNOWN.test(String(firstErr)))) firstErr = e;
     }
   }
   throw firstErr;
 }
+
+const KNOWN = /This is an? |Stremio add-on|has to be set up first/;
 
 /** A path that names a repository file itself (an index or a .pb), not a folder. */
 const isRepoFile = (path: string) => /\.json$/i.test(path) || isPbUrl(path);

@@ -67,7 +67,7 @@ let outcomes: Record<string, boolean[]> = (() => {
   }
 })();
 const healthListeners = new Set<() => void>();
-const NOT_AN_OUTAGE = /has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required|needs a quick check first/i;
+const NOT_AN_OUTAGE = /only gives torrents|User token is required|token in extension settings|has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required|needs a quick check first/i;
 function recordOutcome(id: string, ok: boolean) {
   const prev = outcomes[id] ?? [];
   // Avoid re-rendering on every successful call of a healthy source.
@@ -80,6 +80,8 @@ function recordOutcome(id: string, ok: boolean) {
   }
   healthListeners.forEach((l) => l());
 }
+/** An episode was opened on this source, and the video played or didn't. Its lists working says nothing about that. */
+export const notePlayback = (id: string, ok: boolean) => recordOutcome(id, ok);
 /** down: the last 3 calls failed. unstable: 3+ of the last 10 failed. */
 export function healthOf(id: string): ExtHealth {
   const o = outcomes[id] ?? [];
@@ -472,8 +474,39 @@ export function forgetStreams(id: string, episodeId: string) {
     /* only a speed-up */
   }
 }
+/** What Lumina says when a source only has torrents. Its wording is looked for where sources are compared. */
+export const ONLY_TORRENTS = 'This source only gives torrents, which Lumina can’t play. Pick another source.';
+/** Links as sources give them → ones the player knows: torrents left out, DASH marked, unknown kinds looked at. */
+async function playableStreams(raw: ExtStream[]): Promise<ExtStream[]> {
+  const list = raw ?? [];
+  const web = list.filter((s) => s && /^https?:/i.test(String(s.url)) && !/\.torrent(?:$|[?#])/i.test(s.url));
+  if (!web.length && list.some((s) => /^magnet:|\.torrent(?:$|[?#])/i.test(String(s?.url)))) throw new Error(ONLY_TORRENTS);
+  return Promise.all(
+    web.map(async (s): Promise<ExtStream> => {
+      const kind = String(s.type);
+      if (kind === 'dash' || /\.mpd(?:$|[?#])/i.test(s.url)) return { ...s, type: 'hls', dash: true };
+      if (kind === 'hls' || kind === 'mp4') return s;
+      const head = await peek(s).catch(() => '');
+      return /<MPD[\s>]/.test(head) ? { ...s, type: 'hls', dash: true } : { ...s, type: /^\s*#EXTM3U/.test(head) || (!head && /hls|playlist|master/i.test(s.url)) ? 'hls' : 'mp4' };
+    }),
+  );
+}
+/** The first bytes of a stream, as text. */
+async function peek(s: ExtStream): Promise<string> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const res = await fetch(await playableUrl(s.url, s.headers), { signal: ctl.signal, headers: { Range: 'bytes=0-1023' } });
+    const reader = res.body?.getReader();
+    const got = await reader?.read();
+    void reader?.cancel().catch(() => {});
+    return new TextDecoder().decode(got?.value?.slice(0, 1024));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 function askStreams(id: string, episodeId: string, a: Audio, key: string): Promise<ExtStream[]> {
-  return callExt<ExtStream[]>(id, 'getStreams', [episodeId], a).then((raw) => {
+  return callExt<ExtStream[]>(id, 'getStreams', [episodeId], a).then(playableStreams).then((raw) => {
     const list = labelStreams(raw);
     if (list.length) noteVideo(id, true);
     if (hasWanted(list, a)) keepStreams(key, list);
@@ -560,6 +593,28 @@ export async function playableUrl(url: string, headers?: Record<string, string>)
   return `${window.lumina.proxyBase}?k=${key}&u=${encodeURIComponent(url)}`;
 }
 
+/** What the player opens for a stream. A DASH one becomes HLS here, kept for as long as its links usually last. */
+const dashUrls = new Map<string, { at: number; p: Promise<string> }>();
+export function streamUrl(s: ExtStream): Promise<string> {
+  if (!s.dash) return playableUrl(s.url, s.headers);
+  const key = measureKey(s);
+  const had = dashUrls.get(key);
+  if (had && Date.now() - had.at < 20 * 60_000) return had.p;
+  const p = (async () => {
+    const src = await playableUrl(s.url, s.headers);
+    const res = await fetch(src, { signal: AbortSignal.timeout(15_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const proxy = src.slice(0, src.indexOf('&u=') + 3);
+    const via = (u: string) => proxy + encodeURIComponent(u);
+    const bytes = async (u: string, range: string) => (await fetch(via(u), { headers: { Range: range }, signal: AbortSignal.timeout(15_000) })).arrayBuffer();
+    const { dashToHls } = await import('./dash');
+    return dashToHls(await res.text(), s.url, via, bytes);
+  })();
+  dashUrls.set(key, { at: Date.now(), p });
+  p.catch(() => dashUrls.delete(key));
+  return p;
+}
+
 export interface Probe {
   ms: number;
   /** The best height found in the playlist (0 = it doesn't say). */
@@ -596,7 +651,7 @@ export async function inspectStream(s: ExtStream, timeoutMs: number): Promise<Pr
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   try {
-    const url = await playableUrl(s.url, s.headers);
+    const url = await streamUrl(s);
     const out: Probe = { ms: 0, height: 0, langs: [] };
     if (s.type === 'hls') {
       const text = await readText(url, ctl.signal);
@@ -631,7 +686,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number): Promise<Me
   // On a slow connection a smaller piece says as much, and leaves room for the other sources.
   const sample = slowLine() ? SAMPLE_SLOW : SAMPLE;
   try {
-    let at = await playableUrl(s.url, s.headers);
+    let at = await streamUrl(s);
     let secs = 0;
     let height = 0;
     let langs: string[] = [];

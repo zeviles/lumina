@@ -354,7 +354,7 @@ async function addSingle(u: string): Promise<AddResult> {
 async function addFromLink(u: string): Promise<AddResult> {
   if (!u) throw new Error('Paste a link first');
   if (!/^(https?:\/\/|file:|[a-zA-Z]:[\\/]|\/|\\\\|builtin:)/.test(u)) throw new Error('Enter a link (https://…, github.com/…, aniyomi://add-repo…) or a folder path');
-  const fileLike = /\.(apk|js)(?:$|[?#])/i.test(u) && !/\.json(?:$|[?#])/i.test(u);
+  const fileLike = /\.(apk|js|ts)(?:$|[?#])/i.test(u) && !/\.json(?:$|[?#])/i.test(u);
   if (fileLike) return addSingle(u);
   if (getState().repos.includes(u)) throw new Error('That repository is already added');
   const [res] = await window.lumina.repos.fetch([u]);
@@ -368,6 +368,8 @@ async function addFromLink(u: string): Promise<AddResult> {
         /* not an extension either: the repository's own error says more */
       }
     }
+    // A kind that can never run here: keeping it wouldn't help.
+    if (res?.error && /can’t run in Lumina|can run in Lumina|Stremio add-on that only|has to be set up first|isn’t a repository of any kind/.test(res.error)) throw new Error(res.error);
     if (res?.error) {
       // Kept so it loads once the site is reachable; the message says why it didn't now.
       (noteRepo(u, true), setState('repos', [...getState().repos, u]));
@@ -531,7 +533,12 @@ function Repos({ data }: { data: RepoResult[] | null }) {
             {desktop ? ', from this PC, or dropped here' : ''}. Lumina loads every repository and extension it lists and
             keeps them up to date from it.
           </li>
+          <li>
+            Repositories and modules made for other apps: Mangayomi and AnymeX (the JavaScript ones), Sora and Luna, Miru,
+            Seanime, and Stremio add-ons (their <code>manifest.json</code> link). Lumina sees which kind it is by itself.
+          </li>
           <li>A direct link to one <code>.apk</code> or <code>.js</code> file installs that extension.</li>
+          <li>Not possible: CloudStream, Aidoku and Paperback, whose extensions only run inside those apps.</li>
         </ul>
         {window.lumina.platform !== 'android'
           ? 'APK plugins run on PC through the extension bridge. '
@@ -618,7 +625,7 @@ function ExtLog({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) {
   );
 }
 
-/** Adds one extension without a repository: a direct link or a local file (Aniyomi or Mihon .apk, or Lumina .js). */
+/** Adds one extension without a repository: a direct link or a local file (.apk or .js, see foreign.ts for the kinds). */
 function AddExtension({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
   const [src, setSrc] = useState('');
   const [busy, setBusy] = useState(false);
@@ -652,8 +659,8 @@ function AddExtension({ onClose, onAdded }: { onClose: () => void; onAdded: () =
       <p className="muted small">
         Paste any link and Lumina works out what it is:
         {desktop
-          ? ' an Aniyomi or Mihon .apk, a Lumina .js extension, or a whole repository (GitHub, jsDelivr, Gitea, aniyomi://add-repo…). You can also choose a file.'
-          : ' an Aniyomi or Mihon .apk, a Lumina .js extension, or a whole repository (GitHub, jsDelivr, Gitea, aniyomi://add-repo…).'}{' '}
+          ? ' an Aniyomi or Mihon .apk, a .js extension, a Stremio add-on, or a whole repository (Lumina, Aniyomi, Mihon, Mangayomi, Sora, Miru or Seanime). You can also choose a file.'
+          : ' an Aniyomi or Mihon .apk, a .js extension, a Stremio add-on, or a whole repository (Lumina, Aniyomi, Mihon, Mangayomi, Sora, Miru or Seanime).'}{' '}
         A plain website link won't work: Lumina needs an extension that knows how that site lists episodes and finds its
         videos.
       </p>

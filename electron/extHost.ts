@@ -2,6 +2,9 @@
 // Extensions only get a small set of globals (fetch, URL, timers...): no fs, no require.
 import vm from 'node:vm';
 import fs from 'node:fs';
+import { webcrypto } from 'node:crypto';
+import runtime from '../src/extRuntime/bundle.txt';
+import { readMark } from '../src/lib/foreign';
 import { EXT_METHODS } from '../src/lib/repoParse';
 
 type Mod = Record<string, any>;
@@ -89,9 +92,24 @@ function load(file: string): Mod {
     btoa,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
+    queueMicrotask,
+    structuredClone,
+    crypto: webcrypto,
+    Response,
+    Request,
+    Blob,
+    FormData,
   };
   vm.createContext(sandbox);
-  vm.runInContext(code, sandbox, { filename: file, timeout: 3000 });
+  // Written for another app: its adapter runs it, in the same closed-off context.
+  const other = readMark(code);
+  if (other) {
+    vm.runInContext(runtime, sandbox, { filename: 'extRuntime.js', timeout: 5000 });
+    Object.assign(sandbox, { __format: other.format, __info: JSON.stringify(other.info), __code: other.code });
+    vm.runInContext('module.exports = LuminaForeign.adapt(__format, JSON.parse(__info), __code, fetch)', sandbox, { filename: file, timeout: 5000 });
+  } else vm.runInContext(code, sandbox, { filename: file, timeout: 3000 });
   const mod = (sandbox.module as { exports: Mod }).exports;
   cache.set(file, { mtime: st.mtimeMs, mod });
   return mod;
@@ -121,7 +139,7 @@ process.parentPort.on('message', async (e) => {
     const mod = load(file);
     let result: unknown;
     if (method === '__settings') {
-      result = mod.settings ?? [];
+      result = (typeof mod.settings === 'function' ? await mod.settings() : mod.settings) ?? [];
     } else if (method === '__methods') {
       result = Object.keys(EXT_METHODS).filter((k) => typeof mod[k] === 'function');
     } else {

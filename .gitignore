@@ -4,3 +4,4 @@ dist-electron/
 release/
 *.log
 build/jre/
+src/extRuntime/bundle.txt

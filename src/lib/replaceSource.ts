@@ -3,6 +3,7 @@
 import { getState } from '../state';
 import type { ExtMeta } from '../types';
 import { callIsMetadataOnly, latestPage, normalizeTitle, playableUrl, popularPage, rankStreams, sortStreams, sourceChapters, sourceDown, sourceEpisodes, sourcePages, sourceStreams, supports, usableExtensions, withoutChecks } from './extensions';
+import { reallyPlays } from './playCheck';
 import { availableMap, refreshRepos } from './repos';
 import { addTrial, dropTrial, firstHit } from './sourceFinder';
 
@@ -62,7 +63,10 @@ async function reallyWorks(e: ExtMeta, kind: 'anime' | 'manga', alive: () => boo
         const { audio } = getState().settings;
         const ep = (await sourceEpisodes(e.id, it.id, audio))[0];
         const streams = ep ? await sourceStreams(e.id, ep.id, audio) : [];
-        if (streams.length && (await rankStreams(sortStreams(streams, audio))).played) return it.title;
+        if (!streams.length) continue;
+        const rank = await rankStreams(sortStreams(streams, audio));
+        // Downloading isn't watching: one of the best three has to show a moving picture.
+        for (const s of rank.streams.slice(0, Math.min(3, rank.played))) if (alive() && (await reallyPlays(s))) return it.title;
       }
     } catch {
       /* the next title */

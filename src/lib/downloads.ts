@@ -297,7 +297,8 @@ export async function downloadAhead(t: DownloadTarget, episodes: ExtEpisode[], a
  */
 export function downloadOrder(streams: ExtStream[], audio: Audio, maxHeight: number, like?: string): ExtStream[] {
   const h = (s: ExtStream) => qualityNum(s.quality);
-  const sorted = sortStreams(streams, audio);
+  // DASH videos can be watched but not saved: the downloaders only know HLS and plain files.
+  const sorted = sortStreams(streams.filter((s) => !s.dash), audio);
   const rank = (s: ExtStream) => (like && s.quality === like ? -1 : !maxHeight || (h(s) > 0 && h(s) <= maxHeight) ? 0 : !h(s) ? 1 : 2);
   const list = sorted.map((s, i) => ({ s, i, r: rank(s) })).sort((a, b) => a.r - b.r || (a.r === 2 ? h(a.s) - h(b.s) : 0) || a.i - b.i);
   return list.map((x) => x.s).filter((s, i, all) => all.findIndex((y) => y.url === s.url) === i).slice(0, 10);
@@ -334,6 +335,7 @@ export async function downloadEpisode(
   const { ok, unknown } = splitAudio(all, audio, [link?.itemId === t.itemId ? link?.title : '', ep.title], ep.audio);
   // Never the other audio without you knowing.
   if (!ok.length) throw new Error(unknown.length ? `This source doesn't say whether episode ${ep.number} is dubbed` : `This source has no ${audio === 'dub' ? 'Dub' : 'Sub'} of episode ${ep.number}`);
+  if (ok.every((s) => s.dash)) throw new Error('This source’s video can be watched but not downloaded. Pick another source to download it.');
   const [stream, ...others] = downloadOrder(ok, audio, maxHeight, prev && prev.progress > 0.1 && prev.source?.extId === t.extId ? prev.quality : undefined);
   return send(
     {

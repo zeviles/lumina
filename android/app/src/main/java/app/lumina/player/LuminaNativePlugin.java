@@ -577,6 +577,25 @@ public class LuminaNativePlugin extends Plugin {
             call.reject("Allow Lumina to install updates in the screen that just opened, then come back and tap Update now again.");
             return;
         }
+        // Android only says "App not installed" in these two cases: say what's wrong, and what to do.
+        PackageManager pm = getContext().getPackageManager();
+        String own = getContext().getPackageName();
+        android.content.pm.PackageInfo next = pm.getPackageArchiveInfo(f.getAbsolutePath(), PackageManager.GET_SIGNATURES);
+        if (next == null || !own.equals(next.packageName)) {
+            f.delete();
+            call.reject("The update didn't arrive whole. Download it again.");
+            return;
+        }
+        try {
+            android.content.pm.Signature[] a = next.signatures;
+            android.content.pm.Signature[] b = pm.getPackageInfo(own, PackageManager.GET_SIGNATURES).signatures;
+            if (a != null && b != null && a.length > 0 && b.length > 0 && !a[0].equals(b[0])) {
+                call.reject("Android can't put this update over the Lumina on this phone, because they are signed with different keys. Make a backup in Settings, uninstall Lumina, then install the new APK from GitHub and restore the backup.");
+                return;
+            }
+        } catch (PackageManager.NameNotFoundException ignored) {
+            // That's this app: always there.
+        }
         Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
         Intent i = new Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri, "application/vnd.android.package-archive")

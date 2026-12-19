@@ -4,7 +4,7 @@ import Hls, { FetchLoader } from 'hls.js';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
 import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, saveDelay } from '../lib/ownSubs';
 import { fetchMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
@@ -697,6 +697,7 @@ export function Player(props: PlayerProps) {
   standbyRef.current = takeStandby;
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
+    if (props.kind === 'online' && reason && navigator.onLine && !slowLine() && list && idx >= list.length - 1) notePlayback(props.extId, false);
     logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
     // Whatever it measured a moment ago, this mirror just failed: no other ranking puts it first again soon.
     if (list?.[idx] && reason) markMirrorDead(list[idx]);
@@ -801,7 +802,7 @@ export function Player(props: PlayerProps) {
           return [...named, ...own];
         });
       } else {
-        src = await playableUrl(stream!.url, stream!.headers);
+        src = await streamUrl(stream!);
         isHls = stream!.type === 'hls';
         subsReady = Promise.all(
           (stream!.subtitles ?? []).map(async (s) => {
@@ -1152,6 +1153,8 @@ export function Player(props: PlayerProps) {
     const MAX_WAIT = 5000;
     let alive = true;
     let started = false;
+    let firstT = Infinity;
+    let noted = false;
     let since = 0;
     let lastT = -1;
     let jumped = 0;
@@ -1185,7 +1188,19 @@ export function Player(props: PlayerProps) {
       const now = Date.now();
       const t = v.currentTime;
       const moved = t !== lastT;
-      if (moved && v.readyState >= 3) started = true;
+      if (moved && v.readyState >= 3) {
+        // Sound, but a picture this device can't show (some HEVC and AV1 files): as good as broken.
+        if (t - firstT > 3 && !v.videoWidth && v.duration > 60) {
+          stop();
+          return failover('This video’s picture can’t be shown on this device.');
+        }
+        if (!started) firstT = t;
+        else if (!noted && t - firstT > 5 && props.kind === 'online') {
+          noted = true;
+          notePlayback(props.extId, true);
+        }
+        started = true;
+      }
       lastT = t;
       const idle = navigator.onLine === false || (started && v.paused) || v.ended || v.readyState >= 3 || !!v.error || hopping.current;
       if (idle || (moved && started && !v.seeking)) {
@@ -1878,7 +1893,7 @@ export function Player(props: PlayerProps) {
   return (
     <div
       ref={wrapRef}
-      className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading', partyOpen && party.status === 'live' && 'party-open')}
+      className={cx('player', (!showControls && playing) && 'hide-ui', loading && 'is-loading', error && 'has-error', partyOpen && party.status === 'live' && 'party-open')}
       onMouseMove={onMouseMove}
       onMouseLeave={() => playing && setShowControls(false)}
       onWheel={onWheel}
@@ -2362,7 +2377,7 @@ export function Player(props: PlayerProps) {
                         setMenu('none');
                         videoRef.current?.pause();
                         savePosition();
-                        void window.lumina.castVideo!(stream.url, stream.headers, `${title} · Episode ${epNumber}`, stream.type === 'hls').catch((e) =>
+                        void window.lumina.castVideo!(stream.url, stream.headers, `${title} · Episode ${epNumber}`, stream.type === 'hls' && !stream.dash).catch((e) =>
                           toast(String(e?.message ?? e), 'error'),
                         );
                       }}

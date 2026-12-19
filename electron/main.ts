@@ -12,6 +12,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
+import { foreignInstall, loneScript, scriptFormat } from '../src/lib/foreign';
 import { isPbUrl } from '../src/lib/pbRepo';
 import { checkNotBlockPage, getWithFallback, isGithubFile } from '../src/lib/netFallback';
 import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, subToVtt } from './hls';
@@ -603,6 +604,8 @@ function dropHeader(h: Record<string, string>, name: string) {
 
 /** Headers Chromium sets itself (or refuses from callers). */
 const BROWSER_OWNED = new Set(['host', 'connection', 'content-length', 'accept-encoding', 'transfer-encoding', 'keep-alive', 'te', 'upgrade', 'cookie']);
+/** Sec-Fetch-…, Sec-CH-…, Proxy-…: Chromium writes these itself and refuses a whole request that brings its own. */
+const browserSets = (name: string) => BROWSER_OWNED.has(name.toLowerCase()) || /^(sec|proxy)-/i.test(name);
 
 /**
  * A request for an extension (APK bridge or JS host) made by Lumina's browser engine: same network stack and
@@ -621,7 +624,7 @@ async function browserFetchForExtension(args: any) {
         // Never the Cloudflare pass: Lumina's own (from the check) is the one that works; an extension's copy may be stale.
         if (i > 0 && part.slice(0, i).trim() !== 'cf_clearance') await ses.cookies.set({ url, name: part.slice(0, i).trim(), value: part.slice(i + 1).trim() }).catch(() => {});
       }
-    } else if (!BROWSER_OWNED.has(k.toLowerCase())) headers[k] = String(v);
+    } else if (!browserSets(k)) headers[k] = String(v);
   }
   for (const c of (args.cookies ?? []) as { name: string; value: string; domain?: string; path?: string }[]) {
     if (c.name === 'cf_clearance') continue;
@@ -1141,7 +1144,7 @@ function callExtension(id: string, method: string, args: unknown[], ctx: Record<
  */
 function mediaFetch(url: string, headers: Record<string, string> = {}, init: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {}) {
   const h: Record<string, string> = {};
-  for (const [k, v] of Object.entries(headers)) h[k.toLowerCase() === 'origin' ? ORIGIN_HEADER : k] = v;
+  for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === 'cookie' || !browserSets(k)) h[k.toLowerCase() === 'origin' ? ORIGIN_HEADER : k] = v;
   if (!Object.keys(h).some((k) => k.toLowerCase() === 'user-agent')) h['User-Agent'] = BROWSER_UA;
   // A site with a Cloudflare pass gets the browser identity the pass was earned with (downloads too).
   try {
@@ -1438,15 +1441,25 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
         imageInflight.delete(ck);
       }
     }
-    if (/mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target)) {
-      const text = await r.text();
+    let playlist = /mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target);
+    let body = r.body;
+    // Some servers call a playlist plain text or a download ("720p.txt"): its first bytes say what it is.
+    if (!playlist && !range && r.ok && body && (!ct || /^text\/(?!html)|octet-stream/i.test(ct))) {
+      const [look, rest] = body.tee();
+      const reader = look.getReader();
+      const first = await reader.read().catch(() => null);
+      void reader.cancel().catch(() => {});
+      body = rest;
+      playlist = Buffer.from(first?.value?.subarray(0, 16) ?? []).toString('utf8').trimStart().startsWith('#EXTM3U');
+    }
+    if (playlist) {
+      const text = await new Response(body).text();
       noteSegments(text, r.url || target, key);
-      const body = rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key));
       out.set('content-type', 'application/vnd.apple.mpegurl');
       out.delete('content-length');
-      return new Response(body, { status: r.status, headers: out });
+      return new Response(rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key)), { status: r.status, headers: out });
     }
-    return new Response(r.body ? cancellable(r.body, ctl) : null, { status: r.status, headers: out });
+    return new Response(body ? cancellable(body, ctl) : null, { status: r.status, headers: out });
   }
   if (u.host === 'dl') {
     const root = path.resolve(dlDir());
@@ -2230,15 +2243,18 @@ function registerIpc() {
       saveStore();
       return store.installed;
     }
-    const code = await readText(meta.script);
-    if (meta.sha256) {
+    const check = async (code: string) => {
+      if (!meta.sha256) return;
       const hash = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex');
       const want = meta.sha256.toLowerCase();
       // A checkout or host that converted line endings changes only \r\n ↔ \n: accept that, nothing else.
       if (hash(code) !== want && hash(code.replace(/\r\n/g, '\n')) !== want) {
         throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
       }
-    }
+    };
+    let code: string;
+    if (meta.format) ({ meta, code } = await foreignInstall(meta, readText, check));
+    else await check((code = await readText(meta.script)));
     await fsp.mkdir(extDir(), { recursive: true });
     await fsp.writeFile(path.join(extDir(), `${meta.id}.js`), code);
     store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
@@ -2260,7 +2276,7 @@ function registerIpc() {
     const r = await dialog.showOpenDialog(win!, {
       title: 'Choose an extension file',
       properties: ['openFile'],
-      filters: [{ name: 'Extensions (Aniyomi or Mihon .apk, Lumina .js)', extensions: ['apk', 'js'] }],
+      filters: [{ name: 'Extensions (.apk, .js, .ts)', extensions: ['apk', 'js', 'ts'] }],
     });
     return r.canceled || !r.filePaths[0] ? '' : r.filePaths[0];
   });
@@ -2274,7 +2290,7 @@ function registerIpc() {
     if (!isUrl && !fs.existsSync(src)) throw new Error('That file doesn’t exist');
     let where = isUrl ? src : pathToFileURL(src).href;
     const base = decodeURIComponent((isUrl ? new URL(src).pathname : src).split(/[\\/]/).pop() ?? '');
-    let kind = /\.apk$/i.test(base) ? 'apk' : /\.js$/i.test(base) ? 'js' : '';
+    let kind = /\.apk$/i.test(base) ? 'apk' : /\.(js|ts)$/i.test(base) ? 'js' : '';
     if (!kind && isUrl) {
       // No telling name (download?id=…, short links): look at what the link returns.
       let bytes: Uint8Array;
@@ -2294,13 +2310,13 @@ function registerIpc() {
       } else if (/^\s*[[{]/.test(head)) {
         // JSON: someone pasted a repository here. The page adds it as one.
         throw new Error('REPO_LINK: That link is a repository, not a single extension.');
-      } else if (/module\.exports|exports\.\w+\s*=/.test(head) || /module\.exports/.test(Buffer.from(bytes).toString('utf8'))) {
+      } else if (/module\.exports/.test(Buffer.from(bytes).toString('utf8')) || scriptFormat(Buffer.from(bytes).toString('utf8'))) {
         kind = 'js';
       } else if (/<html|<!doctype/i.test(head)) {
         throw new Error('That link opens a web page, not an extension file. Use the page’s direct download link (it usually ends in .apk).');
       }
     }
-    if (!kind) throw new Error('Lumina can add an Aniyomi or Mihon .apk, or a Lumina .js extension file');
+    if (!kind) throw new Error('Lumina can add an Aniyomi or Mihon .apk, or a .js extension made for Lumina, Mangayomi, Sora, Miru or Seanime');
     let meta: ExtMeta;
     if (kind === 'apk') {
       // The package name is only known after loading, so install under a temporary id first.
@@ -2329,13 +2345,10 @@ function registerIpc() {
         apk: info.type === 'manga' ? 'Mihon/Tachiyomi' : 'Aniyomi',
       };
     } else {
-      const code = await readText(where);
-      if (!/module\.exports|exports\./.test(code)) throw new Error('That .js file isn’t a Lumina extension (it has no module.exports)');
-      const name = base.replace(/\.js$/i, '');
-      const id = `custom.${name.replace(/[^\w.-]+/g, '-').toLowerCase()}`;
+      const one = await loneScript(base.replace(/\.(js|ts)$/i, ''), where, await readText(where));
+      meta = one.meta;
       await fsp.mkdir(extDir(), { recursive: true });
-      await fsp.writeFile(path.join(extDir(), `${id}.js`), code);
-      meta = { id, name, version: '1.0.0', lang: 'all', type: 'anime', nsfw: false, script: where, repo: 'custom', repoName: 'Added by you' };
+      await fsp.writeFile(path.join(extDir(), `${meta.id}.js`), one.code);
     }
     store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
     saveStore();
@@ -2402,7 +2415,9 @@ function registerIpc() {
   );
 
   ipcMain.handle('net:register', (_e, headers: Record<string, string>) => {
-    const clean = Object.fromEntries(Object.entries(headers ?? {}).map(([k, v]) => [String(k), String(v)]));
+    // Extensions pass on what a browser would send: some of it (Host, Connection…) only the browser itself may set, and
+    // Chromium refuses the whole request. Range belongs to the player.
+    const clean = Object.fromEntries(Object.entries(headers ?? {}).filter(([k]) => k.toLowerCase() === 'cookie' || (!browserSets(k) && k.toLowerCase() !== 'range')).map(([k, v]) => [String(k), String(v)]));
     if (!Object.keys(clean).length) return '0';
     const key = crypto.createHash('sha1').update(JSON.stringify(clean)).digest('hex').slice(0, 12);
     headerSets.set(key, clean);

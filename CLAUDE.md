@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.5 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.6 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -51,6 +51,11 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - `src/lib/netFallback.ts`: GitHub raw files fall back to jsDelivr mirrors on DNS / connection errors (`getWithFallback`, `withMirrors`). Desktop also has DoH in `main.ts` and a public-DNS lookup in `updateDownload.ts`; Android OkHttp uses `FallbackDns.kt` (system DNS, then Cloudflare / Google DoH). Use these for anything new that fetches from GitHub. The next mirror is asked after 4 silent seconds; filter pages, 403 and certificate errors count as unreachable too. GitHub *release* files have no mirror.
 - The Java bridge has its own `FallbackDns.kt` (same as Android's): Java doesn't use Chromium's DNS settings.
 
+## Extensions made for other apps (since 1.0.6)
+- `src/lib/foreign.ts` recognises repositories, modules and lone scripts for Sora/Luna, Mangayomi/AnymeX (JavaScript only), Miru, Seanime and Stremio; `loadRepo` asks it first. Kinds that can never run here (CloudStream, Aidoku, Paperback, all-Dart Mangayomi) get a message that says so instead of "not a repository".
+- `src/extRuntime/` makes them answer like Lumina extensions. It is bundled on its own into `bundle.txt` (`npm run build:runtime`, part of `build` and `dev`; git-ignored) and loaded as text inside the extension sandbox of each platform (`extHost.ts`, `RUNNER` in `android.ts`), never in the app itself.
+- An installed one is its untouched script after a first line `/*lumina-format {…}*/` (`withMark` / `readMark`). `ExtMeta.format` and `info` must travel with it (repositories, sync in `cloudSync.ts`).
+
 ## Extension updates (`src/lib/repos.ts`)
 - Checked at start, hourly, when back online or in front, and 10 minutes after a failure; "Check for updates" on the Extensions page does it by hand.
 - **Extension API**: `Models.kt`, `Source.kt` and `HttpSource.kt` exist twice (`aniyomi-bridge`, `android/apkhost`); keep them the same. They match Mihon's extensions-lib 1.7. When Mihon adds to it, updated extensions fail with the missing class's name. `missingApi` (`ApiCheck.kt`) keeps the working version instead of installing such an update.
@@ -79,6 +84,9 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better. A source counts as down only after two failures in a row (`strike` in `extensions.ts`), and empty answers are reused for 45 s only: one slow or empty answer used to make a source say "not there" for 10 minutes.
 
 ## Playback
+- **Stream kinds**: `playableStreams` (`extensions.ts`) is the one place links pass through: torrents are left out (only torrents: `ONLY_TORRENTS` says so), unknown kinds are looked at, and DASH (`.mpd`) becomes `type: hls, dash: true`. `streamUrl` turns those into HLS playlists (`dash.ts`); use it, not `playableUrl`, for anything that opens a stream. DASH can be watched, not downloaded or cast.
+- Both media proxies recognise a playlist by its first bytes when the server labels it plain text or a download. Request headers only a browser may set (`BROWSER_OWNED`) are dropped: Chromium refuses the whole request otherwise.
+- A source also counts as failing when its lists work but its videos don't (`notePlayback`), except on a slow line. "It works" in `replaceSource.ts` means a hidden player showed a moving picture (`playCheck.ts`).
 - **5-second rule** (watchdog in `Player.tsx`): other mirrors are measured as the buffer runs low; a dead server is left in about a second once another is known to be fast, and at 5 s at the latest. If all are equally slow it is the connection: quality goes down instead, and a stream that still sends pieces gets up to 45 s. A second source is looked for while playing when this one has no spare mirror.
 - **Read-ahead**: desktop in `electron/main.ts`, Android in `SegAhead.java`.
 - **Trailers** (`src/lib/trailers.ts`): AniList's if it's still up, else Kitsu by AniList id, else a YouTube search scored by name, season, length and channel (fan-made trailers are common, so only known publishers count). YouTube refuses quick repeated searches: keep them queued, only from a title's page, with the pause after a refusal.
@@ -96,6 +104,10 @@ Only when the owner says to release. One release covers Windows and Android; a r
 ## Replacing a source that doesn't work
 - `replaceSource.ts` + `ReplaceSource.tsx` ("Find one that works" on a source's error, "Find a replacement" in the Extensions menu): similar sources (same kind, same 18+ mark, language), the same name on another site first, then yours, then the rest of the repositories. One only counts as working once a page loaded or a video played. Trial installs go through `addTrial` / `dropTrial` / `keepTrial`. This is the answer to a site that blocks Lumina, not getting round its check.
 - The replaced source goes into `offHere`, not `disabledExts`: that one syncs, and a site that refuses the PC can work on the phone (nhentai.com does). Ask `isExtOff` whether a source is off.
+
+## Phone layout
+- Preview without a device: `npm run dev`, then `/?mock=android` at 360×780 and 780×360. Set `--safe-area-inset-top` / `-bottom` on `<html>` to imitate the system bars.
+- Use `--sat`, `--sab`, `--sal`, `--sar`, never `env(safe-area-inset-…)` directly: Android reports its bars through Capacitor's variables, and sheets using `env()` lay under the navigation bar.
 
 ## Testing the desktop app
 - Only an unpackaged run reads `LUMINA_USER_DATA`: a packaged build (`release/win-unpacked`) always opens the real profile. `LUMINA_USER_DATA=<folder>` with `npx electron . --remote-debugging-port=<port>` runs a separate copy with its own data next to an installed Lumina. Never test on the real profile: it is logged in to AniList.

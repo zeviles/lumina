@@ -4,7 +4,8 @@ import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capac
 import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
-import { EXT_METHODS, indexCandidates, loadRepo, resolveRemoteRepoUrl } from '../lib/repoParse';
+import { foreignInstall, loneScript, readMark } from '../lib/foreign';
+import { EXT_METHODS, indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { base64Bytes } from '../lib/pbRepo';
 import { checkNotBlockPage, getWithFallback, githubMirrors, isReachError } from '../lib/netFallback';
 import { handleBack } from '../nav';
@@ -189,7 +190,9 @@ addEventListener('message', async (e) => {
     const p = pend[m.id]; delete pend[m.id]; if (!p) return;
     if (m.error) return p.rej(new Error(m.error));
     const noBody = [101, 204, 205, 304].includes(m.status);
-    p.res(new Response(noBody ? null : m.body, { status: m.status < 200 || m.status > 599 ? 200 : m.status, headers: m.headers || {} }));
+    const res = new Response(noBody ? null : m.body, { status: m.status < 200 || m.status > 599 ? 200 : m.status, headers: m.headers || {} });
+    if (m.url) Object.defineProperty(res, 'url', { value: m.url });
+    p.res(res);
     return;
   }
   if (m.t !== 'call') return;
@@ -197,12 +200,18 @@ addEventListener('message', async (e) => {
     let mod = mods[m.key];
     if (!mod) {
       if (!m.code) throw new Error('__NOCODE__');
-      const module = { exports: {} };
-      new Function('module', 'exports', 'fetch', m.code)(module, module.exports, sfetch);
-      mod = mods[m.key] = module.exports;
+      if (m.other) {
+        // Written for another app: its adapter runs it. The adapters are sent once.
+        if (m.runtime) window.LuminaForeign = new Function(m.runtime + ';return LuminaForeign')();
+        mod = mods[m.key] = LuminaForeign.adapt(m.other.format, m.other.info, m.other.code, sfetch);
+      } else {
+        const module = { exports: {} };
+        new Function('module', 'exports', 'fetch', m.code)(module, module.exports, sfetch);
+        mod = mods[m.key] = module.exports;
+      }
     }
     let result;
-    if (m.method === '__settings') result = mod.settings || [];
+    if (m.method === '__settings') result = (typeof mod.settings === 'function' ? await mod.settings() : mod.settings) || [];
     else if (m.method === '__methods') result = Object.keys(ARITY).filter((k) => typeof mod[k] === 'function');
     else {
       if (!(m.method in ARITY) || typeof mod[m.method] !== 'function') throw new Error('Extension does not implement ' + m.method + '()');
@@ -308,7 +317,7 @@ async function extRequest(m: { url: string; method: string; headers?: Record<str
     if (pass) r = await ask(withPass(m.url, m.headers));
     else throw new Error(`${new URL(m.url).hostname}'s Cloudflare check wasn't passed. Try again, and tick the box if it asks.`);
   }
-  return { status: r.status, headers: r.headers, body: text() };
+  return { status: r.status, headers: r.headers, body: text(), url: r.url || m.url };
 }
 
 async function onFrameMessage(e: MessageEvent) {
@@ -318,7 +327,7 @@ async function onFrameMessage(e: MessageEvent) {
     try {
       // Fail a dead or stalled site in seconds instead of hanging the whole call on a slow connection.
       const r = await extRequest(m);
-      post({ t: 'fetchRes', id: m.id, status: r.status, headers: r.headers, body: r.body });
+      post({ t: 'fetchRes', id: m.id, status: r.status, headers: r.headers, body: r.body, url: r.url });
     } catch (err: any) {
       post({ t: 'fetchRes', id: m.id, error: String(err?.message ?? err) });
     }
@@ -338,7 +347,7 @@ function ensureFrame() {
       frame.setAttribute('sandbox', 'allow-scripts');
       frame.style.display = 'none';
       // A reload of the sandbox (Android can do that under memory pressure) forgets every loaded extension.
-      frame.onload = () => (loadedInFrame.clear(), resolve());
+      frame.onload = () => (loadedInFrame.clear(), (runtimeSent = false), resolve());
       frame.srcdoc = RUNNER;
       document.body.appendChild(frame);
       window.addEventListener('message', onFrameMessage);
@@ -351,6 +360,7 @@ function ensureFrame() {
 // only sends the method and its arguments (re-sending a large script on each call made sources slow).
 const codeCache = new Map<string, Promise<string | null>>();
 const loadedInFrame = new Set<string>();
+let runtimeSent = false;
 function extCode(id: string, key: string) {
   let p = codeCache.get(key);
   if (!p) {
@@ -419,7 +429,12 @@ async function callExtensionOnce(id: string, method: string, args: unknown[], ct
   const code = inFrame ? '' : await extCode(id, key);
   if (!inFrame && !code) throw new Error(`${meta.name} is missing its code. Reinstall it.`);
   await ensureFrame();
+  const other = code ? readMark(code) : null;
+  const adapters = other && !runtimeSent ? (await import('../extRuntime/bundle.txt?raw')).default : undefined;
   if (!inFrame) loadedInFrame.add(key);
+  // Asked again here: two sources can start at the same moment.
+  const runtime = runtimeSent ? undefined : adapters;
+  if (runtime) runtimeSent = true;
   const reqId = ++reqSeq;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -433,7 +448,9 @@ async function callExtensionOnce(id: string, method: string, args: unknown[], ct
       t: 'call',
       reqId,
       key,
-      code,
+      code: other ? 'other' : code,
+      other,
+      runtime,
       method,
       args,
       ctx: { ...ctx, settings: getState().extSettings[id] ?? {} },
@@ -539,12 +556,16 @@ export async function installAndroidBridge() {
           const m = withApkInfo(meta, info);
           return setInstalled({ ...getState().installed, [m.id]: { ...m, installedAt: Date.now() } });
         }
-        const code = await httpText(meta.script);
         const want = meta.sha256?.toLowerCase();
         // Line-ending conversion (\r\n ↔ \n) by a checkout or host is the only difference accepted.
-        if (want && (await sha256Hex(code)) !== want && (await sha256Hex(code.replace(/\r\n/g, '\n'))) !== want) {
-          throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
-        }
+        const check = async (code: string) => {
+          if (want && (await sha256Hex(code)) !== want && (await sha256Hex(code.replace(/\r\n/g, '\n'))) !== want) {
+            throw new Error('the download does not match the checksum in the repository (the file may have been tampered with)');
+          }
+        };
+        let code: string;
+        if (meta.format) ({ meta, code } = await foreignInstall(meta, httpText, check));
+        else await check((code = await httpText(meta.script)));
         await Preferences.set({ key: `extcode:${meta.id}`, value: code });
         forgetExtCode(meta.id);
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
@@ -564,16 +585,22 @@ export async function installAndroidBridge() {
       },
       // Android: a direct link to an Aniyomi / Mihon .apk or a Lumina .js extension.
       addFrom: async (source) => {
-        const url = source.trim();
+        // A link copied from a code host's file page (GitHub blob, Gitea src…) → the file itself.
+        const url = rawFileUrl(source.trim());
         if (!/^https?:\/\//i.test(url)) throw new Error('Enter a full https:// link to an .apk or .js extension');
-        if (!/\.js(\?.*)?$/i.test(new URL(url).pathname + new URL(url).search)) {
+        const file = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? '');
+        // No telling name (download?id=…, short links): a script says what it is when it's read.
+        const named = /\.(apk|js|ts)$/i.exec(file)?.[1].toLowerCase();
+        const script = named === 'apk' ? null : await httpText(url).catch((e) => { if (named) throw e; return null; });
+        if (!named && script && /^\s*[[{]/.test(script)) throw new Error('REPO_LINK: That link is a repository, not a single extension.');
+        if (named === 'apk' || (!named && (script == null || script.startsWith('PK')))) {
           // An APK (or a link without a telling name): the package name is only known once it's loaded.
           const tmpId = `custom-${Math.random().toString(36).slice(2, 10)}`;
           let info: any;
           try {
             info = await apkOp({ op: 'install', id: tmpId, url });
           } catch (e: any) {
-            throw new Error(/valid APK|not an Aniyomi/i.test(String(e?.message)) ? 'That link isn’t an Aniyomi or Mihon extension (.apk) or a Lumina .js file' : e.message);
+            throw new Error(/valid APK|not an Aniyomi/i.test(String(e?.message)) ? 'That link isn’t an extension Lumina can run: an Aniyomi or Mihon .apk, or a .js made for Lumina, Mangayomi, Sora, Miru or Seanime' : e.message);
           }
           const id = String(info.pkg);
           if (!/^[\w.-]+$/.test(id)) throw new Error('Unexpected package name in the APK');
@@ -596,11 +623,10 @@ export async function installAndroidBridge() {
           const installed = await setInstalled({ ...getState().installed, [id]: { ...meta, installedAt: Date.now() } });
           return { installed, meta };
         }
-        const file = decodeURIComponent(new URL(url).pathname.split('/').pop() ?? 'extension.js').replace(/\.js$/i, '');
-        const id = `custom.${file.replace(/[^\w.-]+/g, '-').toLowerCase()}`;
-        const meta: ExtMeta = { id, name: file, version: '1.0.0', lang: 'all', type: 'anime', nsfw: false, script: url, repo: 'custom', repoName: 'Added by you' };
-        const code = await httpText(url);
+        const { meta, code } = await loneScript(file.replace(/\.(js|ts)$/i, '') || 'extension', url, script!);
+        const { id } = meta;
         await Preferences.set({ key: `extcode:${id}`, value: code });
+        forgetExtCode(id);
         const installed = await setInstalled({ ...getState().installed, [id]: { ...meta, installedAt: Date.now() } });
         return { installed, meta };
       },
