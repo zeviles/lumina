@@ -255,6 +255,8 @@ export interface SourceMapping {
   extId: string;
   itemId: string;
   title: string;
+  /** You picked it by hand: never replaced or let go by Lumina itself. */
+  by?: 'you';
 }
 
 export interface WatchPos {

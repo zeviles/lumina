@@ -403,6 +403,21 @@ export function fitOf(m: Named, title: string, rivals: Named[] | null, year?: nu
   return Math.max(0, s);
 }
 
+/**
+ * The entry of the series a title names when it isn't this one: "Attack on Titan Season 2" under The Final Chapters.
+ * Only when it clearly does; a title that merely fits badly (a nickname, another language) says nothing.
+ */
+export function otherEntry(m: Named, title: string, rivals: Named[] | null): Named | null {
+  if (!rivals?.length || fitOf(m, title, rivals) >= 0.85) return null;
+  let best: Named | null = null;
+  let top = 0.9;
+  for (const r of rivals) {
+    const s = fitOf(r, title, [m, ...rivals.filter((x) => x !== r)]);
+    if (s >= top) [best, top] = [r, s + 1e-6];
+  }
+  return best;
+}
+
 // ───────────── What to type into a source's search ─────────────
 const tidy = (t: string) => t.replace(/[‘’´`]/g, "'").replace(/[“”"]/g, '').replace(/×/g, 'x').replace(/[:!?~〜★☆♥♡]/g, ' ').replace(/\s+/g, ' ').trim();
 const latin = (t: string) => /[a-z]/i.test(t) && !/[\u0400-\u{10ffff}]/u.test(t.replace(/[\u2010-\u2030★☆♥♡×]/g, ''));

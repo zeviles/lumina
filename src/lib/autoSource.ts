@@ -4,6 +4,7 @@ import type { Media } from './anilist';
 import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { slowLine } from './images';
+import { checkLinks } from './savedLinks';
 import { findSeasonSlice, fitToPart, holds } from './sourceFinder';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
@@ -87,7 +88,8 @@ async function verify(streams: ExtStream[], audio: Audio): Promise<{ streams: Ex
 /** This episode on one source, checked. `unlabelled` gets a version that doesn't say its audio (Dub only). */
 export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio: Audio, unlabelled?: (f: FoundSource) => void): Promise<FoundSource | null> {
   const seen = new Set<string>();
-  const attempt = async (itemId: string, title: string): Promise<FoundSource | null> => {
+  /** `sure`: you picked this entry yourself, so its length isn't held against it. */
+  const attempt = async (itemId: string, title: string, sure = false): Promise<FoundSource | null> => {
     if (seen.has(itemId)) return null;
     seen.add(itemId);
     // An entry that holds more than this title (both halves of a season) is cut down to it first: its episode 1 may be
@@ -95,9 +97,9 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
     const cut = await fitToPart(media, ext.id, itemId, audio).catch(() => null);
     if (cut) seen.add((itemId = cut));
     const episodes = await sourceEpisodes(ext.id, itemId, audio).catch(() => [] as ExtEpisode[]);
-    if (!(await holds(media, ext.id, itemId, episodes, audio))) return null;
+    if (!sure && !(await holds(media, ext.id, itemId, episodes, audio))) return null;
     // Same name, no year: the number of episodes tells a remake from the original (148 against 62).
-    if (media.episodes && media.status === 'FINISHED' && fitsWithoutYear(media, title)) {
+    if (!sure && media.episodes && media.status === 'FINISHED' && fitsWithoutYear(media, title)) {
       const n = new Set(episodes.map((e) => Math.floor(e.number))).size;
       if (n > media.episodes * 1.15 + 1 || n < media.episodes * 0.6) return null;
     }
@@ -128,13 +130,16 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
     return null;
   };
   const saved = findMapping(getState().mappings, media.id, ext.id, audio, 'anime');
-  const viaSaved = saved ? await attempt(saved.itemId, saved.title) : null;
+  const viaSaved = saved ? await attempt(saved.itemId, saved.title, saved.by === 'you') : null;
   if (viaSaved) return viaSaved;
   // A season the source keeps inside an earlier entry is looked for while a slow search is still going.
+  let sliced = () => {};
   let slicing: ReturnType<typeof findSeasonSlice> | undefined;
-  const slice = () => (slicing ??= findSeasonSlice(media, [ext]).catch(() => null));
+  const slice = () => (slicing ??= findSeasonSlice(media, [ext]).then((r) => (r && sliced(), r), () => null));
   const early = setTimeout(slice, 1200);
-  const cands = await candidatesOn(ext.id, media, audio).finally(() => clearTimeout(early));
+  // Once it has been found there, the search under its own name gets a moment more, not until every name was tried.
+  const enough = new Promise<ExtSearchItem[]>((ok) => (sliced = () => setTimeout(() => ok([]), 2500)));
+  const cands = await Promise.race([candidatesOn(ext.id, media, audio), enough]).finally(() => clearTimeout(early));
   for (const c of cands) {
     const r = await attempt(c.id, c.title);
     if (r) return r;
@@ -191,6 +196,7 @@ const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<nu
  */
 export const findBestSource = (...a: Parameters<typeof askSources>): Promise<SourceSearch> => withoutChecks(() => askSources(...a));
 async function askSources(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
+  await limit(checkLinks(media.id, media), 4000);
   let spare: FoundSource | null = null;
   const alive = opt.alive ?? (() => true);
   const wave = (list: ExtMeta[], perSource: number) =>
@@ -267,7 +273,7 @@ export function linkSource(mediaId: number, f: Pick<FoundSource, 'extId' | 'item
   const s = getState();
   const key = mappingKey(mediaId, f.extId, audio, 'anime');
   const cur = s.mappings[key];
-  if (cur?.itemId !== f.itemId) setState('mappings', { ...s.mappings, [key]: { extId: f.extId, itemId: f.itemId, title: f.title } });
+  if (cur?.itemId !== f.itemId && cur?.by !== 'you') setState('mappings', { ...s.mappings, [key]: { extId: f.extId, itemId: f.itemId, title: f.title } });
   if (prefer && s.preferredSource[mediaId] !== f.extId) setState('preferredSource', { ...getState().preferredSource, [mediaId]: f.extId });
 }
 

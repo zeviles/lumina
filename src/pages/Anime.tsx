@@ -23,13 +23,14 @@ import {
 import { NEEDS_CHECK, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { toast } from '../lib/toast';
-import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, rightEntry, type RepoFind } from '../lib/sourceFinder';
 import { useActiveArt } from '../lib/backdrop';
+import { checkLinks, doubtful, dropLink } from '../lib/savedLinks';
 import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '../state';
-import type { ExtSearchItem } from '../types';
+import type { ExtEpisode, ExtSearchItem } from '../types';
 import { AnimeCard } from '../components/AnimeCard';
 import { TrailerPlayer } from '../components/TrailerPlayer';
 import { dropTrailer, useTrailers } from '../lib/trailers';
@@ -700,15 +701,34 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
 
   // Sub and Dub can be different titles on a source: each audio has its own link (see findMapping).
   const audio = useAppState((s) => s.settings.audio);
-  const mapping = extId ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
+  // A saved link is only used once it's clear that it isn't another season's (savedLinks.ts): at once when the series is
+  // known, else after a short wait; a wrong one found later is still let go.
+  const [cleared, setCleared] = useState(0);
+  const [autoRound, setAutoRound] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    let late = false;
+    const go = () => alive && setCleared(media.id);
+    const giveUp = () => ((late = true), go());
+    let timer = setTimeout(() => (doubtful(media) ? (timer = setTimeout(giveUp, 10_000)) : giveUp()), 2500);
+    void checkLinks(media.id, media).then((dropped) => {
+      if (alive && late && dropped) setAutoRound((n) => n + 1);
+      go();
+    }, go);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
+  }, [media]);
+  const mapping = extId && cleared === media.id ? findMapping(mappings, media.id, extId, audio, kind === 'manga' ? 'manga' : 'anime') : undefined;
   const [matcher, setMatcher] = useState(false);
   // Auto: every source is asked for the episode you're at, its video is checked, and the best one is used.
   const manual = useAppState((s) => !!s.manualSource[media.id]);
   const [auto, setAuto] = useState<{ state: 'checking' | 'done' | 'none'; extId?: string; quality?: number } | null>(null);
-  const [autoRound, setAutoRound] = useState(0);
   const progressRef = useRef(progress);
   progressRef.current = progress;
   useEffect(() => {
+    if (cleared !== media.id) return;
     if (kind !== 'anime' || manual || media.status === 'NOT_YET_RELEASED') return setAuto(null);
     const last = lastPick(media.id, audio);
     if (last) {
@@ -733,8 +753,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     return () => {
       alive = false;
     };
-  }, [kind, manual, media.id, audio, autoRound]);
-  // A link whose entry turns out empty (the source dropped it, or it was a bad match) is let go and looked
+  }, [kind, manual, media.id, audio, autoRound, cleared]);
+  // A link whose entry turns out empty (the source dropped it) or of another length (it was a bad match) is let go and looked
   // for again, once per visit, so the page doesn't stay on an empty list. Not for titles that haven't started.
   const recheck = useRef(new Set<string>());
   useEffect(() => {
@@ -746,8 +766,13 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     let alive = true;
     const linked = mapping;
     void (k === 'manga' ? sourceChapters(extId, linked.itemId) : sourceEpisodes(extId, linked.itemId, audio)).then(
-      (list) => {
-        if (!alive || list?.length) return;
+      async (list) => {
+        if (!alive) return;
+        if (list?.length) {
+          if (k === 'manga' || linked.by === 'you' || (await rightEntry(media, linked, list as ExtEpisode[], extId, audio)) || !alive) return;
+          if (dropLink(media.id, linked)) setAutoRound((n) => n + 1);
+          return;
+        }
         const all = { ...getState().mappings };
         let changed = false;
         for (const key of [mappingKey(media.id, extId, 'sub', k), mappingKey(media.id, extId, 'dub', k)]) {
@@ -819,9 +844,9 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   const [suggest, setSuggest] = useState<ExtSearchItem[]>([]);
 
   const saveMapping = useCallback(
-    (item: ExtSearchItem) => {
+    (item: ExtSearchItem, by?: 'you') => {
       const s = getState();
-      setState('mappings', { ...s.mappings, [mappingKey(media.id, extId, s.settings.audio, kind === 'manga' ? 'manga' : 'anime')]: { extId, itemId: item.id, title: item.title } });
+      setState('mappings', { ...s.mappings, [mappingKey(media.id, extId, s.settings.audio, kind === 'manga' ? 'manga' : 'anime')]: { extId, itemId: item.id, title: item.title, ...(by && { by }) } });
       setState('preferredSource', { ...s.preferredSource, [media.id]: extId });
       setMatcher(false);
     },
@@ -830,7 +855,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
 
   // Find this title on the chosen source automatically.
   useEffect(() => {
-    if (!extId || mapping) return;
+    if (!extId || mapping || cleared !== media.id) return;
     let alive = true;
     setAutoState('searching');
     setAutoError('');
@@ -858,7 +883,10 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
               const fits = f && (kind !== 'manga' || !cur || langRank(f.ext, st1.settings.mangaLang, media.countryOfOrigin) <= langRank(cur, st1.settings.mangaLang, media.countryOfOrigin));
               return fits ? slow : new Promise<never>(() => {});
             });
-      const got = await Promise.race([own, quicker]);
+      // Cut out of another entry here already: its own name gets a little longer, not until every name was tried.
+      const cutOut = Symbol('cut');
+      const enough = sliceHere.then((s) => new Promise<typeof cutOut>((ok) => s && setTimeout(() => ok(cutOut), 2500)));
+      const got = await Promise.race([own, quicker, enough]);
       if (!alive) return;
       if (typeof got !== 'symbol') {
         lastError = got.error;
@@ -874,7 +902,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       // Not under its own name on this source: a season or part that this source lists inside an earlier entry
       // (one "Season 3" holding Part 1 and Part 2, or every season numbered on) is cut out of it. Your chosen
       // source first, also when you switch to it yourself, before anything else is tried.
-      if (typeof got !== 'symbol') {
+      if (got !== slow) {
         const slice = await sliceHere;
         if (!alive) return;
         if (slice) {
@@ -943,7 +971,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     return () => {
       alive = false;
     };
-  }, [extId, mapping, media, saveMapping, autoRetry]);
+  }, [extId, mapping, media, saveMapping, autoRetry, cleared]);
 
   if (!sources.length) {
     return (
@@ -1032,7 +1060,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           <>
             <span className="muted">Matched:</span> <b>{mapping.title}</b>
           </>
-        ) : autoState === 'searching' ? (
+        ) : autoState === 'searching' || autoState === 'idle' ? (
           <span className="muted">Searching {installed[extId]?.name}…</span>
         ) : autoState === 'elsewhere' ? (
           <span className="muted">Not on {installed[extId]?.name}: looking on your other sources…</span>
@@ -1078,7 +1106,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       {!mapping && autoState === 'failed' && suggest.length > 0 && (
         <div className="match-suggest">
           {suggest.map((r) => (
-            <button key={r.id} className="match-item glass" onClick={() => saveMapping(r)} title="Use this one">
+            <button key={r.id} className="match-item glass" onClick={() => saveMapping(r, 'you')} title="Use this one">
               {r.cover ? <img src={r.cover} alt="" referrerPolicy="no-referrer" /> : <div className="match-ph" />}
               <span>
                 {r.title}
@@ -1121,7 +1149,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           extName={installed[extId]?.name ?? extId}
           initial={media.title.english || media.title.romaji || ''}
           alts={searchQueries(media)}
-          onPick={saveMapping}
+          onPick={(r) => saveMapping(r, 'you')}
           onClose={() => setMatcher(false)}
         />
       )}

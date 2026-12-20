@@ -964,7 +964,7 @@ export function mappingKey(mediaId: number | string, extId: string, audio: Audio
   return kind === 'anime' && audio === 'dub' ? `${mediaId}:${extId}:dub` : `${mediaId}:${extId}`;
 }
 export function findMapping(
-  mappings: Record<string, { extId: string; itemId: string; title: string }>,
+  mappings: Record<string, { extId: string; itemId: string; title: string; by?: 'you' }>,
   mediaId: number | string,
   extId: string,
   audio: Audio = getState().settings.audio,

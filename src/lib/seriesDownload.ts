@@ -7,6 +7,7 @@ import { fetchMedia } from './anilist';
 import { findBestSource, isManualSource, linkSource } from './autoSource';
 import { downloadChapter, downloadEpisode, downloadsLoaded, findDownload, getDownloadTasks, isActive, isFailed, isPaused, onDownloadsChanged, onUnmeteredNetwork } from './downloads';
 import { findMapping, langRank, mappingKey, sourceChapters, sourceEpisodes, usableExtensions } from './extensions';
+import { checkLinks } from './savedLinks';
 import { findOnInstalled } from './sourceFinder';
 import { formatBytes } from './util';
 import { toast } from './toast';
@@ -74,6 +75,7 @@ export function knownSource(mediaId: number, kind: MediaKind, audio?: Audio): { 
 async function findSource(j: SeriesJob): Promise<Pick<SeriesJob, 'extId' | 'itemId' | 'units'>> {
   const listOf = (extId: string, itemId: string) => (j.kind === 'manga' ? sourceChapters(extId, itemId) : sourceEpisodes(extId, itemId, j.audio));
   const slim = (l: Awaited<ReturnType<typeof listOf>>) => l.map((u) => ({ id: u.id, number: u.number, title: u.title, ...('audio' in u && u.audio ? { audio: u.audio } : {}) }));
+  if (!j.extId) await limit(checkLinks(j.mediaId), 6000, '').catch(() => false);
   const known = j.extId && j.itemId ? { extId: j.extId, itemId: j.itemId } : knownSource(j.mediaId, j.kind, j.audio);
   if (known) {
     const list = await listOf(known.extId, known.itemId).catch(() => []);

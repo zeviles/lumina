@@ -3,7 +3,8 @@
 import { fetchMedia, type Media } from './anilist';
 import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
 import { cutFor, startsLater, wrongLength } from './episodeFit';
-import { seasonsOf } from './seasons';
+import { namesAnother } from './savedLinks';
+import { peekNodes, seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem } from '../types';
@@ -59,6 +60,14 @@ export async function holds(media: Media, extId: string, itemId: string, eps: Ex
   return !startsLater(seasons, seasons.findIndex((x) => x.id === media.id), nums);
 }
 
+/** Whether a saved link still makes sense now that its episodes are known. */
+export async function rightEntry(media: Media, link: { itemId: string; title: string }, eps: ExtEpisode[], extId: string, audio: Audio): Promise<boolean> {
+  if (!(await holds(media, extId, link.itemId, eps, audio))) return false;
+  if (isSliced(link.itemId) || joinedIds(link.itemId).length || media.status !== 'FINISHED' || !media.episodes) return true;
+  // Named like another part of the same season: right only with this part's number of episodes.
+  return !namesAnother(media.id, link.title, media) || new Set(eps.map((e) => Math.floor(e.number))).size === media.episodes || !!(await fitToPart(media, extId, link.itemId, audio).catch(() => null));
+}
+
 /**
  * The entry that is this title. Of a finished series the episodes are counted too: a live-action film of the same
  * name fits by title, but has one where 25 belong.
@@ -112,8 +121,27 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
   const bases: number[] = [];
   for (let j = at - 1; j >= 0 && bases.length < SLICE_BASES - 1; j--) bases.push(j);
   if (!bases.includes(0)) bases.push(0);
+  // Parts of the same season ("The Final Season Part 3" holding both last specials) turn up when this title itself is
+  // searched, so they are picked from those results. Asking for every earlier season by name as well took a slow source
+  // 50 s, longer than it is given.
+  const nodes = peekNodes(media.id);
+  const part = (j: number) => !!seasons[at].part && !!seasons[j].part && seasons[j].group === seasons[at].group;
+  const near = bases.filter(part);
+  const fits = (pool: ExtSearchItem[], j: number) => {
+    const m = nodes.find((n) => n.id === seasons[j].id) as unknown as Media | undefined;
+    return (m && rankMatches(pool, m, audio).find((x) => x.fit >= 0.85)?.item) ?? null;
+  };
+  const pools = new Map<string, Promise<ExtSearchItem[]>>();
+  const poolOf = (id: string) => {
+    let p = pools.get(id);
+    if (!p) pools.set(id, (p = searchFor(id, media, { audio, good: (l) => (near.some((j) => fits(l, j)) ? 'now' : undefined) }).then((r) => r.pool, () => [])));
+    return p;
+  };
+  const wait = (ms: number) => new Promise<null>((ok) => setTimeout(() => ok(null), ms));
+  let nearDone: Promise<unknown> = Promise.resolve();
   // Every base is looked for at once (one wait instead of one per season); the nearest that works wins.
-  const tries = bases.map(async (j) => {
+  const lookFor = async (j: number) => {
+    if (!part(j)) await Promise.race([nearDone, wait(6000)]);
     // Episodes from the base entry up to this one. An unknown count means the numbering can't be worked out.
     let before = 0;
     for (const x of seasons.slice(j, at)) {
@@ -128,13 +156,16 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
         const saved = findMapping(getState().mappings, seasons[j].id, o.id, audio, 'anime');
         let hit: ExtSearchItem | null = null;
         let start = before;
-        if (saved && !joinedIds(saved.itemId).length) {
+        if (saved && !joinedIds(saved.itemId).length && (saved.by === 'you' || isSliced(saved.itemId) || !namesAnother(seasons[j].id, saved.title))) {
           hit = { id: baseItemId(saved.itemId), title: saved.title } as ExtSearchItem;
           start += (sliceRange(saved.itemId)?.[0] ?? 1) - 1;
         } else {
-          base ??= fetchMedia(seasons[j].id).catch(() => null);
-          const m = await base;
-          hit = m ? await matchOn(o.id, m) : null;
+          if (part(j)) hit = await Promise.race([poolOf(o.id).then((l) => fits(l, j)), wait(8000)]);
+          if (!hit) {
+            base ??= fetchMedia(seasons[j].id).catch(() => null);
+            const m = await base;
+            hit = m ? await matchOn(o.id, m) : null;
+          }
         }
         if (!hit) return null;
         const eps = await sourceEpisodes(o.id, hit.id, audio).catch(() => [] as ExtEpisode[]);
@@ -151,7 +182,10 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
       }),
       6,
     );
-  });
+  };
+  const nearTries = near.map(lookFor);
+  if (near.length) nearDone = firstHit(nearTries.map((t) => () => t), near.length).then((r) => (r ? new Promise(() => {}) : null));
+  const tries = bases.map((j) => (part(j) ? nearTries[near.indexOf(j)] : lookFor(j)));
   for (const t of tries) {
     const hit = await t.catch(() => null);
     if (hit) return hit;

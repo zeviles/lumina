@@ -565,7 +565,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
           onClose={() => setLinking(false)}
           onPick={(m) => {
             const s = getState();
-            setState('mappings', { ...s.mappings, [`${m.id}:${extId}`]: { extId, itemId, title: details.title } });
+            setState('mappings', { ...s.mappings, [`${m.id}:${extId}`]: { extId, itemId, title: details.title, by: 'you' } });
             setState('preferredSource', { ...s.preferredSource, [m.id]: extId });
             if (inLib) {
               removeFromLibrary(key);

@@ -1,5 +1,6 @@
 import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { sweepLinks } from './lib/savedLinks';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
 import { SiteBrowser } from './components/SiteBrowser';
@@ -167,6 +168,7 @@ function useBackgroundJobs() {
     const stopOffline = startOfflineProgress();
     // Extensions tried out while looking for a title, left over if the app closed mid-search.
     cleanupTrials();
+    sweepLinks();
     const syncTimer = setInterval(flush, 5 * 60_000);
     // Keep extensions current (anime and manga, from every repository): now, every hour while the app is open,
     // and when you come back to it after an hour or more.
