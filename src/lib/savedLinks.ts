@@ -6,7 +6,7 @@ import { forgetPick, lastPick } from './autoSource';
 import { isSliced, joinedIds } from './extensions';
 import { knownAbout } from './otherNames';
 import { peekNodes, peekStory, storyOf } from './seasons';
-import { fitOf, otherEntry } from './titleMatch';
+import { fitOf, numberClash, otherEntry } from './titleMatch';
 import { getState, setState, type SourceMapping } from '../state';
 
 /** The same entry of the same source, whole: cut-outs and joined parts are left out. */
@@ -21,7 +21,8 @@ export function namesAnother(id: number, title: string, media?: Media): false | 
   if (!m) return false;
   const { names, rivals } = knownAbout(m);
   const other = otherEntry(names, title, rivals) as { id?: number } | null;
-  if (!other) return false;
+  // The series isn't loaded yet (AniList slow or out of reach): a plainly different season number of this show will do.
+  if (!other) return !peekNodes(id).length && numberClash(names, title) ? 'other' : false;
   const seasons = peekStory(id)?.seasons ?? [];
   const group = (x?: number) => seasons.find((s) => s.id === x)?.group;
   return group(id) && group(id) === group(other.id) ? 'sameSeason' : 'other';
@@ -59,9 +60,13 @@ export const sweepLinks = () => void sweep();
 /** A link whose title doesn't look like this one: not shown before the series is known and it has been checked. */
 export const doubtful = (media: Media) => Object.entries(getState().mappings).some(([k, m]) => k.startsWith(`${media.id}:`) && m.by !== 'you' && plain(m) && fitOf(knownAbout(media).names, m.title, null) < 0.85);
 
+/** At once, with what is known: before anything is shown. */
+export const checkNow = (id: number, media?: Media) => sweep(id, media);
+
 /** Before a title's links are used. Waits for the series if it isn't known yet. True when a wrong one was let go. */
 export async function checkLinks(id: number, media?: Media): Promise<boolean> {
   if (!(id > 0) || !Object.entries(getState().mappings).some(([k, m]) => k.startsWith(`${id}:`) && m.by !== 'you' && plain(m))) return false;
-  if (!peekNodes(id).length) await storyOf(id).catch(() => null);
+  sweep(id, media);
+  if (!peekNodes(id).length) await Promise.race([storyOf(id).catch(() => null), new Promise((ok) => setTimeout(ok, 20_000))]);
   return sweep(id, media);
 }

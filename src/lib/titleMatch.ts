@@ -418,6 +418,20 @@ export function otherEntry(m: Named, title: string, rivals: Named[] | null): Nam
   return best;
 }
 
+/**
+ * Without the rest of the series: a title of the same show with a season, part or ending half that none of this one's
+ * names has ("Attack on Titan Season 2" under The Final Chapters Special 2). A title without numbers says nothing.
+ */
+export function numberClash(m: Named, title: string): boolean {
+  const t = parseTitle(title);
+  if (!(t.season > 1 || t.part > 1 || t.half > 1) || fitOf(m, title, null) > 0) return false;
+  const names = namesOf(m);
+  const own = names.map(parseTitle);
+  if (own.some((p) => (t.season > 1 && p.season === t.season) || (t.part > 1 && p.part === t.part) || (t.half > 1 && p.half === t.half))) return false;
+  const show = parseTitle(showName(title)).joined;
+  return show.length >= 4 && names.some((n) => parseTitle(showName(n)).joined === show || parseTitle(mainTitle(n)).joined === show);
+}
+
 // ───────────── What to type into a source's search ─────────────
 const tidy = (t: string) => t.replace(/[‘’´`]/g, "'").replace(/[“”"]/g, '').replace(/×/g, 'x').replace(/[:!?~〜★☆♥♡]/g, ' ').replace(/\s+/g, ' ').trim();
 const latin = (t: string) => /[a-z]/i.test(t) && !/[\u0400-\u{10ffff}]/u.test(t.replace(/[\u2010-\u2030★☆♥♡×]/g, ''));

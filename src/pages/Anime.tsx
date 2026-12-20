@@ -25,7 +25,7 @@ import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary,
 import { toast } from '../lib/toast';
 import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, rightEntry, type RepoFind } from '../lib/sourceFinder';
 import { useActiveArt } from '../lib/backdrop';
-import { checkLinks, doubtful, dropLink } from '../lib/savedLinks';
+import { checkLinks, checkNow, doubtful, dropLink } from '../lib/savedLinks';
 import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
@@ -708,6 +708,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   useEffect(() => {
     let alive = true;
     let late = false;
+    checkNow(media.id, media);
     const go = () => alive && setCleared(media.id);
     const giveUp = () => ((late = true), go());
     let timer = setTimeout(() => (doubtful(media) ? (timer = setTimeout(giveUp, 10_000)) : giveUp()), 2500);
@@ -754,6 +755,16 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       alive = false;
     };
   }, [kind, manual, media.id, audio, autoRound, cleared]);
+  // Found here only after Auto gave up (a slow source took longer than Auto waits): Auto asks once more, now that the
+  // link is known and quick to use.
+  const lateTry = useRef('');
+  useEffect(() => {
+    if (auto?.state !== 'none' || !mapping || manual) return;
+    const key = `${media.id}:${audio}:${mapping.itemId}`;
+    if (lateTry.current === key) return;
+    lateTry.current = key;
+    setAutoRound((n) => n + 1);
+  }, [auto?.state, mapping, manual, media.id, audio]);
   // A link whose entry turns out empty (the source dropped it) or of another length (it was a bad match) is let go and looked
   // for again, once per visit, so the page doesn't stay on an empty list. Not for titles that haven't started.
   const recheck = useRef(new Set<string>());
