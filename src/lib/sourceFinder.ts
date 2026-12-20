@@ -1,7 +1,8 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { cutFor, startsLater, wrongLength } from './episodeFit';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
@@ -43,7 +44,32 @@ export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, lat
 export async function matchOn(extId: string, media: Media, quick = false): Promise<ExtSearchItem | null> {
   const audio = getState().settings.audio;
   const { pool } = await searchFor(extId, media, quick ? { audio, first: 3, second: 2 } : { audio });
-  return autoMatch(pool, media, audio) ?? null;
+  return bestEntry(extId, pool, media, audio);
+}
+
+/** The seasons, for something that is waited for before playing: a slow AniList mustn't hold that up. */
+const seasonsSoon = (id: number) => Promise.race([seasonsOf(id).catch(() => []), new Promise<Awaited<ReturnType<typeof seasonsOf>>>((ok) => setTimeout(() => ok([]), 6000))]);
+
+/** Whether an entry with these episodes can be this title (an empty list says nothing). */
+export async function holds(media: Media, extId: string, itemId: string, eps: ExtEpisode[], audio: Audio): Promise<boolean> {
+  const nums = eps.map((e) => e.number);
+  if (wrongLength(media, nums)) return isSliced(itemId) || !!(await fitToPart(media, extId, itemId, audio).catch(() => null));
+  if (media.type === 'MANGA' || isSliced(itemId) || !nums.some((n) => n > 0) || nums.some((n) => n > 0 && n < 2)) return true;
+  const seasons = await seasonsSoon(media.id);
+  return !startsLater(seasons, seasons.findIndex((x) => x.id === media.id), nums);
+}
+
+/**
+ * The entry that is this title. Of a finished series the episodes are counted too: a live-action film of the same
+ * name fits by title, but has one where 25 belong.
+ */
+export async function bestEntry(extId: string, pool: ExtSearchItem[], media: Media, audio: Audio): Promise<ExtSearchItem | null> {
+  if (media.type === 'MANGA' || media.status !== 'FINISHED' || !media.episodes) return autoMatch(pool, media, audio) ?? null;
+  for (const { item } of rankMatches(pool, media, audio).filter((x) => x.fit >= 0.85).slice(0, 3)) {
+    const eps = await sourceEpisodes(extId, item.id, audio).catch(() => [] as ExtEpisode[]);
+    if (await holds(media, extId, item.id, eps, audio)) return item;
+  }
+  return null;
 }
 
 /** Whether a source's entry really has episodes (anime) or chapters (manga): a title alone isn't enough. */
@@ -112,9 +138,15 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
         }
         if (!hit) return null;
         const eps = await sourceEpisodes(o.id, hit.id, audio).catch(() => [] as ExtEpisode[]);
-        const top = Math.max(0, ...eps.map((e) => e.number));
-        // The entry must carry on past the episodes before this one.
-        if (top < start + 1) return null;
+        const nums = eps.map((e) => e.number).filter((n) => n > 0);
+        if (!nums.length) return null;
+        // An entry numbered on from season 1 (its first episode is 60) starts counting there.
+        const low = Math.min(...nums);
+        if (low > 1 && start === before && low - 1 === seasons.slice(0, j).reduce((n, x) => n + (x.episodes || NaN), 0)) start += low - 1;
+        // It must carry on past the episodes before this one, with this one in it: a single extra episode at the
+        // end of season 1 isn't season 2.
+        const mine = nums.filter((n) => n >= start + 1 && (!own || n < start + own + 1)).length;
+        if (!mine || (own && media.status === 'FINISHED' && mine < own * 0.6)) return null;
         return { ext: o, hit, itemId: sliceItemId(hit.id, start + 1, own ? start + own : 99999) };
       }),
       6,
@@ -134,33 +166,18 @@ export async function findSeasonSlice(media: Media, sources: ExtMeta[]): Promise
  * AniList progress lines up. Returns the item id to use instead, or null when the link already fits.
  */
 export async function fitToPart(media: Media, extId: string, itemId: string, audio: Audio): Promise<string | null> {
-  if (media.type === 'MANGA' || isSliced(itemId) || joinedIds(itemId).length) return null;
-  const seasons = await seasonsOf(media.id).catch(() => []);
+  if (media.type === 'MANGA' || joinedIds(itemId).length) return null;
+  if (isSliced(itemId)) {
+    // Cut already. Only a cut that holds nothing (older versions miscounted entries that start at 60) is made again.
+    if ((await sourceEpisodes(extId, itemId, audio).catch(() => [null])).length) return null;
+    itemId = baseItemId(itemId);
+  }
+  const seasons = await seasonsSoon(media.id);
   const at = seasons.findIndex((x) => x.id === media.id);
-  const me = seasons[at];
-  if (!me?.part) return null;
-  // The other parts of this season, before and after it.
-  let offset = 0;
-  for (let j = at - 1; j >= 0 && seasons[j].group === me.group && seasons[j].part; j--) {
-    if (!seasons[j].episodes) return null; // can't tell where this part starts
-    offset += seasons[j].episodes!;
-  }
-  const isLast = !(seasons[at + 1]?.group === me.group && seasons[at + 1]?.part);
-  const own = media.episodes ?? me.episodes ?? 0;
-  if (!own && !isLast) return null;
+  if (at < 0) return null;
   const eps = await sourceEpisodes(extId, itemId, audio).catch(() => [] as ExtEpisode[]);
-  const nums = eps.map((e) => e.number).filter((n) => n > 0);
-  if (!nums.length) return null;
-  const top = Math.max(...nums);
-  const low = Math.min(...nums);
-  if (offset === 0) {
-    // Part 1 linked to an entry that runs on into the later parts.
-    return !isLast && top > own ? sliceItemId(itemId, 1, own) : null;
-  }
-  // A later part linked to the whole season (numbered from 1), or to its own entry numbered on (13–22).
-  if (top < offset + 1 || !(low <= 1 || Math.abs(low - (offset + 1)) < 0.01)) return null;
-  if (low <= 1 && own && top <= own) return null; // it's this part alone, already numbered from 1
-  return sliceItemId(itemId, offset + 1, own ? offset + own : 99999);
+  const cut = cutFor(seasons, at, eps.map((e) => e.number), media.episodes ?? undefined);
+  return cut ? sliceItemId(itemId, ...cut) : null;
 }
 
 /**

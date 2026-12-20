@@ -3,6 +3,7 @@
 // "Season 2": AniList's PREQUEL / SEQUEL links decide what belongs together, whatever each entry is called, so new
 // seasons turn up by themselves. No network in this file (seasons.ts loads the entries).
 
+import { parseTitle } from './titleMatch';
 export interface StoryTitle {
   romaji?: string | null;
   english?: string | null;
@@ -248,7 +249,21 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
     manga
       ? n.format !== 'ONE_SHOT'
       : n.format === 'TV' || announced(n) || (SEASON_FORMATS.has(n.format ?? '') && !(usual >= 15 && n.duration && n.duration < usual / 2) && !(n.episodes === 1 && list.some((x) => x.format === 'TV')));
-  let chosen = list.filter(isSeason);
+  // A special, OVA or web episode that carries on a season by its own name ("The Final Season Part 3" after "… Part 2",
+  // "Season 3" after "Season 2") is the next part of it, whatever its format says.
+  const readings = (n: StoryNode) => [n.title.english, n.title.romaji, ...(n.synonyms ?? [])].flatMap((t) => (t ? [parseTitle(t)] : [])).filter((p) => !p.kind && p.words.length);
+  const carriesOn = (n: StoryNode, prev: StoryNode) => {
+    if (n.format === 'MOVIE' || (usual && n.duration && n.duration < usual / 2)) return false;
+    const had = readings(prev);
+    return readings(n).some((p) =>
+      had.some((q) => p.joined === q.joined && p.final === q.final && ((p.season === q.season && p.part > 1 && p.part === Math.max(1, q.part) + 1) || (p.part < 2 && p.season > 1 && p.season === Math.max(1, q.season) + 1))),
+    );
+  };
+  let chosen: StoryNode[] = [];
+  for (const n of list) {
+    const prev = chosen[chosen.length - 1];
+    if (isSeason(n) || (!manga && prev && carriesOn(n, prev))) chosen.push(n);
+  }
   // No TV at all (Hellsing Ultimate): the OVA series, or failing that the films, are what there is.
   if (!chosen.length) chosen = list.filter((n) => n.format === 'OVA' && (n.episodes ?? 2) > 1);
 

@@ -4,7 +4,7 @@ import type { Media } from './anilist';
 import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { slowLine } from './images';
-import { findSeasonSlice } from './sourceFinder';
+import { findSeasonSlice, fitToPart, holds } from './sourceFinder';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
 
@@ -90,7 +90,12 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
   const attempt = async (itemId: string, title: string): Promise<FoundSource | null> => {
     if (seen.has(itemId)) return null;
     seen.add(itemId);
+    // An entry that holds more than this title (both halves of a season) is cut down to it first: its episode 1 may be
+    // another part's.
+    const cut = await fitToPart(media, ext.id, itemId, audio).catch(() => null);
+    if (cut) seen.add((itemId = cut));
     const episodes = await sourceEpisodes(ext.id, itemId, audio).catch(() => [] as ExtEpisode[]);
+    if (!(await holds(media, ext.id, itemId, episodes, audio))) return null;
     // Same name, no year: the number of episodes tells a remake from the original (148 against 62).
     if (media.episodes && media.status === 'FINISHED' && fitsWithoutYear(media, title)) {
       const n = new Set(episodes.map((e) => Math.floor(e.number))).size;

@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.10 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.11 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -85,6 +85,8 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **AniList allows about 30 requests a minute**: lists use `CARD_FIELDS`, saved answers show first and are refreshed after.
 - **Covers** go small to large (`images.ts`, `Cover.tsx`) and retry when the connection is back.
 - **Which title on a source is this one** (`titleMatch.ts`, pure): one place for all comparing. Words count in any order; season, part, film number and year must agree, however they are written; a title that fits another entry of the same series better (`rivals`) is refused. Measured on about 6,100 real site titles: up from 83 to 92 % found for anime and 92 to 96 % for manga, with fewer wrong picks. Measure again before changing a rule: most rules that find more also pick wrong seasons.
+- **A special can be a season** (`carriesOn` in `story.ts`): "The Final Season Part 3" after "… Part 2" is the next part, whatever AniList calls its format. Its names must say so; other specials and OVAs stay in the watch order only.
+- **Which episodes of an entry** (`episodeFit.ts`, pure): sites join parts, number on from season 1 (60 – 87) or list every season as one. `fitToPart` cuts the entry to the open title; `holds` refuses one of the wrong length (a live-action film) or with only later seasons. Everything that plays or links an entry must go through both. "The Final Chapters Special 2" and "Kanketsu-hen Kouhen" are a `half` of the ending, not a part of the season.
 - **Other names** (`otherNames.ts`): when AniList's names find nothing sure, MAL-Sync (the names sites themselves use) and MyAnimeList are asked by the title's public number, kept a month. Streaming services' names are left out: they list every season under the show's name.
 - `searchFor` (`extensions.ts`) is the one way to look for a show on a source: its own names first, then other names and shorter pieces. It asks two names at a time (`gatherSearch`): sites that limit requests answer a burst with nothing.
 - **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better. A source counts as down only after two failures in a row (`strike` in `extensions.ts`; searches that ran at the same time count as one), and empty answers are reused for 45 s only: one slow or empty answer used to make a source say "not there" for 10 minutes.

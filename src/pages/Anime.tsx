@@ -20,10 +20,10 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { toast } from '../lib/toast';
-import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
+import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { useActiveArt } from '../lib/backdrop';
 import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
@@ -863,7 +863,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       if (typeof got !== 'symbol') {
         lastError = got.error;
         for (const x of got.pool) pool.set(x.id, x);
-        const hit = autoMatch(got.pool, media, audioNow);
+        const hit = await bestEntry(extId, got.pool, media, audioNow);
+        if (!alive) return;
         if (hit) {
           saveMapping(hit);
           setAutoState('idle');

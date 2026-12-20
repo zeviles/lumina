@@ -100,8 +100,20 @@ export function withOtherNames(m: Media): Media & { sequel?: boolean } {
   if (m.type !== 'MANGA') {
     const story = peekStory(m.id);
     const s = story?.seasons.find((x) => x.id === m.id);
-    const n = /^Season (\d+)$/.exec(s?.group ?? '')?.[1];
-    if (story && s && n && +n > 1 && !s.part) more.push(`${story.name} Season ${n}`);
+    const n = +(/^Season (\d+)$/.exec(s?.group ?? '')?.[1] ?? 0);
+    if (story && s && n && (n > 1 || (s.part ?? 1) > 1)) {
+      const nodes = new Map(peekNodes(m.id).map((x) => [x.id, x]));
+      const first = nodes.get(story.seasons[0].id)?.title;
+      const shows = [...new Set([story.name, first?.english, first?.romaji].filter((t): t is string => !!t))];
+      // "Season 4 Part 3", and where that season is called the final one, "Final Season Part 3".
+      const last = story.seasons.some((x) => x.group === s.group && nodes.has(x.id) && namesOf(nodes.get(x.id)!).some((t) => parseTitle(t).final));
+      const part = (s.part ?? 1) > 1 ? ` Part ${s.part}` : '';
+      for (const show of shows) {
+        if (n > 1) more.push(`${show} Season ${n}${part}`);
+        else more.push(`${show}${part}`);
+        if (last) more.push(`${show} Final Season${part}`);
+      }
+    }
   }
   const edges = (m as { relations?: { edges?: { relationType: string; node: { type?: string | null } }[] } }).relations?.edges ?? [];
   const seasons = m.type === 'MANGA' ? [] : (peekStory(m.id)?.seasons ?? []);

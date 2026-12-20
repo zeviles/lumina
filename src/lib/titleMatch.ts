@@ -30,6 +30,8 @@ export interface Parsed {
   /** 0: the title names no season. */
   season: number;
   part: number;
+  /** Which half of the ending: "The Final Chapters Special 2", "Kanketsu-hen Kouhen". */
+  half: number;
   final: boolean;
   /** "Movie", "OVA", "Special" written in the title. */
   kind: '' | 'movie' | 'ova' | 'special';
@@ -85,7 +87,15 @@ export function parseTitle(title: string): Parsed {
   s = s.replace(/(?<=\b(?:season|part|cour) )(one|two|three|four|five|six|seven|eight|nine|ten)\b/g, (w) => String(CARD.indexOf(w) + 1));
   const R = '(\\d{1,2}|viii|vii|vi|iv|ix|iii|ii|i|v|x)';
   const num = (x: string) => +(ROMAN[x] ?? x);
-  s = s.replace(new RegExp(`\\b(?:part|cour|pt) ${R}\\b|\\b(\\d{1,2}) (?:part|cour)\\b`, 'g'), (_m, a: string, b: string) => ((part = num(a ?? b)), ' '));
+  // The ending as its own entry: "Kanketsu-hen", "THE FINAL CHAPTERS". Its halves are called part or special 1 and 2, or
+  // zenpen and kouhen; none of these is a part of the season.
+  let half = 0;
+  s = s.replace(new RegExp(`\\b(?:kanketsu ?hen|(?:the )?final (?:chapters?|arc|act|part(?! ${R}\\b)))\\b(?: (?:(?:part|special|cour|pt) ${R}\\b|(zenpen|kouhen|kohen)\\b|special\\b))?`, 'g'), (_m, _not: string, a: string, b: string) => {
+    half = a ? num(a) : b ? (b === 'zenpen' ? 1 : 2) : half;
+    return ' kanketsu ';
+  }).replace(/ {2,}/g, ' ').trim();
+  // "Season 3 Part 2" isn't "3 part".
+  s = s.replace(new RegExp(`\\b(?:part|cour|pt) ${R}\\b|(?<!\\b(?:season|saison|temporada|staffel|stagione|part|cour) )\\b(\\d{1,2}) (?:part|cour)\\b(?! ${R}\\b)`, 'g'), (_m, a: string, b: string) => ((part = num(a ?? b)), ' '));
   let final = false;
   s = s.replace(/\b(?:the )?(?:final|last) season\b/g, () => ((final = true), ' '));
   s = s.replace(new RegExp(`\\b(?:season|saison|temporada|staffel|stagione) ${R}\\b|\\b(\\d{1,2}) (?:season|saison|temporada|staffel|stagione)\\b|\\b(?:dai )?(\\d{1,2}) ki\\b|\\bs ?0?(\\d{1,2})\\b`, 'g'), (_m, a: string, b: string, c: string, d: string) => ((season = num(a ?? b ?? c ?? d)), ' '));
@@ -105,7 +115,7 @@ export function parseTitle(title: string): Parsed {
   const words = (kept.length ? kept : all).map(foldWord);
   const last = words[words.length - 1];
   const tail = !season && words.length > 1 && /^[2-9]$/.test(last) && !/^\d+$/.test(words[words.length - 2]) ? +last : 0;
-  const out: Parsed = { raw: title, words, joined: words.join(''), season, part, final, kind, kindNo, tv: / tv\b/.test(` ${s}`), year, tail };
+  const out: Parsed = { raw: title, words, joined: words.join(''), season, part, half, final, kind, kindNo, tv: / tv\b/.test(` ${s}`), year, tail };
   parsed.set(title, out);
   if (parsed.size > 20_000) parsed.delete(parsed.keys().next().value!);
   return out;
@@ -198,10 +208,13 @@ function alike(a: Parsed, b: Parsed, wa = a.words, wb = b.words): number {
   return s;
 }
 
+const ENDING = foldWord('kanketsu');
 /** Season, part, final and year have to agree, each written in whatever way. */
 function sameEntry(a: Parsed, b: Parsed): false | [string[], string[]] {
   if ((a.part > 1 ? a.part : 0) !== (b.part > 1 ? b.part : 0)) return false;
-  if (a.final !== b.final) return false;
+  if ((a.half > 1 ? a.half : 0) !== (b.half > 1 ? b.half : 0)) return false;
+  // "The Final Chapters" without "Final Season" in front is still the same ending.
+  if (a.final !== b.final && !(a.words.includes(ENDING) && b.words.includes(ENDING))) return false;
   if (a.year && b.year && Math.abs(a.year - b.year) > 1) return false;
   let wa = a.words;
   let wb = b.words;
@@ -227,7 +240,15 @@ export function titleScore(a: string, b: string): number {
 /** A title reduced to letters and digits in any script, for exact native-title matches. */
 const nativeKey = (t: string) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 /** "Frieren: Beyond Journey's End" → "Frieren". */
-export const mainTitle = (t: string) => t.split(/\s*[:：]\s+|\s+[-–—~−]\s*|\s*[~〜]\s*|:(?=[^\s\d])/)[0].trim();
+export const mainTitle = (t: string) => t.split(/\s*[:：]\s+|\s+[-–—~−]\s*|\s*[~〜]\s*|(?<=[^\s:]{4}):(?=[^\s\d])/)[0].trim();
+/** "Attack on Titan Season 3 Part 2", "Overlord II" → the show's name alone, which finds it however a site counts. */
+const N = '(?:\\d{1,2}|viii|vii|vi|iv|ix|iii|ii|v)';
+const COUNT = new RegExp(`[\\s:,-]+(?:(?:the )?final season|(?:season|part|cour)\\s+${N}|(?:\\d{1,2}(?:st|nd|rd|th)|second|third|fourth|fifth|sixth)\\s+(?:season|part|cour)|[2-9]|viii|vii|vi|iv|ix|iii|ii)(?=$|[\\s:,(-]).*$`, 'i');
+export const showName = (t: string) => {
+  if (!COUNT.test(stripYear(t))) return t;
+  const s = stripYear(t).replace(COUNT, '').replace(/[\s:,-]+$/, '').trim();
+  return s.length >= 4 ? s : t;
+};
 const stripYear = (t: string) => t.replace(/\s*[([](?:19|20)\d\d[)\]]\s*$/, '');
 export const namesOf = (m: Named): string[] => [...new Set([m.title.english, m.title.romaji, m.title.userPreferred, ...(m.synonyms ?? [])].filter((t): t is string => !!t?.trim()))];
 const yearOf = (m: Named) => m.seasonYear ?? m.startDate?.year ?? 0;
@@ -343,7 +364,7 @@ export function fitOf(m: Named, title: string, rivals: Named[] | null, year?: nu
   let s = against(m, names, title);
   const t = parseTitle(title);
   // Only the first half of the name ("Frieren", "Re:Zero"): fine when nothing else in the series goes by that.
-  if (s < 0.88 && !t.season && !t.part && !t.final && !t.kind) {
+  if (s < 0.88 && !t.season && !t.part && !t.half && !t.final && !t.kind) {
     const short = names.slice(0, 4).some((n) => {
       const h = mainTitle(n);
       return h !== n && h.length >= 4 && parseTitle(h).joined === t.joined;
@@ -403,6 +424,7 @@ export function searchRounds(m: Named, more: string[] = []): [string[], string[]
   const other = (m.synonyms ?? []).filter((t) => latin(t) && t.replace(/[^a-z0-9]/gi, '').length > 3);
   const first: string[] = [];
   for (const t of [english, romaji]) if (t) (add(first, t), add(first, stripYear(t)));
+  for (const t of [english, romaji]) if (t) add(first, showName(t));
   for (const t of [romaji, english]) if (t && mainTitle(t).length >= 3) add(first, mainTitle(t));
   for (const t of other.slice(0, 2)) add(first, t);
   if (m.type === 'MANGA') add(first, native);
