@@ -20,7 +20,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, gatherSearch, mappingKey, healthOf, langRank, rankMatches, searchQueries, searchSource, SURE, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, callIsMetadataOnly, autoMatch, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { toast } from '../lib/toast';
 import { dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, type RepoFind } from '../lib/sourceFinder';
@@ -38,6 +38,7 @@ import { ChapterList, EpisodeList } from '../components/Units';
 import { SeriesSection, useStory } from '../components/SeriesSection';
 import { SeriesDialog } from '../components/SeriesDialog';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
+import { rankByTitle, searchSourceLoose } from '../lib/smartSearch';
 import { Cover } from '../components/Cover';
 import { askDevices } from '../lib/devices';
 import { SITE_MAY_HELP, openSourceSite } from '../lib/siteBrowser';
@@ -845,10 +846,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       const pool = new Map<string, ExtSearchItem>();
       const st1 = getState();
       const audioNow = st1.settings.audio;
-      const own = gatherSearch(extId, searchQueries(media).slice(0, 7), (l) => {
-        const best = rankMatches(l, media, audioNow)[0];
-        return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
-      });
+      const own = searchFor(extId, media, { audio: audioNow });
       // A source you didn't pick yourself that takes long gives way to another one that already has it (for
       // reading: one in a language that fits as well).
       const slow = Symbol('slow');
@@ -1152,7 +1150,7 @@ function Matcher({
   const run = (query: string) => {
     setResults(null);
     setError('');
-    searchSource(extId, query).then((r) => setResults(r ?? []), (e) => setError(e.message));
+    searchSourceLoose(extId, query).then((r) => setResults(rankByTitle(query, r ?? [])), (e) => setError(e.message));
   };
   useEffect(() => run(initial), []); // eslint-disable-line react-hooks/exhaustive-deps
   return (

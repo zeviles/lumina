@@ -16,6 +16,8 @@ import type {
 } from '../types';
 import type { Media } from './anilist';
 import { withSoundTracks } from './soundTracks';
+import { knownAbout, learnAbout } from './otherNames';
+import { fitOf, fitsWithoutYear, namesOf, searchRounds, titleScore } from './titleMatch';
 import { isPlaylist, readSubPlaylist } from './subPlaylist';
 import { detectLang } from './subtitles';
 import { isDubTitle as isDub, labelStreams, matchesAudio, qualityNum } from './audio';
@@ -220,6 +222,7 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
   const down = sourceDown(id);
   if (down) return Promise.reject(new Error(`Skipped: this site was down a moment ago (${down}). Retry to check again.`));
+  const asked = Date.now();
   const p = withTimeout(callExt(id, 'search', [query, page, filters]), SEARCH_TIMEOUT_MS, 'The search')
     .then(toPage)
     .then((r) => {
@@ -227,7 +230,7 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
       return r;
     })
     .catch((e: Error) => {
-      if (navigator.onLine && DOWN_ERROR.test(e.message)) strike(id, e.message);
+      if (navigator.onLine && DOWN_ERROR.test(e.message)) strike(id, e.message, asked);
       throw e;
     });
   if (plain) {
@@ -245,9 +248,14 @@ const EMPTY_KEEP_MS = 45_000;
  * answer used to skip the source in every search for 10 minutes, so it said a title wasn't there when it was.
  */
 const strikes = new Map<string, number>();
-function strike(id: string, why: string) {
+const struckAt = new Map<string, number>();
+function strike(id: string, why: string, since: number) {
   const hard = /no such host|enotfound|blocking lumina/i.test(why);
-  const n = (strikes.get(id) ?? 0) + 1;
+  // Several searches run at once. One that was already under way when another failed is the same failure, not a second
+  // in a row: a source that took long to wake up after the start was skipped for 10 minutes because of that.
+  const together = since < (struckAt.get(id) ?? 0);
+  if (!together) struckAt.set(id, Date.now());
+  const n = (strikes.get(id) ?? 0) + (together ? 0 : 1);
   strikes.set(id, n);
   if (hard || n >= 2) downUntil.set(id, { until: Date.now() + DOWN_MS, why: why.slice(0, 90) });
 }
@@ -947,28 +955,6 @@ export const compareStreams = (audio: Audio) => (a: ExtStream, b: ExtStream) => 
 };
 export const sortStreams = (streams: ExtStream[], audio: Audio): ExtStream[] => [...streams].sort(compareStreams(audio));
 
-const ORD: Record<string, string> = { first: '1', second: '2', third: '3', fourth: '4', fifth: '5', sixth: '6', seventh: '7', eighth: '8', ninth: '9', tenth: '10' };
-const ROMAN: Record<string, string> = { ii: '2', iii: '3', iv: '4', v: '5', vi: '6' };
-
-/**
- * Lower-case words with seasons written one way: "2nd Season", "Season 2", "Second Season", "S2", "II" → "s2".
- * Split seasons are their own token: "Part 2", "2nd Cour", "Part II" → "p2" (a part is not a season: "Season 3
- * Part 2" is season 3, second half).
- */
-function words(t: string) {
-  let s = t.toLowerCase().replace(/&/g, ' and ').replace(/['’`]/g, '');
-  s = s.replace(/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b/g, (w) => ORD[w]);
-  s = s.replace(/\b(\d+)(st|nd|rd|th)\b/g, '$1');
-  s = s.replace(/[^a-z0-9]+/g, ' ');
-  s = s.replace(/\b(part|cour) (ii|iii|iv|vi)\b/g, (_m, _w, r: string) => 'p' + ROMAN[r]);
-  s = s.replace(/\b(part|cour) (\d+)\b/g, 'p$2').replace(/\b(\d+) (cour|part)\b/g, 'p$1');
-  s = s.replace(/\bseason (\d+)\b/g, 's$1').replace(/\b(\d+) season\b/g, 's$1').replace(/\bs (\d+)\b/g, 's$1');
-  s = s.replace(/\b(ii|iii|iv|vi)\b/g, (w) => 's' + ROMAN[w]);
-  // Romaji season names: "Dai 2 Ki", "2 Ki", "Ni no Shou"-style cours are rarer; these are the common ones.
-  s = s.replace(/\b(dai )?(\d+) ki\b/g, 's$2');
-  return s.replace(/\b(the|tv|season|uncensored)\b/g, ' ').split(' ').filter(Boolean);
-}
-
 /**
  * Which title on a source an anime is linked to, for the Sub / Dub switch. Many sites list the dub as its own
  * title ("… (Dub)"), so dub has its own link (key "<mediaId>:<extId>:dub"); a link that already is the dub, or a
@@ -991,48 +977,6 @@ export function findMapping(
   return base ?? (dub && !isDub(dub.title) ? dub : undefined);
 }
 
-const stripAudio = (t: string) => t.replace(/[([]\s*(eng(lish)?\s*)?(dub(bed)?|sub(bed)?)\s*[)\]]/gi, ' ').replace(/\b(english )?(dub(bed)?|sub(bed)?)\b/gi, ' ');
-
-/** Tokens that only restate the default ("Season 1", "Part 1") and say nothing about which entry it is. */
-const isDefault = (w: string) => w === 's1' || w === 'p1';
-export const normalizeTitle = (t: string) => words(stripAudio(t)).filter((w) => !isDefault(w)).join('') || words(stripAudio(t)).join('');
-
-/** How alike two titles are, 0..1. Season and part numbers must agree. */
-function similarity(a: string, b: string) {
-  let wa = words(stripAudio(a));
-  let wb = words(stripAudio(b));
-  // "Season 3 Part 2" is not the whole "Season 3": a part-2 entry is cut out of its season instead (findSeasonSlice).
-  const parts = (w: string[]) => w.filter((x) => /^p\d+$/.test(x) && x !== 'p1').join();
-  if (parts(wa) !== parts(wb)) return 0;
-  const seasons = (w: string[]) => w.filter((x) => /^s\d+$/.test(x) && x !== 's1').join();
-  if (seasons(wa) !== seasons(wb)) {
-    // "Kaguya-sama 2" on one side, "… Season 2" on the other: a bare number 2–9 at the end is a season number.
-    const bare = (w: string[]) => {
-      const last = w[w.length - 1];
-      return w.length > 1 && /^[2-9]$/.test(last) && !/^\d+$/.test(w[w.length - 2]) ? [...w.slice(0, -1), 's' + last] : w;
-    };
-    const xa = bare(wa);
-    const xb = bare(wb);
-    if (seasons(xa) !== seasons(xb)) return 0;
-    wa = xa;
-    wb = xb;
-  }
-  const ja = wa.filter((w) => !isDefault(w)).join('');
-  const jb = wb.filter((w) => !isDefault(w)).join('');
-  if (ja === jb) return 1;
-  const A = new Set(wa.filter((w) => !isDefault(w)));
-  const B = new Set(wb.filter((w) => !isDefault(w)));
-  let common = 0;
-  for (const w of A) if (B.has(w)) common++;
-  return (2 * common) / (A.size + B.size || 1) * 0.9;
-}
-
-/** How alike two titles are (0..1), with season and part numbers that must agree. */
-export const titleScore = similarity;
-
-/** A title reduced to letters and digits in any script, for exact native-title matches. */
-const nativeKey = (t: string) => t.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
-
 /**
  * How well a manga source fits the language switch (lower is better).
  * English: English sources, then multi-language ones. Original: sources in the title's own language first.
@@ -1045,66 +989,84 @@ export function langRank(e: Pick<ExtMeta, 'lang'>, mode: 'original' | 'english',
   return own.includes(l) ? 0 : multi ? 1 : l === 'en' ? 3 : 2;
 }
 
-/** "Hunter x Hunter (2011)" → "Hunter x Hunter": AniList adds a year to tell remakes apart, many sites don't. */
-const stripYear = (t: string) => t.replace(/\s*\((?:19|20)\d\d\)\s*$/, '');
-const namesOf = (media: Media) => [media.title.english, media.title.romaji, media.title.userPreferred, ...(media.synonyms ?? [])].filter((t): t is string => !!t);
-/** True when a site's title only fits once the year is left out, so it could be the other version: check further. */
-export function fitsWithoutYear(media: Media, title: string) {
-  const names = namesOf(media);
-  return !names.some((n) => similarity(n, title) >= 0.95) && names.some((n) => stripYear(n) !== n && similarity(stripYear(n), title) === 1);
-}
-
-/** Every result scored against the show (0..1+), best first. */
+/** Every result scored against the show (0..1+), best first. How titles are compared: titleMatch.ts. */
 export function rankMatches(results: ExtSearchItem[], media: Media, audio?: Audio): { item: ExtSearchItem; score: number; fit: number }[] {
-  const names = namesOf(media);
-  const native = media.title.native ? nativeKey(media.title.native) : '';
+  const { names, rivals } = knownAbout(media);
+  const exact = new Set(namesOf(names).map((t) => t.trim().toLowerCase()));
   const year = media.seasonYear ?? undefined;
   const out: { item: ExtSearchItem; score: number; fit: number }[] = [];
   for (const r of results) {
-    let s = Math.max(0, ...names.map((n) => similarity(n, r.title)));
-    // Raw (original-language) sources list titles in Japanese/Korean/Chinese script.
-    if (native && nativeKey(r.title) === native) s = Math.max(s, 1);
-    if (s < 0.9 && !(year && r.year && r.year !== year) && fitsWithoutYear(media, r.title)) s = 0.9;
+    let s = fitOf(names, r.title, rivals, r.year);
     if (s <= 0) continue;
     // Prefer the version matching the audio setting (sub by default) when a site lists sub and dub separately.
     const rightAudio = isDub(r.title) === (audio === 'dub');
     if (rightAudio) s += 0.02;
     // Same year as AniList: a small nudge between remakes / same-name shows.
     if (year && r.year) s += r.year === year ? 0.03 : -0.03;
-    // `fit` says how sure the match is; the order puts the entry in your audio first among equally good ones.
-    out.push({ item: r, score: s + (rightAudio && audio && media.type !== 'MANGA' ? 0.06 : 0), fit: s });
+    // `fit` says how sure the match is; the order puts the entry in your audio first among equally good ones, and the
+    // one written exactly alike before that ("Working!!" and "Working!!!" are two seasons).
+    out.push({ item: r, score: s + (rightAudio && audio && media.type !== 'MANGA' ? 0.06 : 0) + (exact.has(r.title.trim().toLowerCase()) ? 0.015 : 0), fit: s });
   }
   return out.sort((x, y) => y.score - x.score);
 }
 
+export { fitsWithoutYear, titleScore };
+
 /** A match close enough that waiting for the same search under other names can't improve on it. */
 export const SURE = 0.97;
 /**
- * Asks a source under several names at once and hands over each round of results as it arrives. Stops waiting as soon
- * as `good` says the results will do: one name that a site answers slowly (or never) doesn't hold up the rest.
+ * Asks a source under several names and hands over each round of results as it arrives. Stops as soon as `good` says
+ * the results will do. Two names at first, the next when one is answered or after STEP_MS: sites that limit requests
+ * answer a burst of six with nothing at all, and one name that is answered slowly (or never) mustn't hold up the rest.
  */
-export function gatherSearch(id: string, queries: string[], good: (pool: ExtSearchItem[]) => 'now' | 'soon' | undefined, soonMs = 900): Promise<{ pool: ExtSearchItem[]; error: string }> {
+const STEP_MS = 600;
+/** Once something was answered and every name was asked, the last ones get this long. */
+const LAST_MS = 4000;
+export function gatherSearch(id: string, queries: string[], good: (pool: ExtSearchItem[]) => 'now' | 'soon' | undefined, soonMs = 900): Promise<{ pool: ExtSearchItem[]; error: string; pending: string[]; answered: boolean }> {
   return new Promise((resolve) => {
     const pool = new Map<string, ExtSearchItem>();
+    const open = new Set<string>();
     let left = queries.length;
     let error = '';
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let step: ReturnType<typeof setTimeout> | undefined;
+    let last: ReturnType<typeof setTimeout> | undefined;
+    let answered = false;
+    let next = 0;
     const done = () => {
+      next = queries.length;
       clearTimeout(timer);
-      resolve({ pool: [...pool.values()], error });
+      clearTimeout(step);
+      clearTimeout(last);
+      resolve({ pool: [...pool.values()], error, pending: [...open], answered });
     };
     if (!left) return done();
-    for (const q of queries)
+    const ask = () => {
+      clearTimeout(step);
+      const q = queries[next++];
+      if (q === undefined) return;
+      if (next < queries.length) step = setTimeout(ask, STEP_MS);
+      else if (answered) last = setTimeout(done, LAST_MS);
+      open.add(q);
       void searchSource(id, q)
         .then(
-          (r) => r.forEach((x) => pool.set(x.id, x)),
+          (r) => {
+            answered = true;
+            r.forEach((x) => pool.set(x.id, x));
+            if (next >= queries.length) last ??= setTimeout(done, LAST_MS);
+          },
           (e) => (error = String(e?.message ?? e)),
         )
         .then(() => {
+          open.delete(q);
           const verdict = good([...pool.values()]);
           if (--left <= 0 || verdict === 'now') done();
           else if (verdict === 'soon') timer ??= setTimeout(done, soonMs);
+          else ask();
         });
+    };
+    ask();
+    ask();
   });
 }
 
@@ -1113,23 +1075,40 @@ export function autoMatch(results: ExtSearchItem[], media: Media, audio?: Audio)
   return rankMatches(results, media, audio).find((x) => x.fit >= 0.85)?.item;
 }
 
-/** Search queries to try in turn for a show: English, romaji, then a couple of synonyms. */
-export function searchQueries(media: Media): string[] {
-  const out: string[] = [];
-  for (const t of [media.title.english, media.title.romaji, ...(media.synonyms ?? []).slice(0, 2)]) {
-    // Curly quotes and × are written the plain way on most sites: searching with them found nothing there.
-    const q = t?.replace(/[‘’]/g, "'").replace(/[“”]/g, '').replace(/×/g, 'x').replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
-    for (const x of q ? [q, stripYear(q)] : []) if (!out.some((o) => o.toLowerCase() === x.toLowerCase())) out.push(x);
-  }
-  // Then the main title without its subtitle ("Re:Zero − Starting Life in Another World" → "Re Zero"): sites
-  // whose search is strict about extra words find it that way.
-  for (const t of [media.title.romaji, media.title.english]) {
-    const short = t?.split(/\s[:\-–—]\s|:\s/)[0]?.replace(/[:!?]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (short && short.length >= 3 && short.length < (t?.length ?? 0) && !out.some((o) => o.toLowerCase() === short.toLowerCase())) out.push(short);
-  }
-  // Last: the native title, for raw sources that only know it in Japanese/Korean/Chinese.
-  if (media.type === 'MANGA' && media.title.native && !out.includes(media.title.native)) out.push(media.title.native);
-  return out;
+/** Names to offer for searching a source by hand. */
+export const searchQueries = (media: Media): string[] => searchRounds(media, knownAbout(media).names.synonyms ?? []).flat().slice(0, 10);
+
+/** How long a search waits for the other catalogues' names. */
+const NAMES_MS = 3000;
+/**
+ * Looks for a show on one source. First under its own names; if nothing sure comes back, under the names other
+ * catalogues and sites use and under shorter pieces of the name (titleMatch.ts). Everything found is in the pool.
+ */
+export async function searchFor(id: string, media: Media, opts: { audio?: Audio; first?: number; second?: number; extra?: string[]; good?: (pool: ExtSearchItem[]) => 'now' | 'soon' | undefined } = {}): Promise<{ pool: ExtSearchItem[]; error: string }> {
+  const good =
+    opts.good ??
+    ((l: ExtSearchItem[]) => {
+      const best = rankMatches(l, media, opts.audio)[0];
+      return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
+    });
+  const [first] = searchRounds(media);
+  // Slow going: the other names are fetched meanwhile, so the second round needn't wait for them.
+  let learning: Promise<string[]> | undefined;
+  const learn = () => (learning ??= learnAbout(media));
+  const early = setTimeout(learn, 1000);
+  const one = await gatherSearch(id, [...first.slice(0, opts.first ?? 6), ...(opts.extra ?? [])], good);
+  clearTimeout(early);
+  if (good(one.pool) || opts.second === 0 || sourceDown(id)) return one;
+  // It refused every name (not set up, needs a login): other names won't change that. Only slow is worth another try.
+  if (!one.answered && one.error && !one.pending.length && !/too long|timed out/i.test(one.error)) return one;
+  const names = await Promise.race([learn(), new Promise<string[]>((r) => setTimeout(r, NAMES_MS, []))]);
+  // With the other names known, what is already here may do.
+  if (good(one.pool)) return one;
+  const asked = new Set(first.map((q) => q.toLowerCase()));
+  const more = searchRounds(media, names)[1].filter((q) => !asked.has(q.toLowerCase()));
+  // Names the first round stopped waiting for come along: their answer may be the one that's right.
+  const two = await gatherSearch(id, [...one.pending, ...more.slice(0, opts.second ?? 7)], (l) => good([...one.pool, ...l]));
+  return { pool: [...new Map([...one.pool, ...two.pool].map((x) => [x.id, x])).values()], error: one.error || two.error };
 }
 
 export function compareVersions(a: string, b: string) {

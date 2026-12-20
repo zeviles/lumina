@@ -10,6 +10,9 @@ import { adultFilter, browse, seenMedia, clearAniSearches, browseWithAlt, mediaB
 import { refreshTitleIndex, titleIndex } from './titleIndex';
 import { storyOf } from './seasons';
 import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, shikimoriSearch, type CatalogTitle } from './catalogs';
+import { searchSource } from './extensions';
+import { foldWord } from './titleMatch';
+import type { ExtSearchItem } from '../types';
 
 type Page = { media: Media[]; pageInfo: { hasNextPage: boolean; total?: number }; extras?: CatalogTitle[] };
 
@@ -104,10 +107,12 @@ function edits(a: string, b: string, max: number): number {
 const allowed = (w: string) => (w.length >= 8 ? 2 : w.length >= 4 ? 1 : 0);
 
 /** How well one title matches the query words, 0..1. */
-function titleScore(qWords: string[], title: string): number {
+function titleScore(words: string[], title: string): number {
   const t = norm(title);
   if (!t) return 0;
-  const tw = t.split(' ');
+  // "shoujo" and "shojo" are the same word.
+  const qWords = words.map(foldWord);
+  const tw = t.split(' ').map(foldWord);
   const qj = qWords.join('');
   const tj = tw.join('');
   if (qj === tj || qj === tw.filter((w) => !STOP.has(w)).join('')) return 1;
@@ -156,6 +161,19 @@ function matchScore(q: string, m: Media): number {
   let best = 0;
   for (const t of titles) best = Math.max(best, titleScore(qWords, t));
   return best;
+}
+
+/**
+ * Shorter searches for when the whole query finds nothing: its telling words, longest first. Most searches want the
+ * words in the title's own order; "titan on attack" finds nothing, "attack" or "titan" does, and the ranking then
+ * looks at all the words again.
+ */
+export function searchPieces(q: string): string[] {
+  const words = norm(cleanQuery(q) || q)
+    .split(' ')
+    .filter((w) => w.length >= 3 && !STOP.has(w));
+  if (norm(q).split(' ').length < 2) return [];
+  return [...new Set(words)].sort((a, b) => b.length - a.length).slice(0, 2);
 }
 
 const withTimeout = <T,>(p: Promise<T>, ms: number, fallback: T) =>
@@ -322,7 +340,13 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
     if (!others.extras?.length) throw first;
     return others;
   }
-  const result = finish(first, kitsu, mal, mdx, shiki, wide, fromKitsu);
+  // Nothing that fits yet (words in another order, one of them wrong): look for its telling words one by one.
+  const fits = (l: Media[]) => l.some((m) => Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) >= 0.8);
+  if (!fits([...got, ...fromKitsu])) {
+    const pages = await Promise.all(searchPieces(q).map((search) => withTimeout(browse({ ...plain, search }).then((r) => r.media), 5000, [] as Media[])));
+    for (const m of pages.flat()) if (Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) >= 0.6 && !wide.includes(m)) wide.push(m);
+  }
+  const result = finish(first, kitsu, mal, mdx, shiki, [...wide], fromKitsu);
   return season && kind === 'anime' ? await withTimeout(pickSeason(result, season), 6000, result) : result;
 
   /** "dr stone season 4": the series itself says which entries are season 4, whatever they're called. */
@@ -447,6 +471,18 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   }
   return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first.main.pageInfo.hasNextPage } };
   }
+}
+
+/** Searches one source for what was typed; if nothing it answers fits, for its telling words, in any order. */
+export async function searchSourceLoose(id: string, q: string): Promise<ExtSearchItem[]> {
+  const all = norm(q).split(' ').filter(Boolean);
+  const words = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
+  const fits = (l: ExtSearchItem[]) => l.filter((x) => titleScore(words, x.title) >= 0.6);
+  const found = await searchSource(id, q);
+  if (fits(found).length) return found;
+  const more = await Promise.all(searchPieces(q).map((p) => searchSource(id, p).catch(() => [] as ExtSearchItem[])));
+  const have = new Set(found.map((x) => x.id));
+  return [...fits(more.flat()).filter((x) => !have.has(x.id) && !!have.add(x.id)), ...found];
 }
 
 /** A source's own results with the closest titles first; when some really fit, the unrelated ones are left out. */

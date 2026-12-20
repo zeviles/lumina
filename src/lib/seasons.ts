@@ -64,6 +64,8 @@ function storyFrom(k: Kept, id: number): Story | null {
   return buildStory(nodes, id, name);
 }
 
+/** Every entry of the series with all its names, as far as it has been loaded. */
+export const peekNodes = (id: number): StoryNode[] => recordOf(id)?.nodes ?? [];
 /** What's known without asking AniList, for showing at once. */
 export function peekStory(id: number): Story | null {
   const k = recordOf(id);

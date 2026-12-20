@@ -1,7 +1,7 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, gatherSearch, healthOf, isSliced, joinItemId, joinedIds, rankMatches, searchQueries, searchSource, SURE, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
 import { seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
@@ -39,13 +39,10 @@ export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, lat
   });
 }
 
-/** Looks for the title on one source: the first few names it goes by, at once. */
-export async function matchOn(extId: string, media: Media, queries = 5): Promise<ExtSearchItem | null> {
+/** Looks for the title on one source. `quick`: only under its main names (many extensions are being tried). */
+export async function matchOn(extId: string, media: Media, quick = false): Promise<ExtSearchItem | null> {
   const audio = getState().settings.audio;
-  const { pool } = await gatherSearch(extId, searchQueries(media).slice(0, queries), (l) => {
-    const best = rankMatches(l, media, audio)[0];
-    return best?.fit >= SURE ? 'now' : best?.fit >= 0.85 ? 'soon' : undefined;
-  });
+  const { pool } = await searchFor(extId, media, quick ? { audio, first: 3, second: 2 } : { audio });
   return autoMatch(pool, media, audio) ?? null;
 }
 
@@ -320,7 +317,7 @@ export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: 
       let hit: ExtSearchItem | null = null;
       if (installed && alive()) {
         const [named, slice] = await Promise.all([
-          matchOn(meta.id, media, 2).catch(() => null),
+          matchOn(meta.id, media, true).catch(() => null),
           kind === 'anime' ? findSeasonSlice(media, [installed]).catch(() => null) : Promise.resolve(null),
         ]);
         hit = named && (await hasUnits(meta.id, named.id, kind)) ? named : slice ? { ...slice.hit, id: slice.itemId } : null;

@@ -3,8 +3,8 @@ import { RowScroller } from '../components/Row';
 import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { Cover } from '../components/Cover';
-import { rankByTitle, smartBrowse } from '../lib/smartSearch';
-import { searchSourcePage, usableExtensions } from '../lib/extensions';
+import { rankByTitle, searchSourceLoose, smartBrowse } from '../lib/smartSearch';
+import { usableExtensions } from '../lib/extensions';
 import { navigate } from '../nav';
 import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
@@ -517,8 +517,8 @@ function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
     let alive = true;
     setFound(Object.fromEntries(sources.map((s) => [s.id, null])));
     for (const s of sources) {
-      searchSourcePage(s.id, settled, 1).then(
-        (r) => alive && setFound((f) => ({ ...f, [s.id]: rankByTitle(settled, r.items.filter((i) => showAdult || !i.nsfw)) })),
+      searchSourceLoose(s.id, settled).then(
+        (items) => alive && setFound((f) => ({ ...f, [s.id]: rankByTitle(settled, items.filter((i) => showAdult || !i.nsfw)) })),
         () => alive && setFound((f) => ({ ...f, [s.id]: [] })),
       );
     }

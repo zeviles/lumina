@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.9 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.10 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -84,7 +84,10 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Seasons and watch order** (`story.ts`, loaded by `seasons.ts`): built from AniList's relations, never from "Season 2" in a name. Anything that shows a series uses `storyOf` / `nextInStory`.
 - **AniList allows about 30 requests a minute**: lists use `CARD_FIELDS`, saved answers show first and are refreshed after.
 - **Covers** go small to large (`images.ts`, `Cover.tsx`) and retry when the connection is back.
-- **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better. A source counts as down only after two failures in a row (`strike` in `extensions.ts`), and empty answers are reused for 45 s only: one slow or empty answer used to make a source say "not there" for 10 minutes.
+- **Which title on a source is this one** (`titleMatch.ts`, pure): one place for all comparing. Words count in any order; season, part, film number and year must agree, however they are written; a title that fits another entry of the same series better (`rivals`) is refused. Measured on about 6,100 real site titles: up from 83 to 92 % found for anime and 92 to 96 % for manga, with fewer wrong picks. Measure again before changing a rule: most rules that find more also pick wrong seasons.
+- **Other names** (`otherNames.ts`): when AniList's names find nothing sure, MAL-Sync (the names sites themselves use) and MyAnimeList are asked by the title's public number, kept a month. Streaming services' names are left out: they list every season under the show's name.
+- `searchFor` (`extensions.ts`) is the one way to look for a show on a source: its own names first, then other names and shorter pieces. It asks two names at a time (`gatherSearch`): sites that limit requests answer a burst with nothing.
+- **Source search** tries the sources that worked before first (`lumina.sourceRecord.v1`) and stops when no other is known to do better. A source counts as down only after two failures in a row (`strike` in `extensions.ts`; searches that ran at the same time count as one), and empty answers are reused for 45 s only: one slow or empty answer used to make a source say "not there" for 10 minutes.
 
 ## Playback
 - **Stream kinds**: `playableStreams` (`extensions.ts`) is the one place links pass through: torrents are left out (only torrents: `ONLY_TORRENTS` says so), unknown kinds are looked at, and DASH (`.mpd`) becomes `type: hls, dash: true`. `streamUrl` turns those into HLS playlists (`dash.ts`); use it, not `playableUrl`, for anything that opens a stream. DASH can be watched, not downloaded or cast.

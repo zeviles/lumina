@@ -1,7 +1,7 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, gatherSearch, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchQueries, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
+import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { slowLine } from './images';
 import { findSeasonSlice } from './sourceFinder';
@@ -65,14 +65,13 @@ export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: Ext
  * the plain one (many sites keep both audios there).
  */
 export async function candidatesOn(extId: string, media: Media, audio: Audio): Promise<ExtSearchItem[]> {
-  const queries = searchQueries(media).slice(0, 6);
-  if (audio === 'dub' && queries[0]) queries.push(`${queries[0]} Dub`);
+  const name = media.title.english || media.title.romaji;
   const fitting = (l: ExtSearchItem[]) => rankMatches(l, media, audio).filter((x) => x.fit >= 0.85);
-  const { pool } = await gatherSearch(extId, queries, (l) => {
+  const { pool } = await searchFor(extId, media, { audio, extra: audio === 'dub' && name ? [`${name} Dub`] : [], good: (l) => {
     const fit = fitting(l).filter((x) => isDubTitle(x.item.title) === (audio === 'dub'));
     if (!fit.length) return fitting(l).length ? 'soon' : undefined;
     return fit[0].fit >= SURE ? 'now' : 'soon';
-  });
+  } });
   const good = fitting(pool).map((x) => x.item);
   const dubbed = good.find((x) => isDubTitle(x.title));
   const plain = good.find((x) => !isDubTitle(x.title));

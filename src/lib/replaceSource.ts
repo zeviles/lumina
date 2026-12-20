@@ -2,7 +2,8 @@
 // installed sources first, then the extensions in your repositories (trial-installed, removed again unless kept).
 import { getState } from '../state';
 import type { ExtMeta } from '../types';
-import { callIsMetadataOnly, latestPage, normalizeTitle, playableUrl, popularPage, rankStreams, sortStreams, sourceChapters, sourceDown, sourceEpisodes, sourcePages, sourceStreams, supports, usableExtensions, withoutChecks } from './extensions';
+import { parseTitle } from './titleMatch';
+import { callIsMetadataOnly, latestPage, playableUrl, popularPage, rankStreams, sortStreams, sourceChapters, sourceDown, sourceEpisodes, sourcePages, sourceStreams, supports, usableExtensions, withoutChecks } from './extensions';
 import { reallyPlays } from './playCheck';
 import { availableMap, refreshRepos } from './repos';
 import { addTrial, dropTrial, firstHit } from './sourceFinder';
@@ -27,7 +28,7 @@ const AT_ONCE = 3;
 const LIMIT_MS = 75_000;
 
 /** "nHentai.com (unoriginal)" and "NHentai" are the same thing to a reader. */
-const plainName = (e: ExtMeta) => normalizeTitle(e.name.replace(/\(.*?\)/g, '').replace(/\.(com|net|org|to|tv|me|io|xxx|cc)\b/gi, ''));
+const plainName = (e: ExtMeta) => parseTitle(e.name.replace(/\(.*?\)/g, '').replace(/\.(com|net|org|to|tv|me|io|xxx|cc)\b/gi, '')).joined;
 const anyLang = (l: string) => l === 'all' || l === 'multi';
 
 /** How alike two extensions are (lower is closer), or null when one can't stand in for the other. */
