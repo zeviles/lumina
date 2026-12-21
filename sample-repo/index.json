@@ -39,13 +39,13 @@
     {
       "id": "internet-archive-comics",
       "name": "Internet Archive comics (free licenses)",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "type": "manga",
       "lang": "en",
       "nsfw": false,
       "description": "Public-domain and Creative Commons comics from archive.org.",
       "script": "internet-archive-comics.js",
-      "sha256": "f83bf637ffd70505bffa56dc7ed52541776887f3e5d4986c8ffde1a3a2affeb0"
+      "sha256": "90802ead7f2f977b0d16c82bb63e49c5c57b5070750c91aa3fb64458231e5747"
     }
   ]
 }

@@ -1283,7 +1283,12 @@ export function Player(props: PlayerProps) {
     const stops: number[] = [];
     // A video that is one file: its own sign that data comes in.
     let fileAt = 0;
-    const onProgress = () => void (fileAt = Date.now());
+    // A file that is coming in counts like a piece of a playlist: the watchdog only leaves a server that sends nothing.
+    const onProgress = () => void (fileAt = pieceAt.current = Date.now());
+    // Nothing has come in yet: counted from now, not as "for ever". A server that takes 8 s to answer (archive.org)
+    // was left at once as dead, and with no other server the video never played.
+    const begun = Date.now();
+    const quiet = (now: number) => now - Math.max(pieceAt.current, begun);
     v.addEventListener('progress', onProgress);
     const onSeek = () => void (jumped = Date.now());
     v.addEventListener('seeking', onSeek);
@@ -1374,7 +1379,7 @@ export function Player(props: PlayerProps) {
           stop();
           return switchTo(next, rank.streams);
         }
-        if (speed(cur) === 0 && now - pieceAt.current > 30_000) {
+        if (speed(cur) === 0 && quiet(now) > 30_000) {
           // This server is gone, and so are the others here.
           stop();
           return failover(started ? 'This stream stopped.' : 'This stream did not start.');
@@ -1383,7 +1388,7 @@ export function Player(props: PlayerProps) {
           stop();
           return void takeStandby();
         }
-      } else if (check?.done && now - pieceAt.current > 30_000) {
+      } else if (check?.done && quiet(now) > 30_000) {
         stop();
         return failover('This stream stopped.');
       }
