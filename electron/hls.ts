@@ -102,7 +102,7 @@ export function subToVtt(raw: string): string {
       const parts = line.slice(9).split(',');
       const rawBody = parts.slice(iT).join(',');
       if (/\{[^}]*\\p[1-9]/.test(rawBody)) continue; // drawings for on-screen signs, not words
-      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').trim();
+      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').replace(/\n\s*\n/g, '\n').trim(); // an empty line would end the cue
       if (body) cues.push(`${assTime(parts[iS])} --> ${assTime(parts[iE])}\n${body}`);
     }
     return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';

@@ -2638,6 +2638,8 @@ function registerIpc() {
     const prev = (req.retryId && downloads().find((t) => t.id === req.retryId)) || downloads().find(same);
     if (prev) {
       if (prev.status === 'done' || prev.status === 'queued' || prev.status === 'downloading' || active.has(prev.id)) return prev;
+      // Sub and Dub can have the same length, quality and server: what is saved of one must never be continued with the other.
+      if (req.audio && prev.audio && req.audio !== prev.audio && prev.resumeSig) prev.resumeSig = 'other audio';
       Object.assign(prev, { status: 'queued', error: undefined, source: req.source ?? prev.source, audio: req.audio ?? prev.audio, quality: req.stream?.quality ?? prev.quality, maxHeight: req.maxHeight ?? prev.maxHeight });
       if (!req.pages && req.stream) prev.kind = req.stream.type ?? 'mp4';
       pushTask(prev, true);

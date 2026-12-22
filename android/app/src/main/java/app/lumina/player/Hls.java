@@ -237,7 +237,7 @@ final class Hls {
             for (int k = iT + 1; k < parts.length; k++) rawBody.append(',').append(parts[k]);
             String b = rawBody.toString();
             if (b.matches("(?s).*\\{[^}]*\\\\p[1-9].*")) continue; // drawings for on-screen signs, not words
-            String body = b.replaceAll("\\{[^}]*\\}", "").replaceAll("(?i)\\\\N", "\n").replace("\\h", " ").trim();
+            String body = b.replaceAll("\\{[^}]*\\}", "").replaceAll("(?i)\\\\N", "\n").replace("\\h", " ").replaceAll("\n\\s*\n", "\n").trim(); // an empty line would end the cue
             if (!body.isEmpty()) out.append(assTime(parts[iS])).append(" --> ").append(assTime(parts[iE])).append('\n').append(body).append("\n\n");
         }
         return out.toString();

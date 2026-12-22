@@ -207,7 +207,12 @@ export async function checkLibraryUpdates(notify = true): Promise<number> {
 }
 
 // ───────────── Backup / restore ─────────────
-const b64 = (u: Uint8Array) => btoa(String.fromCharCode(...u));
+/** In pieces: handing a whole backup to one call overflows the stack from about 120 KB, and encrypted backups failed. */
+const b64 = (u: Uint8Array) => {
+  let bin = '';
+  for (let i = 0; i < u.length; i += 0x8000) bin += String.fromCharCode(...u.subarray(i, i + 0x8000));
+  return btoa(bin);
+};
 const unb64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
 async function deriveKey(password: string, salt: Uint8Array) {

@@ -5,7 +5,7 @@
 import { dropOwnSubs } from './ownSubs';
 import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
-import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourcePages, sourceStreams } from './extensions';
+import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourceEpisodes, sourcePages, sourceStreams } from './extensions';
 import { qualityNum, splitAudio } from './audio';
 import { getState } from '../state';
 import { fetchMedia } from './anilist';
@@ -366,7 +366,10 @@ export async function retryDownload(task: DownloadTask): Promise<StartResult> {
   else forgetStreams(src.extId, src.unitId);
   const target: DownloadTarget = { extId: src.extId, itemId: src.itemId, mediaId: task.mediaId, title: task.title, cover: task.cover, total: task.totalEpisodes };
   if (kindOf(task) === 'manga') return downloadChapter(target, { id: src.unitId, number: task.episode, title: task.episodeTitle });
-  return downloadEpisode(target, { id: src.unitId, number: task.episode, title: task.episodeTitle }, task.audio, task.maxHeight ?? 0);
+  // Some sources only say in their episode list that an episode is a Dub, not on the video: without that the retry
+  // took it for unknown and refused.
+  const listed = task.audio === 'dub' && src.itemId ? (await sourceEpisodes(src.extId, src.itemId, 'dub').catch(() => null))?.find((e) => e.id === src.unitId) : undefined;
+  return downloadEpisode(target, { id: src.unitId, number: task.episode, title: task.episodeTitle, audio: listed?.audio }, task.audio, task.maxHeight ?? 0);
 }
 
 /** Retries every failed download (of one title, or all), two at a time. Returns how many restarted and failed. */

@@ -1166,7 +1166,7 @@ export function toVtt(text: string): string {
       const rawBody = parts.slice(iT).join(',');
       // Vector drawings (\p1…): shapes for on-screen signs, not words.
       if (/\{[^}]*\\p[1-9]/.test(rawBody)) continue;
-      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').trim();
+      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').replace(/\n\s*\n/g, '\n').trim(); // an empty line would end the cue
       if (body) cues.push(`${ts(parts[iS])} --> ${ts(parts[iE])}\n${body}`);
     }
     return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';

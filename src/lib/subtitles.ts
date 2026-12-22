@@ -33,6 +33,7 @@ const ALIASES: Record<string, string> = {
   hungarian: 'hu', hun: 'hu', hu: 'hu',
   romanian: 'ro', rum: 'ro', ron: 'ro', ro: 'ro',
   ukrainian: 'uk', ukr: 'uk', uk: 'uk',
+  bulgarian: 'bg', bul: 'bg', bg: 'bg',
   persian: 'fa', farsi: 'fa', per: 'fa', fas: 'fa', fa: 'fa',
   tagalog: 'tl', filipino: 'tl', fil: 'tl', tl: 'tl',
   bengali: 'bn', ben: 'bn', bn: 'bn',
@@ -127,6 +128,20 @@ const SCRIPTS: [RegExp, string][] = [
   [/[Ͱ-Ͽ]/g, 'el'],
 ];
 
+/** Languages that share a script, told apart by letters only one of them uses. Undefined when none stands out. */
+function withinScript(code: string, text: string, letters: number): string | undefined {
+  const share = (re: RegExp) => (text.match(re) ?? []).length / letters;
+  if (code === 'ru') {
+    if (share(/[іїєґ]/gi) > 0.01) return share(/[ыэёў]/gi) > 0.01 ? undefined : 'uk'; // both: Belarusian
+    return share(/[ыэё]/gi) > 0.005 && share(/[әғқңөұүһ]/gi) < 0.005 ? 'ru' : undefined;
+  }
+  if (code === 'ar') {
+    if (share(/[ٹڈڑںےہ]/g) > 0.02) return 'ur';
+    return share(/[پچژگی]/g) > 0.02 ? 'fa' : 'ar';
+  }
+  return code;
+}
+
 /** The language of this subtitle text, when the text makes it clear; else undefined. */
 export function detectLang(vtt: string): string | undefined {
   const text = vtt
@@ -143,7 +158,7 @@ export function detectLang(vtt: string): string | undefined {
     const n = (text.match(re) ?? []).length;
     if (n > best[1]) best = [code, n];
   }
-  if (best[1] > letters * 0.3) return best[0] === 'zh' && (text.match(/[぀-ヿ]/g) ?? []).length > best[1] * 0.05 ? 'ja' : best[0];
+  if (best[1] > letters * 0.3) return best[0] === 'zh' && (text.match(/[぀-ヿ]/g) ?? []).length > best[1] * 0.05 ? 'ja' : withinScript(best[0], text, letters);
   const words = text.toLowerCase().split(/[^\p{L}']+/u).filter(Boolean);
   if (words.length < 60) return undefined;
   const counts = new Map<string, number>();
@@ -169,11 +184,14 @@ export function nameTracks<T extends { label?: string; lang?: string; url?: stri
   const named = list.map((s, i) => {
     const raw = `${s.label ?? ''}`.trim();
     const claimed = langCode(s.lang, raw, s.url?.split(/[?#]/)[0].split('/').pop()?.replace(/\.[a-z0-9]+$/i, ''));
-    const seen = detected[i];
+    // Malay and Indonesian share their common words: the text can't correct a track that says it's Malay.
+    const seen = detected[i] === 'id' && claimed === 'ms' ? undefined : detected[i];
     // Same base language: keep the source's (it may carry a region). Different: the text is right.
     const code = seen && (!claimed || claimed.split('-')[0] !== seen) ? seen : claimed;
     const extras: string[] = [];
-    const info = `${raw} ${s.lang ?? ''} ${code ?? ''}`;
+    const all = `${raw} ${s.lang ?? ''} ${code ?? ''}`;
+    // "hi" is hearing impaired in a label, but also the code for Hindi.
+    const info = claimed === 'hi' || code === 'hi' ? all.replace(/\bhi\b/gi, ' ') : all;
     for (const [re, word] of KINDS) {
       if (!re.test(info) || extras.includes(word)) continue;
       if (word === 'Signs' || word === 'Songs') if (extras.includes('Signs & Songs')) continue;

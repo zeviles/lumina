@@ -111,6 +111,9 @@ final class Downloader {
                 prev.put("status", "queued");
                 prev.remove("error");
                 if (req.has("source")) prev.put("source", req.getJSONObject("source"));
+                // Sub and Dub can have the same length, quality and server: what is saved of one must never be continued with the other.
+                String had = prev.optString("audio"), wants = req.optString("audio");
+                if (!had.isEmpty() && !wants.isEmpty() && !had.equals(wants) && !prev.optString("resumeSig").isEmpty()) prev.put("resumeSig", "other audio");
                 if (req.has("audio")) prev.put("audio", req.optString("audio"));
                 if (reqPages == null) prev.put("kind", stream.optString("type", "mp4"));
                 if (stream.has("quality")) prev.put("quality", stream.optString("quality"));

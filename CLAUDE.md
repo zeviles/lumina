@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.13 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.14 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -44,6 +44,7 @@ Only when the owner says to release. One release covers Windows and Android; a r
 ## Downloads
 - **Engines**: `electron/main.ts` and `Downloader.java` (keep their rules the same) run two at a time; cancel and retry is pause and resume. The list lives in `src/lib/downloads.ts`.
 - **Errors**: a request carries every server of the episode (`stream` + `others`, order in `downloadOrder`). 429/503 means fewer requests at once and a pause; a server that stays refused is left for the next. Links that run out halfway stop the download, and `heal` in `downloads.ts` retries with fresh links, then from another source (not for a hand-picked one). `resumeSig` decides whether saved pieces still fit. Some servers label video pieces `text/html`: look at the bytes, not the label.
+- **Sub and Dub** of an episode can have the same length, quality and server, so `resumeSig` can't tell them apart: both `start`s make it invalid when the audio changes. Up to 1.0.13 the two were joined into one file.
 - **Whole series** (`src/lib/seriesDownload.ts`, dialog `SeriesDialog.tsx`, series listing `series.ts`): titles wait in `state.downloadQueue` (device only, not in backups). Video links expire, so an episode's links are only asked for when fewer than 4 downloads are active. Keeps 500 MB free.
 - **Size prediction** (`sizeEstimate.ts`): measured from a few pieces of a real stream, else from your own downloads, else usual sizes. `bestVariant` (`hls.ts` and `Hls.java`, keep both the same) applies the quality cap.
 - **Subtitles**: both downloaders convert every format with `subToVtt` (`electron/hls.ts`, `Hls.java`, keep the same as `toVtt` in `extensions.ts`); ASS used to be saved broken. Files you add to a download live in IndexedDB (`ownSubs.ts`), not in its folder. The subtitle delay is kept per show and source (`lumina.subDelay.v1`).
