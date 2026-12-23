@@ -187,8 +187,14 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     return () => clearTimeout(t);
   }, [loading, hasNext, error, results]);
 
+  /** A genre you take off must stay off: the page's own address would bring it back when you return here. */
+  const changeGenres = (next: string[]) => {
+    setGenres(next);
+    if (initialGenre && !next.includes(initialGenre)) navigate({ name: 'search', q }, true);
+  };
+  /** Everything that narrows the results, the remembered choices (origin, 18+ only) included. */
   const reset = () => {
-    setGenres([]);
+    changeGenres([]);
     setNotGenres([]);
     setFormat('');
     setSeason('');
@@ -196,11 +202,13 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     setStatus('');
     setMinScore(0);
     setNotOnList(false);
+    setCountry('');
+    if (adult === 'only') setAdult('safe');
   };
   /** Genre chips: off → include → exclude → off. */
   const cycleGenre = (g: string) => {
     if (genres.includes(g)) {
-      setGenres(genres.filter((x) => x !== g));
+      changeGenres(genres.filter((x) => x !== g));
       setNotGenres([...notGenres, g]);
     } else if (notGenres.includes(g)) setNotGenres(notGenres.filter((x) => x !== g));
     else setGenres([...genres, g]);
@@ -214,7 +222,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const allGenres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
   // What's narrowing the results, as removable chips.
   const chips: { key: string; label: string; off: () => void; neg?: boolean }[] = [
-    ...genres.map((g) => ({ key: 'g' + g, label: g, off: () => setGenres(genres.filter((x) => x !== g)) })),
+    ...genres.map((g) => ({ key: 'g' + g, label: g, off: () => changeGenres(genres.filter((x) => x !== g)) })),
     ...notGenres.map((g) => ({ key: 'n' + g, label: `No ${g}`, neg: true, off: () => setNotGenres(notGenres.filter((x) => x !== g)) })),
     ...(format ? [{ key: 'f', label: (formats as Record<string, string>)[format] ?? format, off: () => setFormat('') }] : []),
     ...(status ? [{ key: 's', label: STATUSES(manga).find(([k]) => k === status)?.[1] ?? status, off: () => setStatus('') }] : []),
@@ -223,8 +231,11 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       : []),
     ...(minScore ? [{ key: 'sc', label: `${minScore}%+`, off: () => setMinScore(0) }] : []),
     ...(notOnList && loggedIn ? [{ key: 'l', label: 'Not on my list', off: () => setNotOnList(false) }] : []),
+    // These two are remembered between visits, so they must be seen: "Manga" alone hides every manhwa.
+    ...(manga && country ? [{ key: 'c', label: `${ORIGINS.find(([k]) => k === country)?.[1] ?? country} only`, off: () => setCountry('') }] : []),
+    ...(showAdult && adult === 'only' ? [{ key: 'a', label: '18+ only', off: () => setAdult('safe') }] : []),
   ];
-  const filtersOn = chips.length > 0 || (manga && !!country) || adult === 'only';
+  const filtersOn = chips.length > 0;
   const shown = results.filter((m) => visible(m) && (!manga || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
   const sortLabel = SORTS.find(([k]) => k === sort)?.[1] ?? 'Popular';
   const noun = manga ? (country === 'KR' ? 'manhwa' : country === 'CN' ? 'manhua' : 'manga') : 'anime';
@@ -444,7 +455,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       {loading && !shown.length && <SkeletonCards count={18} />}
       {!loading && !hasNext && !shown.length && !error && (
         <div className="center-pad muted">
-          No results.{' '}
+          {filtersOn ? 'No results with these filters.' : 'No results.'}{' '}
           {filtersOn && (
             <button className="link-btn" onClick={reset}>
               Clear filters
