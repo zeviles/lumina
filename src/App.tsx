@@ -68,6 +68,7 @@ const Player = lazy(() => loadPlayer().then((m) => ({ default: m.Player })));
 const Reader = lazy(() => loadReader().then((m) => ({ default: m.Reader })));
 setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
 import { KindToggle, Spinner } from './components/ui';
+import { likelyFirst } from './lib/autoSource';
 import { setWatching, warmExtensions } from './lib/extensions';
 import { retryFailed } from './lib/downloads';
 import { startOfflineProgress } from './lib/offlineProgress';
@@ -216,7 +217,7 @@ function useBackgroundJobs() {
     const stopAppUpdates = startAppUpdateChecks();
     // The relay list on GitHub (device sync and parties): read now, then hourly and when back in front.
     startRelayList();
-    warmExtensions();
+    warmExtensions(likelyFirst());
     const discover = setTimeout(() => void pages.search().then((m) => m.warmDiscover(), () => {}), 3500);
     const offParty = beforeClose(partyClosing);
     // Lumina closed in the middle of a watch party (a crash, the phone clearing memory): offer the way back.

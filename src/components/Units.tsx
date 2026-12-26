@@ -1,7 +1,7 @@
 import { useMixVersion } from '../lib/mix';
 import { SourceImg } from './Cover';
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
 import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
 import { prepareEpisode } from '../lib/autoSource';
@@ -71,6 +71,18 @@ export interface UnitTarget {
   progress: number;
 }
 
+/**
+ * The list of the source that is picked now (`of`). Another one picked: its own list from that very render on, so
+ * what you press never belongs to the source before it.
+ */
+function useListOf<T>(of: string, saved: () => T[] | null): [T[] | null, (list: T[] | null) => void] {
+  const [st, setSt] = useState(() => ({ of, list: saved() }));
+  let cur = st;
+  if (st.of !== of) setSt((cur = { of, list: saved() }));
+  const set = useCallback((list: T[] | null) => setSt((x) => (x.of === of ? { of, list } : x)), [of]);
+  return [cur.list, set];
+}
+
 export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   // Filled in from other sources, or no longer: the list is read again.
   const mixed = useMixVersion();
@@ -78,7 +90,8 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
-  const [episodes, setEpisodes] = useState<ExtEpisode[] | null>(() => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
+  // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
+  const [episodes, setEpisodes] = useListOf(`${t.extId}|${t.itemId}|${audio}`, () => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   const dlTasks = useDownloadTasks();
@@ -112,13 +125,8 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
     [episodes, meta],
   );
 
-  const listed = useRef('');
   useEffect(() => {
     let alive = true;
-    // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
-    const same = `${t.extId}|${t.itemId}|${audio}`;
-    if (listed.current !== same) setEpisodes(sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
-    listed.current = same;
     setError('');
     sourceEpisodes(t.extId, t.itemId, audio)
       .then((eps) => alive && setEpisodes(sortByNumber(eps ?? [])))
@@ -126,7 +134,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
     return () => {
       alive = false;
     };
-  }, [t.extId, t.itemId, audio, reload, mixed]);
+  }, [t.extId, t.itemId, audio, reload, mixed, setEpisodes]);
 
   // Video links are fetched ahead of time: the next episode once the list is here, others when you point at
   // them. Opening one then starts with the links already in hand.
@@ -292,7 +300,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
   const installed = useAppState((s) => s.installed);
   const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const readPos = useAppState((s) => s.readPos);
-  const [chapters, setChapters] = useState<ExtChapter[] | null>(() => sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
+  const [chapters, setChapters] = useListOf(`${t.extId}|${t.itemId}`, () => sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
   const dlTasks = useDownloadTasks();
@@ -315,11 +323,8 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     if (el && volsRef.current) volsRef.current.scrollLeft = el.offsetLeft - volsRef.current.clientWidth / 2 + el.clientWidth / 2;
   }, [view, vols, chapters, openVol]);
 
-  const listed = useRef('');
   useEffect(() => {
     let alive = true;
-    if (listed.current !== `${t.extId}|${t.itemId}`) setChapters(sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
-    listed.current = `${t.extId}|${t.itemId}`;
     setError('');
     sourceChapters(t.extId, t.itemId)
       .then((ch) => alive && setChapters(sortByNumber(ch ?? [])))
@@ -327,7 +332,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     return () => {
       alive = false;
     };
-  }, [t.extId, t.itemId, reload, mixed]);
+  }, [t.extId, t.itemId, reload, mixed, setChapters]);
 
   const read = (index: number) => {
     if (!chapters) return;

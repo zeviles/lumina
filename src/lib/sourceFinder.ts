@@ -217,10 +217,15 @@ export async function fitToPart(media: Media, extId: string, itemId: string, aud
     if ((await sourceEpisodes(extId, itemId, audio).catch(() => [null])).length) return null;
     itemId = baseItemId(itemId);
   }
-  const seasons = await seasonsSoon(media.id);
+  // Both asked at once. An entry that starts at 1 and isn't longer than this title is right as it is, whatever the
+  // seasons are (cutFor says the same): waiting for AniList there held a search up by 6 s.
+  const soon = seasonsSoon(media.id);
+  const eps = await sourceEpisodes(extId, itemId, audio).catch(() => [] as ExtEpisode[]);
+  const nums = eps.map((e) => e.number).filter((n) => n > 0);
+  if (!nums.length || (media.episodes && Math.min(...nums) <= 1 && Math.max(...nums) <= media.episodes)) return null;
+  const seasons = await soon;
   const at = seasons.findIndex((x) => x.id === media.id);
   if (at < 0) return null;
-  const eps = await sourceEpisodes(extId, itemId, audio).catch(() => [] as ExtEpisode[]);
   const cut = cutFor(seasons, at, eps.map((e) => e.number), media.episodes ?? undefined);
   return cut ? sliceItemId(itemId, ...cut) : null;
 }

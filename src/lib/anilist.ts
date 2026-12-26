@@ -254,12 +254,13 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
         continue;
       }
       if (res.status !== 429) break;
-      // Rate limited anyway: hold the whole queue as long as AniList asks, then try again (up to 3 times).
-      const wait = Math.min(60, Number(res.headers.get('retry-after')) || 5);
+      // Rate limited anyway: hold the whole queue as long as AniList asks, then try again. The browser often hides how
+      // long that is; it is never more than a minute, which these add up to.
+      const wait = Math.min(60, Number(res.headers.get('retry-after')) || [5, 15, 40][attempt] || 5);
       pausedUntil = Date.now() + wait * 1000;
       remaining = 30;
       resetAt = pausedUntil + 60_000;
-      if (attempt >= 2) throw new Error('AniList is busy right now. Try again in a minute.');
+      if (attempt >= 3) throw new Error('AniList is busy right now. Try again in a minute.');
     }
     let json: { data?: any; errors?: { message?: string }[] };
     try {
@@ -534,7 +535,13 @@ export async function fullMedia(m: Media): Promise<Media> {
 }
 
 /** The same, from any copy saved on this device: for finding sources, which must not wait for AniList. */
-export const savedMedia = (id: number) => fetchMedia(id, false, () => {});
+export function savedMedia(id: number, title?: string, kind: MediaKind = 'anime'): Promise<Media> {
+  const asked: Promise<Media> = fetchMedia(id, false, () => {});
+  if (!title) return asked;
+  // Never opened here and AniList is slow or busy: its name is enough to look for it.
+  const bare = () => peekMedia(id) ?? ({ id, type: kindToType(kind), title: { english: title, romaji: title, native: null }, synonyms: [], genres: [], tags: [] } as unknown as Media);
+  return Promise.race([asked.catch(bare), new Promise<Media>((r) => setTimeout(() => r(bare()), 3000))]);
+}
 export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaDetail) => void) {
   const q = `query ($id: Int) { Media(id: $id) {
     ${MEDIA_FIELDS}

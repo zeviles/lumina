@@ -27,6 +27,12 @@ export function slowLine(): boolean {
   return coverMs > 900 || (!!c && (!!c.saveData || (!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2)));
 }
 
+/** Fine for one video, not for several at once (the browser's figure, in Mbit/s, stops at 10). */
+export function thinLine(): boolean {
+  const d = (navigator as { connection?: { downlink?: number } }).connection?.downlink;
+  return slowLine() || (!!d && d < 6);
+}
+
 /** Nothing loaded over it yet: treated as slow until the first covers say otherwise. */
 const unknownLine = () => !coverMs;
 
@@ -40,6 +46,10 @@ export function coverUrl(url: string, key = '0'): string {
 // and large (460 px, 130 KB).
 const ANILIST = /(anilistcdn\/media\/(?:anime|manga)\/cover\/)(small|medium|large)\//;
 const MANGADEX = /(uploads\.mangadex\.org\/covers\/.+)\.(256|512)\.jpg$/;
+
+// Episode pictures are often 1280 px wide or badly packed: the same sites have small ones next to them.
+const TVDB = /(artworks\.thetvdb\.com\/banners\/.*episodes?\/.+?)(?:_t)?\.jpg$/; // _t: 640 px, a fifth of the size
+const CRUNCHY = /(img1\.ak\.crunchyroll\.com\/i\/.+)_full\.jpg$/; // _large: 200 px, a sixth
 
 /** The sizes of a cover to show one after the other, for a picture `wide` CSS pixels across. */
 export function coverSteps(url: string, wide: number): string[] {
@@ -56,6 +66,8 @@ export function coverSteps(url: string, wide: number): string[] {
     return out;
   }
   if (MANGADEX.test(url)) return need > (want === 'sharp' ? 256 : 400) && !light ? [url.replace(MANGADEX, '$1.256.jpg'), url] : [url.replace(MANGADEX, '$1.256.jpg')];
+  if (TVDB.test(url) && need <= 700) return [url.replace(TVDB, '$1_t.jpg')];
+  if (CRUNCHY.test(url) && (need <= 230 || light)) return [url.replace(CRUNCHY, '$1_large.jpg')];
   return [url];
 }
 

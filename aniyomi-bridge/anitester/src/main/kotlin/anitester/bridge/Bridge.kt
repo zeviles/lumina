@@ -80,7 +80,11 @@ private class Loaded(
 }
 
 private val loaded = ConcurrentHashMap<String, Loaded>()
-private val loadLock = Mutex()
+/** One per APK, so a search doesn't wait until every other extension has been started. */
+private val loadLocks = ConcurrentHashMap<String, Mutex>()
+
+/** Turning an APK into a jar takes a lot of memory: one at a time. */
+private val convertLock = Mutex()
 
 /** Titles and episode names seen so far, so ids can stay plain URLs. */
 private val animeTitles = ConcurrentHashMap<String, String>()
@@ -102,6 +106,9 @@ fun main(args: Array<String>) {
     // Keep stdout for protocol replies only.
     out = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
     System.setOut(System.err)
+    // Java forgets a site's address after 30 s; asking again takes up to a second on a slow line.
+    java.security.Security.setProperty("networkaddress.cache.ttl", "600")
+    java.security.Security.setProperty("networkaddress.cache.negative.ttl", "30")
     AndroidStubs.install() // before anything loads android.view.View
     initApplication()
     Host.send = ::reply
@@ -173,6 +180,7 @@ private suspend fun handle(line: String) {
                 "info" -> info(apk)
                 "call" -> call(apk, req.str("lang"), req.str("method") ?: "", req["args"]?.jsonArray ?: JsonArray(emptyList()))
                 "cookies" -> saveCookies(req)
+                "connect" -> connect(apk, req.str("lang"))
                 "unload" -> {
                     // Closing the loader releases the jar file, so Windows lets Lumina replace or delete it.
                     loaded.remove(apk)?.loader?.close()
@@ -205,6 +213,23 @@ private suspend fun handle(line: String) {
     }
 }
 
+/**
+ * Opens the connection to a source's site, so the first search on it doesn't wait for that (and for Java to load its
+ * network code: 3 s on a fresh start). Extensions share this client's connections. Without the interceptors: a site
+ * with a check in front of it must not start one now.
+ */
+private suspend fun connect(apk: String, lang: String?): JsonElement {
+    val l = load(apk)
+    val base = if (l.isManga) pickBy(l.manga, lang) { it.lang }.baseUrl else pick(l, lang).baseUrl
+    val client = Injekt.get<NetworkHelper>().client.newBuilder()
+        .apply { interceptors().clear() }
+        .callTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+    val ua = Injekt.get<NetworkHelper>().defaultUserAgentProvider()
+    runCatching { client.newCall(okhttp3.Request.Builder().url(base).header("User-Agent", ua).head().build()).execute().close() }
+    return JsonNull
+}
+
 private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.contentOrNull
 
 // ───────────────────────── Loading ─────────────────────────
@@ -213,7 +238,7 @@ private suspend fun load(apkPath: String): Loaded {
     val apk = File(apkPath)
     if (!apk.isFile) error("APK not found: $apkPath")
     loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return it }
-    return loadLock.withLock {
+    return loadLocks.computeIfAbsent(apkPath) { Mutex() }.withLock {
         loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return@withLock it }
         loaded.remove(apkPath)?.loader?.close() // the APK changed: drop the old copy
         val info = PackageTools.getPackageInfo(apk.absolutePath)
@@ -227,7 +252,7 @@ private suspend fun load(apkPath: String): Loaded {
         // Converted jars are cached next to the APK and rebuilt when the APK changes. The ".v2" marks
         // jars that have stack-map frames (Frames.kt); older caches are ignored and rebuilt.
         val jar = File(apk.parentFile, "${apk.nameWithoutExtension}.v7.jar")
-        if (!jar.isFile || jar.lastModified() < apk.lastModified()) {
+        if (!jar.isFile || jar.lastModified() < apk.lastModified()) convertLock.withLock {
             File(apk.parentFile, "${apk.nameWithoutExtension}.jar").delete()
             File(apk.parentFile, "${apk.nameWithoutExtension}.v2.jar").delete()
             File(apk.parentFile, "${apk.nameWithoutExtension}.v3.jar").delete()
@@ -352,7 +377,7 @@ private suspend fun call(apk: String, lang: String?, method: String, args: JsonA
         "getFilters" -> describeFilters(src.getFilterList())
         "getDetails" -> details(argStr(0), src.getAnimeDetails(anime(argStr(0))))
         "getEpisodes" -> episodes(episodeList(src, argStr(0)))
-        "getStreams" -> streams(src, argStr(0), argStr(1))
+        "getStreams" -> if (argStr(2) == "first") firstStreams(src, argStr(0), argStr(1)) else streams(src, argStr(0), argStr(1))
         else -> error("Aniyomi extensions don't implement $method()")
     }
 }
@@ -478,7 +503,34 @@ private fun audioOf(label: String): String? {
 private val hosterAudio = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Video, String>())
 private fun audioOf(v: Video): String? = audioOf(v.quality) ?: hosterAudio[v]
 
+/** Links being collected right now, by source, episode and audio: the first good server's videos, before the rest is in. */
+private val firstServers = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<List<Video>>>()
+private fun firstKey(src: AnimeHttpSource, ep: String, want: String) = "${src.id}|$want|$ep"
+
+/**
+ * The first server of a getStreams that is running, as soon as it has given the audio asked for in full quality. Starts
+ * nothing itself; an empty list when there is no such server.
+ */
+private suspend fun firstStreams(src: AnimeHttpSource, ep: String, want: String): JsonArray {
+    val key = firstKey(src, ep, want)
+    val d = firstServers.computeIfAbsent(key) { kotlinx.coroutines.CompletableDeferred() }
+    val list = kotlinx.coroutines.withTimeoutOrNull(30_000) { d.await() }
+    if (list == null) firstServers.remove(key, d)
+    return describe(src, list.orEmpty())
+}
+
 private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): List<Video> {
+    val key = firstKey(src, ep.url, want)
+    val first = firstServers.computeIfAbsent(key) { kotlinx.coroutines.CompletableDeferred() }
+    try {
+        return videosOf(src, ep, want, first)
+    } finally {
+        first.complete(emptyList()) // nobody waits for longer than this takes
+        firstServers.remove(key, first)
+    }
+}
+
+private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String, first: kotlinx.coroutines.CompletableDeferred<List<Video>>): List<Video> {
     // Only extensions that implement the hoster API use it; the rest resolve videos per episode.
     if (!overrides(src, "getHosterList", "hosterListParse", "hosterListRequest")) return src.getVideoList(ep)
     val hosters = try {
@@ -489,7 +541,7 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
     }
     // All servers at once, each with its own time limit. Once one server has given videos, the others get a
     // short grace period and whatever has answered by then is used: the episode starts in a few seconds
-    // instead of waiting on the slowest server (up to 25 s). Order is kept. While nothing has come in the audio
+    // instead of waiting on the slowest server (up to 25 s). (To begin with, the first good one will do: firstStreams.) Order is kept. While nothing has come in the audio
     // asked for (dub servers often answer after the sub ones), the others get longer: up to 15 s.
     val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
     val videos = kotlinx.coroutines.coroutineScope {
@@ -512,6 +564,8 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
                         names[i]?.let { a -> list.forEach { v -> hosterAudio[v] = a } }
                         got.set(i, list)
                         if (list.isNotEmpty()) firstOk.complete(Unit)
+                        val mine = list.filter { v -> audioOf(v).let { a -> want.isEmpty() || a == want || a == "dual" } }
+                        if (mine.any { FULL_HD.containsMatchIn(it.quality) }) first.complete(mine)
                     }
                 } catch (t: Throwable) {
                     if (t is kotlinx.coroutines.CancellationException) throw t
@@ -554,6 +608,7 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
     return videos
 }
 
+private val FULL_HD = Regex("""(?<!\d)(?:1080|1440|2160)p?(?!\d)|(?<![a-z0-9])4k(?![a-z])""", RegexOption.IGNORE_CASE)
 private val HLS_URL = Regex("""m3u8|/hls/|playlist""", RegexOption.IGNORE_CASE)
 private val FILE_URL = Regex("""\.(mp4|mkv|webm|mov|avi)(\?|#|$)""", RegexOption.IGNORE_CASE)
 
@@ -577,7 +632,11 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: Stri
         url = episodeUrl
         name = episodeNames[episodeUrl] ?: ""
     }
-    val resolved = videosOf(src, ep, want).mapNotNull { v ->
+    return describe(src, videosOf(src, ep, want))
+}
+
+private suspend fun describe(src: AnimeHttpSource, videos: List<Video>): JsonArray {
+    val resolved = videos.mapNotNull { v ->
         val url = v.videoUrl?.takeIf { it.isNotBlank() }
             ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
         url?.let { v to it }

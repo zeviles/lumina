@@ -36,6 +36,8 @@ export interface Report {
   silent: string[];
   /** Is there a Sub, a Dub? undefined = not known. */
   has: { sub?: boolean; dub?: boolean };
+  /** Not there on the sources that say what they have; others don't say. */
+  unsure: Partial<Record<Audio, boolean>>;
   busy: '' | 'sources' | 'audio' | 'repos';
   repos?: { done: number; of: number };
 }
@@ -164,7 +166,7 @@ async function look(media: Media, kind: Kind, o: SurveyOptions): Promise<Report 
   const auto = !isManualSource(media.id);
   const sources = sourcesFor(media, kind);
   const known = await whereIs(media.id, kind);
-  const r: Report = { kind, audio, expected: 0, guessed: false, own: [], filled: [], missing: [], holders: [], asked: sources.length, silent: [], has: {}, busy: 'sources' };
+  const r: Report = { kind, audio, expected: 0, guessed: false, own: [], filled: [], missing: [], holders: [], asked: sources.length, silent: [], has: {}, unsure: {}, busy: 'sources' };
   const say = () => alive() && o.onReport?.({ ...r });
   const count = () => {
     const s = getState();
@@ -191,7 +193,7 @@ async function look(media: Media, kind: Kind, o: SurveyOptions): Promise<Report 
   const old = running(media);
   await each(sources.filter((e) => !(fresh(known[e.id], old) && (known[e.id].none || known[e.id].nums))), slow ? 2 : 6, async (ext) => {
     if (!alive()) return;
-    const ok = await within(ask(media, kind, ext), 30_000).catch(() => false);
+    const ok = await within(ask(media, kind, ext), 20_000).catch(() => false);
     if (!ok) r.silent.push(ext.name);
     count();
     say();
@@ -241,14 +243,22 @@ async function look(media: Media, kind: Kind, o: SurveyOptions): Promise<Report 
     say();
     for (const a of ['sub', 'dub'] as Audio[]) {
       const seen = () => r.holders.some((h) => h.held[a]);
+      // Said as soon as one of them has answered: another may want a captcha first, or never answer.
+      const tell = () => {
+        const no = r.holders.filter((h) => h.held[a] === false).length;
+        r.has[a] = seen() ? true : no ? false : undefined;
+        r.unsure[a] = no < r.holders.length;
+        say();
+      };
+      tell();
       if (!seen()) {
         await each(r.holders.filter((h) => h.held[a] === undefined), slow ? 1 : 3, async (h) => {
-          if (alive() && !seen()) await hears(media.id, h.ext.id, h.held, a);
+          if (!alive() || seen()) return;
+          await hears(media.id, h.ext.id, h.held, a);
+          if (alive()) tell();
         });
       }
       if (!alive()) return null;
-      r.has[a] = seen() ? true : r.holders.length && r.holders.every((h) => h.held[a] === false || (a === 'dub' && h.held.sub)) ? false : undefined;
-      say();
     }
   }
 
@@ -318,9 +328,9 @@ export interface ChapterFound {
   pages: ExtPageImage[];
 }
 /** This chapter from another source, with its pages: your sources first, then your repositories. */
-export async function chapterElsewhere(mediaId: number, number: number, skip: string, alive: () => boolean = () => true): Promise<ChapterFound | null> {
+export async function chapterElsewhere(mediaId: number, title: string, number: number, skip: string, alive: () => boolean = () => true): Promise<ChapterFound | null> {
   if (mediaId <= 0 || isManualSource(mediaId)) return null;
-  const media = await savedMedia(mediaId);
+  const media = await savedMedia(mediaId, title, 'manga');
   const from = getState().installed[skip]?.lang;
   const get = async (ext: ExtMeta, itemId: string): Promise<ChapterFound | null> => {
     const chapter = (await ownChapters(ext.id, itemId)).find((c) => c.number === number);

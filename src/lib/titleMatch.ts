@@ -150,6 +150,19 @@ const near = (a: string, b: string) => {
   return k > 0 && a[0] === b[0] && edits(a, b, k) <= k;
 };
 
+/** Two to four words of `l` in a row that make `w` when written together: the first and last of them (the last such run). */
+function run(l: string[], w: string): [number, number] | null {
+  for (let i = l.length - 2; i >= 0; i--) {
+    if (!w.startsWith(l[i])) continue;
+    let s = l[i];
+    for (let j = i + 1; j < l.length && j < i + 4 && s.length < w.length; j++) {
+      s += l[j];
+      if (s === w) return [i, j];
+    }
+  }
+  return null;
+}
+
 /** Which words of `a` are found in `b`, in any order; words written together on one side count ("Re Zero" / "ReZero"). */
 function covered(a: string[], b: string[]): { hit: Set<number>; soft: number } {
   const hit = new Set<number>();
@@ -163,17 +176,14 @@ function covered(a: string[], b: string[]): { hit: Set<number>; soft: number } {
       free.set(w, n - 1);
     }
   });
-  const left = [...free].flatMap(([w, n]) => Array.from({ length: n }, () => w));
-  const runs = (l: string[]) => {
-    const out = new Map<string, number[]>();
-    for (let i = 0; i < l.length; i++) for (let j = i + 1; j < Math.min(l.length, i + 4); j++) out.set(l.slice(i, j + 1).join(''), Array.from({ length: j - i + 1 }, (_, k) => i + k));
-    return out;
-  };
-  if (hit.size < a.length && left.length) {
-    const ra = runs(a);
-    for (const w of left) for (const i of ra.get(w) ?? []) hit.add(i);
-    const rb = runs(b);
-    a.forEach((w, i) => !hit.has(i) && rb.has(w) && hit.add(i));
+  if (hit.size === a.length) return { hit, soft };
+  const left = [...free].flatMap(([w, n]) => (n > 1 ? Array.from({ length: n }, () => w) : n ? [w] : []));
+  if (left.length) {
+    for (const w of left) {
+      const at = run(a, w);
+      if (at) for (let i = at[0]; i <= at[1]; i++) hit.add(i);
+    }
+    a.forEach((w, i) => !hit.has(i) && run(b, w) && hit.add(i));
     a.forEach((w, i) => {
       if (hit.has(i)) return;
       const at = left.findIndex((x) => near(w, x));
@@ -360,6 +370,19 @@ export function ownNames(m: Named, more: string[], rivals: Named[]): string[] {
  * a title that fits one of them better is theirs. null when they aren't known.
  */
 export function fitOf(m: Named, title: string, rivals: Named[] | null, year?: number): number {
+  // The same results come back for every name that is searched, on every source.
+  let lists = fits.get(m);
+  if (!lists) fits.set(m, (lists = new WeakMap()));
+  let had = lists.get(rivals ?? ALONE);
+  if (!had || had.size > 3000) lists.set(rivals ?? ALONE, (had = new Map()));
+  const key = `${year ?? ''}|${title}`;
+  let s = had.get(key);
+  if (s === undefined) had.set(key, (s = fit(m, title, rivals, year)));
+  return s;
+}
+const ALONE = {};
+const fits = new WeakMap<Named, WeakMap<object, Map<string, number>>>();
+function fit(m: Named, title: string, rivals: Named[] | null, year?: number): number {
   const names = namesOf(m);
   let s = against(m, names, title);
   const t = parseTitle(title);

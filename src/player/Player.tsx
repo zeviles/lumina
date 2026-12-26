@@ -327,6 +327,7 @@ export function Player(props: PlayerProps) {
   const scrubOn = useAppState((s) => s.settings.scrubPreview);
   const skippedRef = useRef(new Set<number>());
   const prefetched = useRef(false);
+  const linked = useRef(false);
   /** Asked the source again after every stream failed (a kept list whose links expired): once per episode. */
   const [freshTry, setFreshTry] = useState(0);
   const refetched = useRef<{ key: string; at: number }>({ key: '', at: 0 });
@@ -567,6 +568,7 @@ export function Player(props: PlayerProps) {
     streamFor.current = key;
     syncedRef.current = false;
     prefetched.current = false;
+    linked.current = false;
     skippedRef.current = new Set();
     if (!swapRef.current) {
       // A new episode. (A Sub/Dub swap keeps them, and fetches again if the new stream is another length.)
@@ -583,6 +585,21 @@ export function Player(props: PlayerProps) {
     setError('');
     setLoading(true);
     setPhase('streams');
+    // Just checked: it starts on that one at once. The other servers join behind it when the whole list is there.
+    const ready = checkedStreams(props.extId, ep!.id, audio);
+    if (ready?.length) {
+      setStreams(ready);
+      setStreamIdx(0);
+    }
+    const spares = (list: ExtStream[]) => {
+      if (!alive) return;
+      // Not in the middle of looking for another server: that goes by the list it started with.
+      if (hopping.current) return void setTimeout(() => spares(list), 300);
+      setStreams((cur) => {
+        const more = cur ? list.filter((s) => !cur.some((c) => c.url === s.url)) : [];
+        return cur && more.length ? [...cur, ...more] : cur;
+      });
+    };
     sourceStreams(props.extId, ep!.id, audio)
       .then(async (list) => {
         if (!alive) return;
@@ -590,20 +607,20 @@ export function Player(props: PlayerProps) {
         const link = findMapping(getState().mappings, mediaId, props.extId, audio);
         const { ok, unknown } = splitAudio(list, audio, [link?.itemId === props.itemId ? link?.title : '', ep!.title], ep!.audio);
         const usable = ok.length ? ok : allowUnlabelled.has(`${mediaId}:${props.extId}`) || mediaId <= 0 ? unknown : [];
+        if (ready?.length) return spares(sortStreams(usable, audio));
         if (!usable.length) {
           // Sub and Dub are never swapped for each other: your other sources are asked for your choice instead.
           void switchRef.current('', true);
           return;
         }
         const sorted = mediaId > 0 ? preferMirror(mediaId, srcId, sortStreams(usable, audio)) : sortStreams(usable, audio);
-        const checked = checkedStreams(props.extId, ep!.id, audio);
         // Start on a mirror that is fast enough to watch (the best ones are measured at once). With only one there is
         // nothing to choose: it starts right away, and the watchdog below sees to it if it doesn't play.
         const only = sorted.length === 1;
-        if (!checked && !only) setPhase('mirror');
-        const rank = checked || only ? null : await rankStreams(sorted).catch(() => null);
+        if (!only) setPhase('mirror');
+        const rank = only ? null : await rankStreams(sorted).catch(() => null);
         if (!alive) return;
-        const ranked = checked ?? rank?.streams ?? sorted;
+        const ranked = rank?.streams ?? sorted;
         const me = `${props.extId}|${ep!.id}`;
         if (rank && !rank.smooth && Math.max(0, ...rank.speeds.values()) < 0.9 && mayRefetch(me) && navigator.onLine) {
           // Nothing here plays well. The list may be old, or missing servers that answered late: ask once more.
@@ -617,7 +634,7 @@ export function Player(props: PlayerProps) {
         setStreamIdx(0);
       })
       .catch((e) => {
-        if (!alive) return;
+        if (!alive || ready?.length) return;
         // This source has nothing for the episode (or is down): look on the others before giving up.
         void switchRef.current(e.message).then((ok) => !ok && !switchingRef.current && id === searchId.current && (setError((x) => x || e.message), setLoading(false)));
       });
@@ -667,7 +684,7 @@ export function Player(props: PlayerProps) {
     setPhase(noAudio ? 'audio' : 'switch');
     const AUDIO = audio.toUpperCase();
     try {
-      const media = await savedMedia(mediaId);
+      const media = await savedMedia(mediaId, title);
       const { best, unlabelled } = await findBestSource(media, epNumber, audio, { skip: noAudio ? [] : [srcId], alive: current });
       if (!current()) return true;
       if (best) {
@@ -722,7 +739,7 @@ export function Player(props: PlayerProps) {
     const name = extId === 'auto' ? '' : (getState().installed[extId]?.name ?? 'that source');
     const note = toast(extId === 'auto' ? 'Checking every source for the best video…' : `Looking on ${name}…`, 'info', undefined, 30_000);
     try {
-      const media = await savedMedia(mediaId);
+      const media = await savedMedia(mediaId, title);
       let found: FoundSource | null = null;
       if (extId === 'auto') {
         setManualSource(mediaId, false);
@@ -756,7 +773,7 @@ export function Player(props: PlayerProps) {
     setLoading(true);
     setPhase('switch');
     toast(`${repo.meta.name} installed`, 'success');
-    void savedMedia(mediaId)
+    void savedMedia(mediaId, title)
       .then((media) => tryOn(media, repo.installed, epNumber, audio))
       .then((found) => {
         if (!found) throw new Error(`${repo.meta.name} stopped answering. Try again in a moment.`);
@@ -1372,7 +1389,7 @@ export function Player(props: PlayerProps) {
     const all = videoSources(null).first.filter((e) => e.id !== srcId);
     if (!all.length) return;
     const from = srcId;
-    void savedMedia(mediaId)
+    void savedMedia(mediaId, title)
       .then((media) => findBestSource(media, epNumber, audio, { skip: [from], only: all.slice(0, 4), alive: () => id === searchId.current }))
       .then(({ best }) => {
         if (best?.smooth && id === searchId.current) standby.current = { key, at: Date.now(), found: best };
@@ -1673,6 +1690,11 @@ export function Player(props: PlayerProps) {
     if (spare && !skips.length && v.currentTime < 240 && Date.now() - warm85.current > 40_000) {
       warm85.current = Date.now();
       warmAt(v.currentTime + 85);
+    }
+    // Its links as soon as this video has plenty in hand (some sources take 5 s to answer): "Next" is quick from early on.
+    if (!linked.current && props.kind === 'online' && hasNext && v.currentTime > 5 && (bufferAhead(v) > 40 || bufferAhead(v) >= v.duration - v.currentTime - 1)) {
+      linked.current = true;
+      void sourceStreams(props.extId, props.episodes[nextIndex].id, audio).catch(() => {});
     }
     // Resolve the next episode's streams ahead of time.
     if (!prefetched.current && props.kind === 'online' && hasNext && v.duration > 0 && v.currentTime / v.duration > 0.7) {

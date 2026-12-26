@@ -401,19 +401,20 @@ function withApkInfo(meta: ExtMeta, info: any): ExtMeta {
   return meta;
 }
 
-async function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '') {
+async function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '', first = false) {
   const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
   if (method === '__methods') return methods;
   if (method === '__settings') return [];
   if (!methods.includes(method)) throw new Error(`${meta.apk} extensions don't implement ${method}()`);
   // The bridge waits for the servers of the audio you chose instead of stopping at the first ones to answer.
-  const full = method === 'getStreams' ? [args?.[0], audio] : (args ?? []);
+  // `first`: just the first good one of a getStreams that is running already.
+  const full = method === 'getStreams' ? [args?.[0], audio, first ? 'first' : ''] : (args ?? []);
   return apkOp({ op: 'call', id: meta.id, lang: meta.lang, method, args: full });
 }
 
 async function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>): Promise<unknown> {
   const apkMeta = getState().installed[id];
-  if (apkMeta?.apk) return callApkExtension(apkMeta, method, args, String(ctx?.audio ?? ''));
+  if (apkMeta?.apk) return callApkExtension(apkMeta, method, args, String(ctx?.audio ?? ''), !!ctx?.first);
   try {
     return await callExtensionOnce(id, method, args, ctx);
   } catch (e: any) {

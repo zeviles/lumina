@@ -186,9 +186,9 @@ const findTask = (id: string) => tasks.find((t) => t.id === id);
 export const willRetry = (t: DownloadTask) => t.status === 'error' && !!healing.get(t.id)?.timer && navigator.onLine !== false;
 
 /** This episode from another source, in Auto: your sources first, then an extension from your repositories, which is added. */
-async function episodeElsewhere(mediaId: number, number: number, audio: Audio, skip: string, alive: () => boolean = () => true): Promise<FoundSource | null> {
+async function episodeElsewhere(mediaId: number, title: string, number: number, audio: Audio, skip: string, alive: () => boolean = () => true): Promise<FoundSource | null> {
   if (mediaId <= 0 || isManualSource(mediaId)) return null;
-  const media = await savedMedia(mediaId);
+  const media = await savedMedia(mediaId, title);
   const { best } = await findBestSource(media, number, audio, { skip: [skip] });
   if (best || !alive()) return best;
   let found: FoundSource | null = null;
@@ -214,11 +214,11 @@ async function fromElsewhere(t: DownloadTask): Promise<boolean> {
   if (kindOf(t) === 'anime') {
     if (isManualSource(t.mediaId)) return false;
     const audio = t.audio ?? getState().settings.audio;
-    const best = await episodeElsewhere(t.mediaId, t.episode, audio, from, () => findTask(t.id)?.status === 'error');
+    const best = await episodeElsewhere(t.mediaId, t.title, t.episode, audio, from, () => findTask(t.id)?.status === 'error');
     if (!best || findTask(t.id)?.status !== 'error') return false;
     return (await downloadEpisode({ ...base, extId: best.extId, itemId: best.itemId }, { ...best.episodes[best.index], number: t.episode }, audio, t.maxHeight ?? 0, { here: true })) === 'retried';
   }
-  const hit = await chapterElsewhere(t.mediaId, t.episode, unmix(from, t.source.unitId)[0], () => findTask(t.id)?.status === 'error');
+  const hit = await chapterElsewhere(t.mediaId, t.title, t.episode, unmix(from, t.source.unitId)[0], () => findTask(t.id)?.status === 'error');
   if (!hit || findTask(t.id)?.status !== 'error') return false;
   return (await downloadChapter({ ...base, extId: hit.ext.id, itemId: hit.itemId }, hit.chapter, { here: true })) === 'retried';
 }
@@ -266,7 +266,7 @@ export async function downloadChapter(t: DownloadTarget, ch: ExtChapter, opts?: 
   });
   if (!pages?.length) {
     // The source doesn't work any more: another one that has this chapter.
-    const other = opts?.here ? null : await chapterElsewhere(t.mediaId, ch.number, unmix(t.extId, ch.id)[0]).catch(() => null);
+    const other = opts?.here ? null : await chapterElsewhere(t.mediaId, t.title, ch.number, unmix(t.extId, ch.id)[0]).catch(() => null);
     if (!other) throw new Error('No pages found');
     return downloadChapter({ ...t, extId: other.ext.id, itemId: other.itemId }, other.chapter, { ...opts, here: true });
   }
@@ -362,7 +362,7 @@ export async function downloadEpisode(
   let why: unknown;
   const all = (await sourceStreams(t.extId, ep.id, audio).catch((e) => ((why = e), null))) ?? [];
   if (!all.length) {
-    const other = opts?.here ? null : await episodeElsewhere(t.mediaId, ep.number, audio, unmix(t.extId, ep.id)[0]).catch(() => null);
+    const other = opts?.here ? null : await episodeElsewhere(t.mediaId, t.title, ep.number, audio, unmix(t.extId, ep.id)[0]).catch(() => null);
     if (!other) throw why ?? new Error('No streams found');
     return downloadEpisode({ ...t, extId: other.extId, itemId: other.itemId }, { ...other.episodes[other.index], number: ep.number }, audio, maxHeight, { ...opts, here: true });
   }

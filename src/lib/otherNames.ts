@@ -123,19 +123,18 @@ export function withOtherNames(m: Media): Media & { sequel?: boolean } {
   return good.length || sequel ? { ...m, sequel, synonyms: [...(m.synonyms ?? []), ...good.filter((t) => parseTitle(t).words.length)] } : m;
 }
 
-const ready = new Map<number, { at: number; n: number; names: Media; rivals: Named[] | null }>();
+const ready = new Map<number, { from: unknown[]; names: Media; rivals: Named[] | null }>();
 /** Loads the other names and, if it isn't known yet, the rest of the series (to tell its entries apart). */
 export async function learnAbout(m: Media): Promise<string[]> {
   const [names] = await Promise.all([loadOtherNames(m), rivalsOf(m) ? null : storyOf(m.id).catch(() => null)]);
-  ready.delete(m.id);
   return names;
 }
-/** Both of the below for one show, worked out once for a whole round of results. */
+/** Both of the below for one show, worked out once: only again when more is known about it or its series. */
 export function knownAbout(m: Media): { names: Media; rivals: Named[] | null } {
-  const n = all()[m.id]?.at ?? 0;
+  const from = [all()[m.id]?.at, peekNodes(m.id), (m as { relations?: unknown }).relations, m.title.english, m.title.romaji, m.title.native, m.synonyms, m.format, m.type, m.seasonYear];
   const had = ready.get(m.id);
-  if (had && had.n === n && Date.now() - had.at < 1500) return had;
-  const now = { at: Date.now(), n, names: withOtherNames(m), rivals: rivalsOf(m) };
+  if (had && from.every((x, i) => x === had.from[i])) return had;
+  const now = { from, names: withOtherNames(m), rivals: rivalsOf(m) };
   ready.set(m.id, now);
   if (ready.size > 60) ready.delete(ready.keys().next().value!);
   return now;

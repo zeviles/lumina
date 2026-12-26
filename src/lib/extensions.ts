@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { slowLine } from './images';
+import { slowLine, thinLine } from './images';
 import { getState, isExtOff } from '../state';
 import type {
   Audio,
@@ -80,6 +80,16 @@ let outcomes: Record<string, boolean[]> = (() => {
     return {};
   }
 })();
+/** When each last failed. A site that is down is left out of searches, so it has to get another chance by itself. */
+const FAILED_KEY = 'lumina.extfailed';
+const RETRY_DOWN_MS = 12 * 3600_000;
+let failedAt: Record<string, number> = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(FAILED_KEY) ?? '{}');
+  } catch {
+    return {};
+  }
+})();
 const healthListeners = new Set<() => void>();
 const NOT_AN_OUTAGE = /only gives torrents|User token is required|token in extension settings|has no (latest|popular|filter)|not supported|unsupported|isn.t supported|url (is )?required|ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED|log ?in (is )?required|needs a quick check first/i;
 function recordOutcome(id: string, ok: boolean) {
@@ -87,7 +97,9 @@ function recordOutcome(id: string, ok: boolean) {
   // Avoid re-rendering on every successful call of a healthy source.
   if (ok && prev.length >= 10 && prev.every(Boolean)) return;
   outcomes = { ...outcomes, [id]: [ok, ...prev].slice(0, 10) };
+  if (!ok) failedAt = { ...failedAt, [id]: Date.now() };
   try {
+    if (!ok) localStorage.setItem(FAILED_KEY, JSON.stringify(failedAt));
     localStorage.setItem(HEALTH_KEY, JSON.stringify(outcomes));
   } catch {
     /* storage full: ignore */
@@ -100,7 +112,7 @@ export const notePlayback = (id: string, ok: boolean) => recordOutcome(id, ok);
 export function healthOf(id: string): ExtHealth {
   const o = outcomes[id] ?? [];
   if (!o.length) return 'unknown';
-  if (o.length >= 3 && o.slice(0, 3).every((x) => !x)) return 'down';
+  if (o.length >= 3 && o.slice(0, 3).every((x) => !x)) return Date.now() - (failedAt[id] ?? 0) < RETRY_DOWN_MS ? 'down' : 'unstable';
   if (o.filter((x) => !x).length >= 3) return 'unstable';
   return 'ok';
 }
@@ -161,7 +173,8 @@ export async function callExt<T>(id: string, method: string, args: unknown[], au
     const [ext, unit] = unmix(id, args[0] as string);
     [id, args] = [ext, [unit, ...args.slice(1)]];
   }
-  const tracked = !method.startsWith('__');
+  // A source's filters come from the extension itself, not its site: at every start they made dead sites count as fine.
+  const tracked = !method.startsWith('__') && method !== 'getFilters';
   try {
     const r = await window.lumina.ext.call(id, method, args, { audio: audio ?? getState().settings.audio });
     if (tracked) recordOutcome(id, true);
@@ -298,22 +311,27 @@ function strike(id: string, why: string, since: number) {
 }
 
 /**
- * Loads installed extensions in the background shortly after start, so the first search on each one doesn't
- * wait for it to load (Android APK extensions are converted and started on first use). Two at a time, no network.
+ * Loads installed extensions in the background right after start, so the first search on each one doesn't wait for it
+ * to load (Android APK extensions are converted and started on first use). The ones that will be asked first go first,
+ * and on a PC those few open their connection as well: Java's first one takes seconds. No search is made.
  */
-export function warmExtensions() {
+export function warmExtensions(first: ExtMeta[] = []) {
   const s = getState();
-  const list = Object.values(s.installed).filter((e) => !isExtOff(s, e.id));
+  const list = [...new Set([...first, ...Object.values(s.installed)])].filter((e) => !isExtOff(s, e.id));
+  const phone = window.lumina.platform === 'android'; // there it runs inside the app itself: gently, and later
+  const open = new Set(first.filter((e) => e.apk).slice(0, 3).map((e) => e.id));
   let i = 0;
   const next = (): Promise<void> | void => {
     const e = list[i++];
     if (!e) return;
-    return callExt(e.id, 'getFilters', []).catch(() => {}).then(next);
+    return callExt(e.id, 'getFilters', [])
+      .then(() => (!phone && open.has(e.id) ? void window.lumina.ext.call(e.id, '__connect', [], {}).catch(() => {}) : undefined))
+      .catch(() => {})
+      .then(next);
   };
   setTimeout(() => {
-    void next();
-    void next();
-  }, 2500);
+    for (let k = 0; k < (phone ? 2 : 4); k++) void next();
+  }, phone ? 2500 : 600);
 }
 // Searches are cached for 10 minutes, so the manual finder and a second visit reuse the automatic search.
 const searchCache = new Map<string, { at: number; p: Promise<ExtSearchItem[]> }>();
@@ -668,6 +686,25 @@ export function sourceStreams(id: string, episodeId: string, audio?: Audio): Pro
   return p;
 }
 
+/**
+ * Enough to start with: the first server that has your audio in full quality, without waiting for the slower ones (an
+ * app extension's servers answer over several seconds). They follow in sourceStreams, which this starts as well. Where
+ * there is no such server it is the whole list.
+ */
+export async function firstStreams(id: string, episodeId: string, audio: Audio): Promise<ExtStream[]> {
+  const all = sourceStreams(id, episodeId, audio);
+  const [ext, ep] = unmix(id, episodeId);
+  const here = await Promise.race([all.then(() => true, () => true), new Promise<boolean>((r) => setTimeout(r, 60, false))]);
+  if (here || !getState().installed[ext]?.apk) return all;
+  return new Promise((ok, no) => {
+    all.then(ok, no);
+    window.lumina.ext.call(ext, 'getStreams', [ep], { audio, first: true }).then(
+      (l) => playableStreams((l ?? []) as ExtStream[]).then((x) => x.length && ok(labelStreams(x))),
+      () => {},
+    ).catch(() => {});
+  });
+}
+
 /** Which titles and sources to show while 18+ is on: everything, only general ones, or only 18+ ones. */
 export type AdultFilter = 'all' | 'safe' | 'adult';
 /** With 18+ off, adult things never show. With it on, the filter decides. */
@@ -810,7 +847,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number, given?: Abo
   given?.addEventListener('abort', () => ctl.abort(), { once: true });
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   // On a slow connection a smaller piece says as much, and leaves room for the other sources.
-  const sample = slowLine() ? SAMPLE_SLOW : SAMPLE;
+  const sample = thinLine() ? SAMPLE_SLOW : SAMPLE;
   try {
     let at = await streamUrl(s);
     let secs = 0;
@@ -889,8 +926,9 @@ function measureOnce(s: ExtStream, timeoutMs: number, given?: AbortSignal): Prom
     measuring.set(key, p);
     p.then(
       (m) => measured.set(key, { at: Date.now(), m }),
-      // Offline isn't the mirror's fault: not remembered as dead.
-      () => navigator.onLine !== false && !given?.aborted && measured.set(key, { at: Date.now(), m: null }),
+      // Offline isn't the mirror's fault, nor is running out of time next to a video that takes the whole line: not
+      // remembered as dead.
+      (e) => navigator.onLine !== false && !given?.aborted && !(watching && e?.name === 'AbortError') && measured.set(key, { at: Date.now(), m: null }),
     ).finally(() => measuring.delete(key));
     if (measured.size > 300) measured.delete(measured.keys().next().value!);
   }
@@ -922,7 +960,8 @@ export interface Ranked {
 export async function rankStreams(sorted: ExtStream[], budgetMs = slowLine() ? 12_000 : 6000): Promise<Ranked> {
   const q = (s: ExtStream, m?: Measured | null) => qualityNum(s.quality) || m?.height || 0;
   const got = new Map<ExtStream, Measured | null>();
-  const GROUP = 4;
+  // Side by side they share the line: on a thin one four at once all look too slow, and the lowest quality won.
+  const GROUP = thinLine() ? 2 : 4;
   const began = performance.now();
   // Once it's decided, the others stop: they would share the connection with the video that starts now.
   const ctl = new AbortController();

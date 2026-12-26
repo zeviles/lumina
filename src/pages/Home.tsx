@@ -7,6 +7,7 @@ import { IPlay, IStar } from '../components/icons';
 import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { cap } from '../lib/util';
+import { getReady } from '../lib/ahead';
 import { quiet, slowLine } from '../lib/images';
 import { continueList, continueNow, findNext, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
@@ -64,6 +65,10 @@ export function Home() {
       clearTimeout(t);
     };
   }, [kind, current, history]);
+
+  const nextUp = kind === 'anime' ? cont.slice(0, 2).map((c) => `${c.media.id}:${c.progress}`).join() : '';
+  const audio = useAppState((s) => s.settings.audio);
+  useEffect(() => (nextUp ? getReady(cont) : undefined), [nextUp, audio]);
 
   // Recommended for you: rebuilt in the background whenever your history or list changes.
   useEffect(() => {

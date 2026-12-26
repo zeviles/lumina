@@ -48,5 +48,7 @@ if (process.argv.includes('--jre')) {
     '--add-modules', modules.join(','), '--strip-debug', '--no-man-pages', '--no-header-files',
     '--compress=zip-6', '--output', out,
   ], root);
+  // Java's own classes, checked and saved: it starts faster, and Lumina's quick-start file builds on it (main.ts).
+  run(path.join(out, 'bin', win ? 'java.exe' : 'java'), ['-Xshare:dump'], root);
   console.log(`Runtime: ${out}`);
 }

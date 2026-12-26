@@ -1,12 +1,13 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, fitsWithoutYear, healthOf, inspectStream, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
+import { callIsMetadataOnly, compareStreams, findMapping, firstStreams, fitsWithoutYear, healthOf, inspectStream, isSliced, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
-import { slowLine } from './images';
+import { slowLine, thinLine } from './images';
 import { checkLinks } from './savedLinks';
 import { findSeasonSlice, fitToPart, holds } from './sourceFinder';
 import { fitsLang } from './lang';
+import { peekNodes } from './seasons';
 import { fresh, noteWhere, whereIs } from './whereis';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
@@ -87,15 +88,25 @@ async function verify(streams: ExtStream[], audio: Audio): Promise<{ streams: Ex
   return r.played ? r : null;
 }
 
-/** This episode on one source, checked. `unlabelled` gets a version that doesn't say its audio (Dub only). */
-export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio: Audio, unlabelled?: (f: FoundSource) => void): Promise<FoundSource | null> {
+/**
+ * This episode on one source, checked. `unlabelled` gets a version that doesn't say its audio (Dub only). `wanted`
+ * turning false (another source won, or you left) stops it before its next step: testing videos nobody waits for
+ * would take the line away from the one that plays.
+ */
+export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio: Audio, unlabelled?: (f: FoundSource) => void, wanted: () => boolean = () => true): Promise<FoundSource | null> {
   const seen = new Set<string>();
   /** `sure`: you picked this entry yourself, so its length isn't held against it. */
+  const linksAhead = async (extId: string, itemId: string) => {
+    const same = (await sourceEpisodes(extId, itemId, audio).catch(() => [] as ExtEpisode[])).filter((e) => e.number === epNumber && (!e.audio?.length || e.audio.includes(audio)));
+    if (same.length === 1) await sourceStreams(extId, same[0].id, audio).catch(() => null);
+  };
   const attempt = async (itemId: string, title: string, sure = false): Promise<FoundSource | null> => {
-    if (seen.has(itemId)) return null;
+    if (seen.has(itemId) || !wanted()) return null;
     seen.add(itemId);
     // An entry that holds more than this title (both halves of a season) is cut down to it first: its episode 1 may be
     // another part's.
+    // While AniList is still telling the seasons, the links are asked for already (kept, so nothing is asked twice).
+    if (!peekNodes(media.id).length && !isSliced(itemId)) void linksAhead(ext.id, itemId);
     const cut = await fitToPart(media, ext.id, itemId, audio).catch(() => null);
     if (cut) seen.add((itemId = cut));
     const episodes = await sourceEpisodes(ext.id, itemId, audio).catch(() => [] as ExtEpisode[]);
@@ -109,7 +120,23 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
     const same = episodes.map((e, i) => ({ e, i })).filter(({ e }) => e.number === epNumber || Math.floor(e.number) === Math.floor(epNumber));
     const fits = same.filter(({ e }) => !e.audio?.length || e.audio.includes(audio)).sort((a, b) => Number(isDubTitle(b.e.title) === (audio === 'dub')) - Number(isDubTitle(a.e.title) === (audio === 'dub')));
     for (const { e, i } of fits.slice(0, 2)) {
+      if (!wanted()) return null;
+      const found = (streams: ExtStream[], good: NonNullable<Awaited<ReturnType<typeof verify>>>): FoundSource => ({ extId: ext.id, itemId, title, episodes, index: i, streams, quality: good.quality, ms: good.ms, smooth: good.smooth });
+      const seenHere = (streams: ExtStream[]) => {
+        // Seen in this audio (an episode filled in by another source says nothing about this one).
+        if (!e.via) void noteWhere(media.id, 'anime', ext.id, { [audio]: true });
+        keepChecked(ext.id, e.id, audio, streams);
+      };
+      // The first good server will do when it plays well; the others are spares and may still be on their way.
+      const quick = await firstStreams(ext.id, e.id, audio).catch(() => [] as ExtStream[]);
+      const sure = splitAudio(quick, audio, [title, e.title], e.audio).ok;
+      if (!wanted()) return null;
+      if (sure.length) {
+        const good = await verify(sure, audio);
+        if (good?.smooth && good.quality >= 1080) return seenHere(good.streams), found(good.streams, good);
+      }
       const list = await sourceStreams(ext.id, e.id, audio).catch(() => [] as ExtStream[]);
+      if (!wanted()) return null;
       const { ok, unknown } = splitAudio(list, audio, [title, e.title], e.audio);
       // No label, but a playlist can list its audio tracks: an English one is the dub.
       if (!ok.length && unknown.length) {
@@ -122,14 +149,8 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
       if (!use.length) continue;
       const good = await verify(use, audio);
       if (!good) continue;
-      const found = { extId: ext.id, itemId, title, episodes, index: i, streams: good.streams, quality: good.quality, ms: good.ms, smooth: good.smooth };
-      if (ok.length) {
-        // Seen in this audio (an episode filled in by another source says nothing about this one).
-        if (!e.via) void noteWhere(media.id, 'anime', ext.id, { [audio]: true });
-        keepChecked(ext.id, e.id, audio, good.streams);
-        return found;
-      }
-      unlabelled?.(found);
+      if (ok.length) return seenHere(good.streams), found(good.streams, good);
+      unlabelled?.(found(good.streams, good));
     }
     return null;
   };
@@ -193,8 +214,14 @@ function noteSource(id: string, audio: Audio, ms: number, f: FoundSource | null)
 const recordOf = (id: string, audio: Audio): SourceRecord | undefined => records[`${id}:${audio}`];
 /** Low = likely to have it soon. A source never asked before counts as average. */
 const expect = (id: string, audio: Audio) => {
-  const r = recordOf(id, audio);
-  return r ? r.ms / Math.max(0.1, r.hit) : 6000;
+  const r = recordOf(id, audio) ?? recordOf(id, audio === 'dub' ? 'sub' : 'dub');
+  // One that usually has it goes before those nobody knows anything about, even when it takes its time.
+  return r ? (r.ms / Math.max(0.1, r.hit)) * (r.hit > 0.5 ? 0.1 : 1) : 6000;
+};
+/** The video sources in the order they will be asked, for getting them ready at start. */
+export const likelyFirst = (): ExtMeta[] => {
+  const a = getState().settings.audio;
+  return videoSources(null).first.sort((x, y) => expect(x.id, a) - expect(y.id, a));
 };
 /** Asked right away; the others follow a moment later, so the likely ones have the connection to themselves. */
 const FIRST_FEW = 4;
@@ -228,19 +255,20 @@ async function askSources(media: Media, epNumber: number, audio: Audio, opt: { s
       if (!left) return finish();
       const order = [...list].sort((a, b) => expect(a.id, audio) * odds(a.id) - expect(b.id, audio) * odds(b.id));
       const slow = slowLine();
-      const few = slow ? 2 : FIRST_FEW;
+      const few = slow ? 3 : FIRST_FEW;
       const pending = new Set(order.map((e) => e.id));
       let over = false;
       let begun = 0;
       let restTimer: ReturnType<typeof setTimeout> | undefined;
       const start = (ext: ExtMeta) => {
         const t = performance.now();
-        void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f)), perSource)
+        void limit(tryOn(media, ext, epNumber, audio, (f) => (spare ??= f), () => !over && alive()), perSource)
           .catch(() => null)
           .then((r) => {
             left--;
             pending.delete(ext.id);
-            noteSource(ext.id, audio, performance.now() - t, r);
+            // One that was stopped half-way hasn't failed.
+            if (r || (!over && alive())) noteSource(ext.id, audio, performance.now() - t, r);
             if (over) return;
             if (!r) more(1); // nothing here: the next one right away
             if (r) {
@@ -250,7 +278,7 @@ async function askSources(media: Media, epNumber: number, audio: Audio, opt: { s
               if (r.smooth && [...pending].every((id) => (recordOf(id, audio)?.quality ?? 9999) <= r.quality)) return finish();
               // One that's too slow to watch leaves the others more time.
               if (r.smooth) timer ??= setTimeout(finish, BETTER_MS);
-              else slowTimer ??= setTimeout(finish, BETTER_MS * 5);
+              else slowTimer ??= setTimeout(finish, BETTER_MS * (thinLine() ? 2 : 5)); // a thin line makes them all look slow
             }
             if (!left || !alive()) finish();
           });
@@ -261,10 +289,10 @@ async function askSources(media: Media, epNumber: number, audio: Audio, opt: { s
       more(few);
       const rest = () => {
         if (over || begun >= order.length) return;
-        more(slow ? 2 : order.length);
-        restTimer = setTimeout(rest, REST_MS * 4);
+        more(slow ? 3 : order.length);
+        restTimer = setTimeout(rest, REST_MS);
       };
-      restTimer = setTimeout(rest, slow ? REST_MS * 4 : REST_MS);
+      restTimer = setTimeout(rest, REST_MS);
       const stop = () => {
         over = true;
         clearTimeout(restTimer);

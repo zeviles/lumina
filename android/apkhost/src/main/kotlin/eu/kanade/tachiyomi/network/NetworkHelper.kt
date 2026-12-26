@@ -5,6 +5,8 @@ import android.webkit.WebSettings
 import eu.kanade.tachiyomi.network.interceptor.CloudflareInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UncaughtExceptionInterceptor
 import eu.kanade.tachiyomi.network.interceptor.UserAgentInterceptor
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -18,6 +20,10 @@ class NetworkHelper(private val context: Context) {
             .cookieJar(cookieJar)
             // Names the phone's DNS can't find are looked up over encrypted DNS (see FallbackDns).
             .dns(app.lumina.apkhost.FallbackDns)
+            // Sources ask for many small things at once, often of several hosts. With OkHttp's own limits (5 at a time per
+            // site, 5 connections kept) they stood in line and connected anew over and over.
+            .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 10 })
+            .connectionPool(ConnectionPool(32, 10, TimeUnit.MINUTES))
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

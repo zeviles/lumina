@@ -6,6 +6,7 @@ import { langName } from '../lib/lang';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { countIn, type Kind, lacking, sayStretches, type Stretch } from '../lib/whereis';
+import { usePlayer, useReader } from '../nav';
 import { useAppState } from '../state';
 import { Modal, Spinner } from './ui';
 
@@ -28,21 +29,30 @@ export function Coverage({ media, kind, extId, itemId, onUse }: Props) {
   const [round, setRound] = useState(0);
   const now = useRef(false);
   const heard = kind === 'anime' ? audio : 'sub';
+  // While you watch or read, the connection is for that. It goes on afterwards from what is known by then.
+  const player = usePlayer();
+  const reader = useReader();
+  const away = !!player || !!reader;
+  const what = `${media.id}|${kind}|${extId}|${itemId}|${heard}|${manual}|${lang}|${mangaLang}|${round}`;
+  const done = useRef('');
+  const shown = useRef('');
   useEffect(() => {
+    if (away || done.current === what) return;
     let alive = true;
-    setR(null);
+    setR((x) => (shown.current === what ? x : null));
+    shown.current = what;
     // The page's own list goes first.
     const wait = setTimeout(() => {
       const repos = now.current ? 'now' : 'auto';
       now.current = false;
-      void survey(media, kind, { alive: () => alive, base: { extId, itemId }, audio: heard, repos, onReport: (x) => alive && setR(x) }).catch(() => alive && setR((x) => x && { ...x, busy: '' }));
+      void survey(media, kind, { alive: () => alive, base: { extId, itemId }, audio: heard, repos, onReport: (x) => alive && (setR(x), !x.busy && (done.current = what)) }).catch(() => alive && setR((x) => x && { ...x, busy: '' }));
     }, now.current ? 0 : 1200);
     return () => {
       alive = false;
       clearTimeout(wait);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [media.id, kind, extId, itemId, heard, manual, lang, mangaLang, round]);
+  }, [what, away]);
   if (!r || media.status === 'NOT_YET_RELEASED') return null;
 
   const units = kind === 'manga' ? 'Chapters' : 'Episodes';
@@ -90,8 +100,8 @@ export function Coverage({ media, kind, extId, itemId, onUse }: Props) {
   const asked = r.asked === 1 ? `your only source for ${name} doesn't have` : `none of your ${r.asked} sources for ${name} has`;
   const state = stateOf(media, kind, r);
   if (state) lines.push({ text: state });
-  if (kind === 'anime' && r.has.sub && r.has.dub === false) lines.push({ text: <>Only in <b>Sub</b>: {asked} a Dub.</> });
-  if (kind === 'anime' && r.has.dub && r.has.sub === false) lines.push({ text: <>Only in <b>Dub</b>: {asked} a Sub.</> });
+  if (kind === 'anime' && r.has.sub && r.has.dub === false) lines.push({ text: r.unsure.dub ? <>Only in <b>Sub</b>, it seems: no Dub was found on your sources.</> : <>Only in <b>Sub</b>: {asked} a Dub.</> });
+  if (kind === 'anime' && r.has.dub && r.has.sub === false) lines.push({ text: r.unsure.sub ? <>Only in <b>Dub</b>, it seems: no Sub was found on your sources.</> : <>Only in <b>Dub</b>: {asked} a Sub.</> });
   const busy = r.busy === 'repos' ? `Looking in your repositories${r.repos?.of ? ` (${r.repos.done} of ${r.repos.of})` : ''}…` : r.busy === 'sources' ? 'Comparing your sources with AniList…' : '';
   if (!lines.length && !busy) return null;
   return (

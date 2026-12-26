@@ -10,7 +10,7 @@ type Img = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'loading'>;
 const EMPTY = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
 
 /** Loads `steps` one after the other into one picture: the first when it's near the screen, sharper ones behind it. */
-function Steps({ steps, headers = '0', onGone, ...img }: { steps: string[]; headers?: string; onGone?: () => void } & Img) {
+function Steps({ steps, full, headers = '0', onGone, ...img }: { steps: string[]; full: string; headers?: string; onGone?: () => void } & Img) {
   // The sharpest one that was on screen before shows at once.
   const best = () => {
     for (let i = steps.length - 1; i >= 0; i--) if (wasShown(steps[i])) return i;
@@ -58,7 +58,7 @@ function Steps({ steps, headers = '0', onGone, ...img }: { steps: string[]; head
       referrerPolicy="no-referrer"
       {...img}
       ref={el}
-      src={src ? (direct ? src : coverUrl(src, headers)) : EMPTY}
+      src={src ? (direct ? full : coverUrl(src, headers)) : EMPTY}
       data-wait={src ? undefined : ''}
       onLoad={(e) => {
         if (!src) return;
@@ -71,7 +71,7 @@ function Steps({ steps, headers = '0', onGone, ...img }: { steps: string[]; head
         if (!src || loaded.current === src) return;
         timer.current?.done(false);
         if (navigator.onLine === false) return; // tried again when the connection is back
-        // This size is missing: the next one may be there. Then the site's own link, without the store.
+        // This size is missing: the next one may be there. Then the title's own link, without the store.
         if (i < steps.length - 1) setSt((x) => ({ ...x, i: i + 1 }));
         else if (!direct) setSt((x) => ({ ...x, direct: true }));
         else onGone?.();
@@ -105,7 +105,7 @@ export function Cover({ media, wide = 170, ...img }: { media: Media; wide?: numb
     };
   }, [want, url, wide, media.id]);
   const steps = useMemo(() => coverSteps(url, wide), [url, wide]);
-  return <Steps steps={steps} {...img} onLoad={(e) => (setSeen(media.id), img.onLoad?.(e))} />;
+  return <Steps steps={steps} full={url} {...img} onLoad={(e) => (setSeen(media.id), img.onLoad?.(e))} />;
 }
 
 /** Any other cover: by its link, with the headers its source asks for. `none` shows when there isn't one. */
@@ -133,5 +133,5 @@ export function SourceImg({ src, headers, className, wide = 170, none, ...img }:
   const steps = useMemo(() => coverSteps(src ?? '', wide), [src, wide]);
   if (!src || gone === src) return none !== undefined ? <>{none}</> : <div className={`${className ?? ''} img-ph`} />;
   if (!key) return <div className={`${className ?? ''} img-ph`} />;
-  return <Steps steps={steps} headers={key} className={className} onGone={() => ++missed.current >= 3 && setGone(src)} {...img} />;
+  return <Steps steps={steps} full={src} headers={key} className={className} onGone={() => ++missed.current >= 3 && setGone(src)} {...img} />;
 }

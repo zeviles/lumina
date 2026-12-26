@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, Menu, 
 import { browsingHost, setupSiteBrowser } from './siteBrowser';
 import { downloadUpdate } from './updateDownload';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -258,6 +259,61 @@ function javaExe(): string {
   return exe; // on PATH
 }
 
+const bridgeArgs = () => ['-Xmx512m', '-Xss256m', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
+/**
+ * What Java has loaded and checked by the time the bridge is up, saved in one file (a class data archive): the next
+ * start takes about half the time. Made once per version by a second, quiet run; Java ignores a file that doesn't fit.
+ * Named without a folder (it lies in the bridge's own), as Java can't open every user name's path.
+ */
+function quickStartFile(): string {
+  const at = [bridgeJar(), javaExe()].map((p) => fs.statSync(p, { throwIfNoEntry: false })).map((s) => (s ? s.size + Math.round(s.mtimeMs) : 0));
+  return `start-${at.map((n) => n.toString(36)).join('-')}.jsa`;
+}
+let quickMaker: import('node:child_process').ChildProcess | null = null;
+let quickTried = false;
+async function makeQuickStart() {
+  const dir = path.join(userDir(), 'aniyomi');
+  const name = quickStartFile();
+  if (quickTried || quitting || fs.existsSync(path.join(dir, name))) return;
+  // Not while something is being looked for or played.
+  if (!bridge || bridgePending.size) return void setTimeout(() => void makeQuickStart().catch(() => {}), 30_000);
+  quickTried = true;
+  for (const n of await fsp.readdir(dir)) if (/^start-.*\.jsa(\.tmp)?$/.test(n)) await fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+  const apks = Object.values((store.installed ?? {}) as Record<string, ExtMeta>).filter((m) => m.apk).map((m) => apkFile(m.id)).filter((p) => fs.existsSync(p));
+  const p = spawn(javaExe(), [`-XX:ArchiveClassesAtExit=${name}.tmp`, ...bridgeArgs()], { cwd: dir, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  quickMaker = p;
+  try {
+    os.setPriority(p.pid!, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    /* only politeness */
+  }
+  const giveUp = setTimeout(() => p.kill(), 120_000);
+  p.stdin!.on('error', () => {});
+  let left = apks.length;
+  let buf = '';
+  p.stdout!.setEncoding('utf8');
+  p.stdout!.on('data', (chunk: string) => {
+    buf += chunk;
+    const lines = buf.split('\n');
+    buf = lines.pop()!;
+    for (const l of lines) {
+      if (l.startsWith('{"id":0,')) apks.forEach((apk, i) => p.stdin!.write(JSON.stringify({ id: i + 1, op: 'info', apk }) + '\n'));
+      else if (l.startsWith('{"id":')) left--;
+      if (left <= 0) p.stdin!.end(); // it closes, and Java writes the file
+    }
+  });
+  const code = await new Promise<number | null>((ok) => p.on('exit', ok).on('error', () => ok(-1)));
+  clearTimeout(giveUp);
+  quickMaker = null;
+  const made = path.join(dir, `${name}.tmp`);
+  if (code === 0 && fs.existsSync(made)) await fsp.rename(made, path.join(dir, name));
+  else {
+    await fsp.rm(made, { force: true }).catch(() => {});
+    // It can't be made here: an empty file, so it isn't tried at every start.
+    if (code !== null && !quitting) await fsp.writeFile(path.join(dir, name), '');
+  }
+}
+
 function startBridge(): Promise<void> {
   if (bridge && bridgeReady) return bridgeReady;
   const cwd = path.join(userDir(), 'aniyomi');
@@ -265,7 +321,8 @@ function startBridge(): Promise<void> {
   // The bridge adds stack-map frames to converted APK code, so the JVM verifies it normally: a broken
   // method fails that one call instead of crashing the JVM. Never let Playwright download a browser.
   // -Xss: Android gives threads bigger stacks than Java's default; deep regex work in some extensions needs it.
-  const args = ['-Xmx512m', '-Xss256m', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
+  const quick = quickStartFile();
+  const args = [...((fs.statSync(path.join(cwd, quick), { throwIfNoEntry: false })?.size ?? 0) > 0 ? [`-XX:SharedArchiveFile=${quick}`] : []), ...bridgeArgs()];
   const env = { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' };
   const p = spawn(javaExe(), args, { cwd, env, windowsHide: true });
   bridge = p;
@@ -1020,6 +1077,7 @@ async function retryFs<T>(op: () => Promise<T>, tries = 8): Promise<T> {
 
 /** Stops the extension bridge (it restarts on the next call), so it lets go of every APK and jar. */
 async function stopBridge() {
+  quickMaker?.kill(); // it holds the same files
   const p = bridge;
   if (!p) return;
   bridge = null;
@@ -1106,20 +1164,22 @@ async function installApk(id: string, source: string, sha256?: string): Promise<
   }
 }
 
-function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '') {
+function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '', first = false) {
   const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
   if (method === '__methods') return Promise.resolve(methods);
   if (method === '__settings') return Promise.resolve([]);
+  if (method === '__connect') return bridgeCall({ op: 'connect', apk: apkFile(meta.id), lang: meta.lang }, 15_000);
   if (!methods.includes(method)) return Promise.reject(new Error(`${meta.apk} extensions don't implement ${method}()`));
   // The bridge waits for the servers of the audio you chose instead of stopping at the first ones to answer.
-  const full = method === 'getStreams' ? [args?.[0], audio] : (args ?? []);
+  // `first`: just the first good one of a getStreams that is running already.
+  const full = method === 'getStreams' ? [args?.[0], audio, first ? 'first' : ''] : (args ?? []);
   return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: full });
 }
 
 function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = store.installed?.[id];
   if (!meta) return Promise.reject(new Error(`Extension "${id}" is not installed`));
-  if (meta.apk) return callApkExtension(meta, method, args, String(ctx?.audio ?? ''));
+  if (meta.apk) return callApkExtension(meta, method, args, String(ctx?.audio ?? ''), !!ctx?.first);
   const file = path.join(extDir(), `${id}.js`);
   const reqId = ++seq;
   return new Promise((resolve, reject) => {
@@ -3116,7 +3176,9 @@ app.whenReady().then(() => {
   // Warm up the extension bridge (Java start-up takes a few seconds) once the window is up, so the
   // first search or episode from an APK extension doesn't wait for it.
   if (Object.values((store.installed ?? {}) as Record<string, ExtMeta>).some((m) => m.apk)) {
-    setTimeout(() => void startBridge().catch(() => {}), 3000);
+    const begin = () => void startBridge().then(() => setTimeout(() => void makeQuickStart().catch(() => {}), 60_000), () => {});
+    if (win) win.webContents.once('did-finish-load', begin);
+    else begin();
   }
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -3130,7 +3192,10 @@ app.on('before-quit', () => {
 // Closing the window, or Windows shutting down / logging off, saves right away (not 300 ms later).
 app.on('browser-window-created', (_e, w) => w.on('close', flushStore));
 void app.whenReady().then(() => powerMonitor.on('shutdown', flushStore));
-app.on('will-quit', () => bridge?.kill());
+app.on('will-quit', () => {
+  bridge?.kill();
+  quickMaker?.kill();
+});
 // A portable update leaves the previous .exe renamed to *.old: tidy it up once the new one runs.
 if (process.env.PORTABLE_EXECUTABLE_FILE) {
   setTimeout(() => fs.rm(`${process.env.PORTABLE_EXECUTABLE_FILE}.old`, { force: true }, () => {}), 15_000);

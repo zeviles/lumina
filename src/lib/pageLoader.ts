@@ -9,12 +9,15 @@ export const shapeOf = (url: string) => shapes.get(url);
 
 /** Loaded pages that stay ready to be shown at once. */
 const KEEP = 14;
+/** A page that failed is asked for again after this. */
+const RETRY_MS = 4000;
 
 export class PageLoader {
   private done = new Map<string, HTMLImageElement>();
   private seen = new Set<string>();
   private going = new Map<string, HTMLImageElement>();
-  private failed = new Map<string, number>();
+  private failed = new Map<string, { at: number; n: number }>();
+  private timers = new Set<ReturnType<typeof setTimeout>>();
   private front: string[] = [];
   private ahead: string[] = [];
   /** How long a page takes, in ms. */
@@ -35,6 +38,8 @@ export class PageLoader {
   }
 
   close() {
+    this.timers.forEach(clearTimeout);
+    this.timers.clear();
     this.want([], []);
     this.done.clear();
   }
@@ -47,7 +52,7 @@ export class PageLoader {
 
   private todo(list: string[]) {
     const now = Date.now();
-    return list.filter((u) => !this.seen.has(u) && !(now - (this.failed.get(u) ?? 0) < 4000));
+    return list.filter((u) => !this.seen.has(u) && !(now - (this.failed.get(u)?.at ?? 0) < RETRY_MS));
   }
 
   private pump() {
@@ -83,8 +88,14 @@ export class PageLoader {
     };
     img.onerror = () => {
       this.going.delete(u);
-      this.failed.set(u, Date.now());
+      const n = (this.failed.get(u)?.n ?? 0) + 1;
+      this.failed.set(u, { at: Date.now(), n });
       this.pump();
+      // Nobody else asks again: without this a page that failed ahead of time stayed missing until you got to it.
+      if (n < 5) {
+        const t = setTimeout(() => (this.timers.delete(t), this.pump()), RETRY_MS + 100);
+        this.timers.add(t);
+      }
     };
     img.src = u;
   }

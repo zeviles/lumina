@@ -79,7 +79,8 @@ internal class Loaded(
 }
 
 private val loaded = ConcurrentHashMap<String, Loaded>()
-private val loadLock = Mutex()
+/** One per APK, so a search doesn't wait until every other extension has been started. */
+private val loadLocks = ConcurrentHashMap<String, Mutex>()
 
 /** Titles and episode names seen so far, so ids can stay plain URLs. */
 private val animeTitles = ConcurrentHashMap<String, String>()
@@ -211,7 +212,7 @@ object ApkHost {
         val apk = File(apkPath)
         if (!apk.isFile) error("The extension's file is missing. Reinstall it.")
         loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return it }
-        return loadLock.withLock {
+        return loadLocks.computeIfAbsent(apkPath) { Mutex() }.withLock {
             loaded[apkPath]?.takeIf { it.stamp == apk.lastModified() }?.let { return@withLock it }
             // Android 14+ only loads code from read-only files.
             apk.setReadOnly()
@@ -310,7 +311,7 @@ private suspend fun call(apk: String, lang: String?, method: String, args: JsonA
         "getFilters" -> describeFilters(src.getFilterList())
         "getDetails" -> details(argStr(0), src.getAnimeDetails(anime(argStr(0))))
         "getEpisodes" -> episodes(episodeList(src, argStr(0)))
-        "getStreams" -> streams(src, argStr(0), argStr(1))
+        "getStreams" -> if (argStr(2) == "first") firstStreams(src, argStr(0), argStr(1)) else streams(src, argStr(0), argStr(1))
         else -> error("Aniyomi extensions don't implement $method()")
     }
 }
@@ -436,7 +437,34 @@ private fun audioOf(label: String): String? {
 private val hosterAudio = java.util.Collections.synchronizedMap(java.util.WeakHashMap<Video, String>())
 private fun audioOf(v: Video): String? = audioOf(v.quality) ?: hosterAudio[v]
 
+/** Links being collected right now, by source, episode and audio: the first good server's videos, before the rest is in. */
+private val firstServers = ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<List<Video>>>()
+private fun firstKey(src: AnimeHttpSource, ep: String, want: String) = "${src.id}|$want|$ep"
+
+/**
+ * The first server of a getStreams that is running, as soon as it has given the audio asked for in full quality. Starts
+ * nothing itself; an empty list when there is no such server.
+ */
+private suspend fun firstStreams(src: AnimeHttpSource, ep: String, want: String): JsonArray {
+    val key = firstKey(src, ep, want)
+    val d = firstServers.computeIfAbsent(key) { kotlinx.coroutines.CompletableDeferred() }
+    val list = kotlinx.coroutines.withTimeoutOrNull(30_000) { d.await() }
+    if (list == null) firstServers.remove(key, d)
+    return describe(src, list.orEmpty())
+}
+
 private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): List<Video> {
+    val key = firstKey(src, ep.url, want)
+    val first = firstServers.computeIfAbsent(key) { kotlinx.coroutines.CompletableDeferred() }
+    try {
+        return videosOf(src, ep, want, first)
+    } finally {
+        first.complete(emptyList()) // nobody waits for longer than this takes
+        firstServers.remove(key, first)
+    }
+}
+
+private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String, first: kotlinx.coroutines.CompletableDeferred<List<Video>>): List<Video> {
     // Only extensions that implement the hoster API use it; the rest resolve videos per episode.
     if (!overrides(src, "getHosterList", "hosterListParse", "hosterListRequest")) return src.getVideoList(ep)
     val hosters = try {
@@ -447,7 +475,7 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
     }
     // All servers at once, each with its own time limit. Once one server has given videos, the others get a
     // short grace period and whatever has answered by then is used: the episode starts in a few seconds
-    // instead of waiting on the slowest server (up to 25 s). Order is kept. While nothing has come in the audio
+    // instead of waiting on the slowest server (up to 25 s). (To begin with, the first good one will do: firstStreams.) Order is kept. While nothing has come in the audio
     // asked for (dub servers often answer after the sub ones), the others get longer: up to 15 s.
     val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
     val videos = kotlinx.coroutines.coroutineScope {
@@ -470,6 +498,8 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
                         names[i]?.let { a -> list.forEach { v -> hosterAudio[v] = a } }
                         got.set(i, list)
                         if (list.isNotEmpty()) firstOk.complete(Unit)
+                        val mine = list.filter { v -> audioOf(v).let { a -> want.isEmpty() || a == want || a == "dual" } }
+                        if (mine.any { FULL_HD.containsMatchIn(it.quality) }) first.complete(mine)
                     }
                 } catch (t: Throwable) {
                     if (t is kotlinx.coroutines.CancellationException) throw t
@@ -512,6 +542,7 @@ private suspend fun videosOf(src: AnimeHttpSource, ep: SEpisode, want: String): 
     return videos
 }
 
+private val FULL_HD = Regex("""(?<!\d)(?:1080|1440|2160)p?(?!\d)|(?<![a-z0-9])4k(?![a-z])""", RegexOption.IGNORE_CASE)
 private val HLS_URL = Regex("""m3u8|/hls/|playlist""", RegexOption.IGNORE_CASE)
 private val FILE_URL = Regex("""\.(mp4|mkv|webm|mov|avi)(\?|#|$)""", RegexOption.IGNORE_CASE)
 
@@ -535,7 +566,11 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: Stri
         url = episodeUrl
         name = episodeNames[episodeUrl] ?: ""
     }
-    val resolved = videosOf(src, ep, want).mapNotNull { v ->
+    return describe(src, videosOf(src, ep, want))
+}
+
+private suspend fun describe(src: AnimeHttpSource, videos: List<Video>): JsonArray {
+    val resolved = videos.mapNotNull { v ->
         val url = v.videoUrl?.takeIf { it.isNotBlank() }
             ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
         url?.let { v to it }

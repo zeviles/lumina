@@ -334,7 +334,7 @@ export function Reader(props: ReaderProps) {
       let list = await sourcePages(from, ch!.id).catch((e: Error) => ((failed = e), [] as ExtPageImage[]));
       if (!list?.length && alive) {
         // It doesn't work any more: the same chapter from another source, in Auto.
-        const found = await chapterElsewhere(mediaId, number, unmix(from, ch!.id)[0], () => alive).catch(() => null);
+        const found = await chapterElsewhere(mediaId, title, number, unmix(from, ch!.id)[0], () => alive).catch(() => null);
         if (found) {
           list = found.pages;
           elsewhere.current = { extId: found.ext.id, id: found.chapter.id };
