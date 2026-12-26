@@ -6,6 +6,8 @@ import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { slowLine } from './images';
 import { checkLinks } from './savedLinks';
 import { findSeasonSlice, fitToPart, holds } from './sourceFinder';
+import { fitsLang } from './lang';
+import { fresh, noteWhere, whereIs } from './whereis';
 import { getState, setState } from '../state';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem, ExtStream } from '../types';
 
@@ -57,7 +59,7 @@ export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: Ext
   // Repositories mark ordinary sites 18+ too when they carry some adult titles (AnimeKai, say): only the ones
   // that are all adult, going by their name, wait until the others have been asked.
   const adultOnly = (e: ExtMeta) => e.nsfw && /hentai|porn|xxx|sex|xvideo|doujin|rule ?34|\bjav|nsfw|18\+|uncensored|erotic/i.test(`${e.name} ${e.id}`);
-  const likely = (e: ExtMeta) => (media?.isAdult || !adultOnly(e)) && healthOf(e.id) !== 'down' && !sourceDown(e.id);
+  const likely = (e: ExtMeta) => fitsLang(e.lang) < 2 && (media?.isAdult || !adultOnly(e)) && healthOf(e.id) !== 'down' && !sourceDown(e.id);
   return { first: all.filter(likely), rest: all.filter((e) => !likely(e)) };
 }
 
@@ -122,6 +124,8 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
       if (!good) continue;
       const found = { extId: ext.id, itemId, title, episodes, index: i, streams: good.streams, quality: good.quality, ms: good.ms, smooth: good.smooth };
       if (ok.length) {
+        // Seen in this audio (an episode filled in by another source says nothing about this one).
+        if (!e.via) void noteWhere(media.id, 'anime', ext.id, { [audio]: true });
         keepChecked(ext.id, e.id, audio, good.streams);
         return found;
       }
@@ -132,6 +136,13 @@ export async function tryOn(media: Media, ext: ExtMeta, epNumber: number, audio:
   const saved = findMapping(getState().mappings, media.id, ext.id, audio, 'anime');
   const viaSaved = saved ? await attempt(saved.itemId, saved.title, saved.by === 'you') : null;
   if (viaSaved) return viaSaved;
+  // Found there on an earlier visit: no search needed.
+  const h = (await whereIs(media.id, 'anime'))[ext.id];
+  const before = h && !h.none ? ((audio === 'dub' && h.dubItem) || h.itemId) : undefined;
+  if (before && h!.nums && fresh(h, false)) {
+    const again = await attempt(before, h!.title ?? '');
+    if (again) return again;
+  }
   // A season the source keeps inside an earlier entry is looked for while a slow search is still going.
   let sliced = () => {};
   let slicing: ReturnType<typeof findSeasonSlice> | undefined;
@@ -196,7 +207,9 @@ const limit = <T,>(p: Promise<T>, ms: number) => Promise.race([p, new Promise<nu
  */
 export const findBestSource = (...a: Parameters<typeof askSources>): Promise<SourceSearch> => withoutChecks(() => askSources(...a));
 async function askSources(media: Media, epNumber: number, audio: Audio, opt: { skip?: string[]; only?: ExtMeta[]; alive?: () => boolean } = {}): Promise<SourceSearch> {
-  await limit(checkLinks(media.id, media), 4000);
+  const [known] = await Promise.all([whereIs(media.id, 'anime'), limit(checkLinks(media.id, media), 1500)]);
+  /** Known to have it: sooner. Known not to: after the others. */
+  const odds = (id: string) => (known[id]?.none && fresh(known[id], false) ? 5 : known[id]?.[audio] ? 0.3 : known[id]?.[audio] === false ? 4 : 1);
   let spare: FoundSource | null = null;
   const alive = opt.alive ?? (() => true);
   const wave = (list: ExtMeta[], perSource: number) =>
@@ -213,7 +226,7 @@ async function askSources(media: Media, epNumber: number, audio: Audio, opt: { s
         resolve(found.sort((a, b) => Number(b.smooth) - Number(a.smooth) || b.quality - a.quality || a.ms - b.ms)[0] ?? null);
       };
       if (!left) return finish();
-      const order = [...list].sort((a, b) => expect(a.id, audio) - expect(b.id, audio));
+      const order = [...list].sort((a, b) => expect(a.id, audio) * odds(a.id) - expect(b.id, audio) * odds(b.id));
       const slow = slowLine();
       const few = slow ? 2 : FIRST_FEW;
       const pending = new Set(order.map((e) => e.id));

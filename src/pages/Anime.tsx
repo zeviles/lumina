@@ -1,3 +1,5 @@
+import { Coverage } from '../components/Coverage';
+import { fitsLang, langName } from '../lib/lang';
 import { SourceImg } from '../components/Cover';
 import { SourcePicker } from '../components/SourcePicker';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -667,15 +669,18 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   useAppState((s) => s.disabledExts);
   useAppState((s) => s.offHere);
   const mangaLang = useAppState((s) => s.settings.mangaLang);
+  const contentLang = useAppState((s) => s.settings.contentLang);
   const sources = useMemo(() => {
     const list = usableExtensions(installed, showAdult, kind).filter((e) => kind === 'manga' || !callIsMetadataOnly(e.id)); // a catalog has nothing to play
-    if (kind !== 'manga') return list;
+    // Anime: those in your language first, else as they are.
+    if (kind !== 'manga') return list.map((e, i) => ({ e, i, r: fitsLang(e.lang) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.e);
     // Manga: sources in the chosen language (English or the original) come first.
     return list
       .map((e, i) => ({ e, i, r: langRank(e, mangaLang, media.countryOfOrigin) }))
       .sort((a, b) => a.r - b.r || a.i - b.i)
       .map((x) => x.e);
-  }, [installed, showAdult, kind, mangaLang, media.countryOfOrigin]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [installed, showAdult, kind, mangaLang, contentLang, media.countryOfOrigin]);
 
   const pickSource = () => {
     const pref = getState().preferredSource[media.id];
@@ -698,7 +703,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     }
     if (kind === 'manga') setExtId(pickSource());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mangaLang]);
+  }, [mangaLang, contentLang]);
 
   // Sub and Dub can be different titles on a source: each audio has its own link (see findMapping).
   const audio = useAppState((s) => s.settings.audio);
@@ -755,7 +760,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     return () => {
       alive = false;
     };
-  }, [kind, manual, media.id, audio, autoRound, cleared]);
+  }, [kind, manual, media.id, audio, autoRound, cleared, contentLang]);
   // Found here only after Auto gave up (a slow source took longer than Auto waits): Auto asks once more, now that the
   // link is known and quick to use.
   const lateTry = useRef('');
@@ -1009,7 +1014,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       <div className="episodes-head">
         <h2>{kind === 'manga' ? 'Chapters' : 'Episodes'}</h2>
         <div className="spacer" />
-        {kind === 'anime' && (
+        {(
           <Segmented<'auto' | 'manual'>
             size="sm"
             value={manual ? 'manual' : 'auto'}
@@ -1030,17 +1035,17 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           kind={kind}
           onChange={(id) => {
             setExtId(id);
-            if (kind === 'anime') setManualSource(media.id, true);
+            setManualSource(media.id, true);
             setState('preferredSource', { ...getState().preferredSource, [media.id]: id });
           }}
         />
         {kind === 'anime' ? <AudioToggle size="sm" /> : <LangToggle size="sm" origin={media.countryOfOrigin} />}
       </div>
 
-      {kind === 'manga' && sources.length > 0 && langRank(sources[0], mangaLang, media.countryOfOrigin) > 0 && (
+      {sources.length > 0 && langRank(sources[0], kind === 'manga' ? mangaLang : 'english', media.countryOfOrigin) > 1 && (
         <div className="match-line lang-hint">
           <span className="muted">
-            No {mangaLang === 'english' ? 'English' : ({ KR: 'Korean', CN: 'Chinese', TW: 'Chinese' } as Record<string, string>)[media.countryOfOrigin ?? ''] ?? 'Japanese'} source installed, so
+            No {kind === 'anime' || mangaLang === 'english' ? langName(contentLang || 'en') : ({ KR: 'Korean', CN: 'Chinese', TW: 'Chinese' } as Record<string, string>)[media.countryOfOrigin ?? ''] ?? 'Japanese'} source installed, so
             {' '}{sources[0].name} is used.
           </span>
           <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })}>
@@ -1129,6 +1134,23 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         </div>
       )}
 
+      {mapping && auto?.state !== 'checking' && (
+        <Coverage
+          media={media}
+          kind={kind === 'manga' ? 'manga' : 'anime'}
+          extId={extId}
+          itemId={mapping.itemId}
+          onUse={(h) => {
+            const s = getState();
+            const key = mappingKey(media.id, h.ext.id, audio, kind === 'manga' ? 'manga' : 'anime');
+            const itemId = (kind === 'anime' && audio === 'dub' && h.held.dubItem) || h.held.itemId;
+            if (itemId && !s.mappings[key]) setState('mappings', { ...s.mappings, [key]: { extId: h.ext.id, itemId, title: h.held.title ?? '' } });
+            setManualSource(media.id, true);
+            setState('preferredSource', { ...getState().preferredSource, [media.id]: h.ext.id });
+            setExtId(h.ext.id);
+          }}
+        />
+      )}
       {mapping && (
         <>
           {kind === 'manga' ? (

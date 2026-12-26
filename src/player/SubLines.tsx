@@ -11,7 +11,7 @@ interface Line {
   out: boolean;
 }
 
-export function SubLines({ text, lift, preview }: { text: string; lift?: boolean; preview?: boolean }) {
+export function SubLines({ text, lift, preview, top }: { text: string; lift?: boolean; preview?: boolean; top?: boolean }) {
   const settings = useAppState((s) => s.settings);
   const { style, anim, look } = subLayer(settings);
   const dur = anim === 'none' ? 0 : settings.subAnimMs ?? 220;
@@ -33,7 +33,7 @@ export function SubLines({ text, lift, preview }: { text: string; lift?: boolean
 
   if (!lines.length) return null;
   return (
-    <div className={cx('subs-overlay', lift && 'lift', preview && 'preview')} data-anim={anim} data-look={look} style={style}>
+    <div className={cx('subs-overlay', lift && 'lift', preview && 'preview', top && 'at-top')} data-anim={anim} data-look={look} style={style}>
       {lines.map((l) => (
         <div key={l.id} className={cx('sub-cue', l.out && 'out')}>
           {l.text}

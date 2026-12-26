@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { closeReader, openReader, setReaderBack, type ReaderProps, type ReaderStart } from '../nav';
 import { forgetPages, pageUrl, sourcePages } from '../lib/extensions';
+import { chapterElsewhere } from '../lib/coverage';
+import { unmix } from '../lib/mix';
+import type { ExtPageImage } from '../types';
 import { PageLoader, shapeOf } from '../lib/pageLoader';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
@@ -310,9 +313,12 @@ export function Reader(props: ReaderProps) {
   const vertical = mode === 'vertical';
   const modeInfo = READER_MODES.find((m) => m.value === mode) ?? READER_MODES[0];
 
+  /** This chapter comes from another source than the list says. */
+  const elsewhere = useRef<{ extId: string; id: string } | null>(null);
   // Load page list
   useEffect(() => {
     let alive = true;
+    let failed: Error | null = null;
     setPages(null);
     setError('');
     markedRead.current = false;
@@ -323,8 +329,19 @@ export function Reader(props: ReaderProps) {
       await Promise.race([downloadsLoaded, new Promise((r) => setTimeout(r, 1500))]);
       const saved = task ?? findDownload(mediaId, 'manga', number);
       if (saved && (task || (saved.status === 'done' && saved.pages?.length))) return (saved.pages ?? []).map((f) => `${window.lumina.dlBase}${saved.id}/${f}`);
-      const list = await sourcePages((props as Extract<ReaderProps, { kind: 'online' }>).extId, ch!.id);
-      if (!list?.length) throw new Error('This chapter has no pages.');
+      const from = (props as Extract<ReaderProps, { kind: 'online' }>).extId;
+      elsewhere.current = null;
+      let list = await sourcePages(from, ch!.id).catch((e: Error) => ((failed = e), [] as ExtPageImage[]));
+      if (!list?.length && alive) {
+        // It doesn't work any more: the same chapter from another source, in Auto.
+        const found = await chapterElsewhere(mediaId, number, unmix(from, ch!.id)[0], () => alive).catch(() => null);
+        if (found) {
+          list = found.pages;
+          elsewhere.current = { extId: found.ext.id, id: found.chapter.id };
+          toast(`That source stopped working. Reading on from ${found.ext.name}.`, 'success');
+        }
+      }
+      if (!list?.length) throw failed ?? new Error('This chapter has no pages.');
       return Promise.all(list.map((p) => pageUrl(p.url, p.headers)));
     })()
       .then((urls) => {
@@ -354,8 +371,9 @@ export function Reader(props: ReaderProps) {
   const renew = () => {
     if (props.kind !== 'online' || Date.now() - renewed.current < 20_000 || !pages) return;
     renewed.current = Date.now();
-    forgetPages(props.extId, ch!.id);
-    void sourcePages(props.extId, ch!.id)
+    const at = elsewhere.current ?? { extId: props.extId, id: ch!.id };
+    forgetPages(at.extId, at.id);
+    void sourcePages(at.extId, at.id)
       .then((list) => Promise.all(list.map((p) => pageUrl(p.url, p.headers))))
       .then((urls) => urls.length === pages.length && setPages(urls))
       .catch(() => {});

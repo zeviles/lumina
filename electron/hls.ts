@@ -1,3 +1,5 @@
+import zlib from 'node:zlib';
+
 /** Rewrite every URI in an HLS playlist (segment lines and URI="..." attributes). */
 export function rewritePlaylist(text: string, base: string, map: (absUrl: string, kind: 'seg' | 'key' | 'init' | 'media') => string): string {
   return text
@@ -82,8 +84,7 @@ const assTime = (t: string) => {
   return `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${m[4].padEnd(3, '0').slice(0, 3)}`;
 };
 /**
- * Any subtitle file a source gives (WebVTT, SRT, ASS / SSA) as WebVTT, the same way the player reads them
- * (toVtt in src/lib/extensions.ts). Saving ASS as "SRT with a WebVTT header" left downloads without subtitles.
+ * Any subtitle file a source gives (WebVTT, SRT, ASS / SSA) as WebVTT, for downloads. Saving ASS as "SRT with a WebVTT header" left downloads without subtitles.
  */
 export function subToVtt(raw: string): string {
   const text = raw.replace(/^\uFEFF/, '').replace(/\r/g, '');
@@ -105,7 +106,8 @@ export function subToVtt(raw: string): string {
       const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').replace(/\n\s*\n/g, '\n').trim(); // an empty line would end the cue
       if (body) cues.push(`${assTime(parts[iS])} --> ${assTime(parts[iE])}\n${body}`);
     }
-    return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
+    // The file itself goes along, packed: the player draws its signs and menus where they belong (src/lib/subCues.ts).
+    return 'WEBVTT\n\n' + cues.join('\n\n') + `\n\nNOTE lumina-ass\n${zlib.gzipSync(Buffer.from(text)).toString('base64')}\n`;
   }
   return srtToVtt(text);
 }

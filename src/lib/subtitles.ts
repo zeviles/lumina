@@ -49,6 +49,7 @@ const KINDS: [RegExp, string][] = [
   [/\bsongs?\b/i, 'Songs'],
   [/\bforced\b/i, 'Forced'],
   [/\b(sdh|cc|closed captions?|hearing impaired|hi)\b/i, 'SDH'],
+  [/\bdub(bed|titles?|s)?\b/i, 'Dub'],
   [/\b(full|dialogue)\b/i, 'Full'],
   [/\b(latin america|latam|latino|es-419)\b/i, 'Latin America'],
   [/\b(brazil(ian)?|brasil|pt-br)\b/i, 'Brazil'],

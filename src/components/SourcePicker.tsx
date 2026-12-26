@@ -1,3 +1,5 @@
+import { LangPick } from './LangPick';
+import { langName } from '../lib/lang';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { ExtMeta } from '../types';
@@ -93,6 +95,7 @@ function SourceSheet({
       <div className="source-sheet glass strong" role="dialog" aria-label={title}>
         <div className="source-sheet-head">
           <h3>{title}</h3>
+          <LangPick compact />
           <button className="icon-btn" onClick={onClose} aria-label="Close">
             <IX size={18} />
           </button>
@@ -125,7 +128,7 @@ function SourceOption({ meta, n, on, mediaId, onPick }: { meta: ExtMeta; n: numb
       </span>
       <span className="source-opt-tags">
         {meta.nsfw && <span className="chip adult inline">18+</span>}
-        <span className="small muted">{meta.lang?.toUpperCase()}</span>
+        <span className="small muted">{langName(meta.lang)}</span>
       </span>
     </button>
   );

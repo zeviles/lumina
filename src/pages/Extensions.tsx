@@ -1,3 +1,4 @@
+import { fitsLang, langName } from '../lib/lang';
 import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { clearExtLog, compareVersions, useExtLog } from '../lib/extensions';
 import { availableMap, extUpdates, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
@@ -52,7 +53,7 @@ export function Extensions() {
 
   const available = useMemo(() => availableMap(repoData), [repoData]);
   const langs = useMemo(
-    () => [...new Set([...available.values(), ...Object.values(installed)].map((e) => e.lang))].sort(),
+    () => [...new Set([...available.values(), ...Object.values(installed)].map((e) => e.lang))].sort((a, b) => fitsLang(a) - fitsLang(b) || langName(a).localeCompare(langName(b))),
     [available, installed],
   );
 
@@ -274,7 +275,7 @@ export function Extensions() {
               <option value="">Any language</option>
               {langs.map((l) => (
                 <option key={l} value={l}>
-                  {l.toUpperCase()}
+                  {langName(l)}
                 </option>
               ))}
             </select>

@@ -1,12 +1,15 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, sourceChapters, sourceEpisodes, supports, titleScore } from './extensions';
+import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, ownChapters as sourceChapters, ownEpisodes as sourceEpisodes, supports, titleScore } from './extensions';
 import { cutFor, startsLater, wrongLength } from './episodeFit';
 import { namesAnother } from './savedLinks';
 import { peekNodes, seasonsOf } from './seasons';
 import { availableMap, refreshRepos } from './repos';
 import { getState, setState } from '../state';
+import { fitsLang } from './lang';
+import { slowLine } from './images';
+import { type Held, countIn, fresh, noteWhere, stretches, whereIs } from './whereis';
 import type { Audio, ExtEpisode, ExtMeta, ExtSearchItem } from '../types';
 
 /** Runs jobs a few at a time and resolves with the first non-null answer (the rest are left to finish). */
@@ -44,6 +47,11 @@ export function firstHit<T>(jobs: (() => Promise<T | null>)[], parallel = 4, lat
 /** Looks for the title on one source. `quick`: only under its main names (many extensions are being tried). */
 export async function matchOn(extId: string, media: Media, quick = false): Promise<ExtSearchItem | null> {
   const audio = getState().settings.audio;
+  const kind = media.type === 'MANGA' ? 'manga' : 'anime';
+  // Found there before: no search needed, if it's still there.
+  const h = (await whereIs(media.id, kind))[extId];
+  const id = h && !h.none && fresh(h, false) ? ((audio === 'dub' && h.dubItem) || h.itemId) : undefined;
+  if (id && (await hasUnits(extId, id, kind))) return { id, title: h!.title ?? '' } as ExtSearchItem;
   const { pool } = await searchFor(extId, media, quick ? { audio, first: 3, second: 2 } : { audio });
   return bestEntry(extId, pool, media, audio);
 }
@@ -88,16 +96,19 @@ export async function hasUnits(extId: string, itemId: string, kind: 'anime' | 'm
 }
 
 /** Every other installed source, all searched at once: the first that has the title, with something in it. */
-export function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) {
-  const others = sources.filter((o) => o.id !== skip && healthOf(o.id) !== 'down');
+export async function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) {
   const kind = media.type === 'MANGA' ? 'manga' : 'anime';
+  const known = await whereIs(media.id, kind);
+  // Where it was found before first, where it wasn't last.
+  const order = (o: ExtMeta) => (known[o.id]?.nums?.length ? 0 : known[o.id]?.none && fresh(known[o.id], false) ? 2 : 1);
+  const others = sources.filter((o) => o.id !== skip && healthOf(o.id) !== 'down').sort((a, b) => order(a) - order(b));
   return firstHit(
     others.map((o) => async () => {
       const hit = await matchOn(o.id, media);
       // An entry with nothing in it (a dead page, an upcoming listing) would leave you with an empty list.
       return hit && (await hasUnits(o.id, hit.id, kind)) ? { ext: o, hit } : null;
     }),
-    6,
+    slowLine() ? 4 : 10,
   );
 }
 
@@ -338,7 +349,93 @@ export interface RepoFind {
   installed: ExtMeta;
   hit: ExtSearchItem;
 }
-const RANK_LANG = (e: ExtMeta) => (e.lang === 'en' ? 0 : e.lang === 'all' || e.lang === 'multi' ? 1 : 2);
+
+/** An extension from a repository gets this long to be fetched, started and asked. */
+const TRIAL_MS = 25_000;
+/** The extensions in your repositories you don't have, likeliest first: your language, seen with this title, scripts before APKs. */
+async function repoCandidates(media: Media, kind: 'anime' | 'manga'): Promise<ExtMeta[]> {
+  const s = getState();
+  const [repos, known] = await Promise.all([refreshRepos().catch(() => null), whereIs(media.id, kind)]);
+  const seen = (e: ExtMeta) => (known[e.id]?.nums?.length ? 0 : 1);
+  return [...availableMap(repos).values()]
+    .filter((e) => !s.installed[e.id] && supports(e, kind) && (s.settings.showAdult || !e.nsfw) && fitsLang(e.lang) < 2)
+    .filter((e) => !(known[e.id]?.none && fresh(known[e.id], false)))
+    .sort((a, b) => seen(a) - seen(b) || fitsLang(a.lang) - fitsLang(b.lang) || Number(!!a.apk) - Number(!!b.apk) || Number(a.nsfw) - Number(b.nsfw));
+}
+/** Installs one out of sight and asks it for the title. Without a hit it is removed again. */
+async function tryOut(meta: ExtMeta, media: Media, kind: 'anime' | 'manga', alive: () => boolean): Promise<RepoFind | null> {
+  if (!alive()) return null;
+  addTrial(meta.id);
+  let over = false;
+  const run = async (): Promise<RepoFind | null> => {
+    const installed = (await window.lumina.ext.install(meta))[meta.id];
+    if (!installed || !alive() || over) return null;
+    // By name, or (anime) cut out of an earlier season this extension lists, like the installed ones.
+    const [named, slice] = await Promise.all([
+      matchOn(meta.id, media, true).catch(() => null),
+      kind === 'anime' ? findSeasonSlice(media, [installed]).catch(() => null) : Promise.resolve(null),
+    ]);
+    const hit = named && (await hasUnits(meta.id, named.id, kind)) ? named : slice ? { ...slice.hit, id: slice.itemId } : null;
+    if (!hit) return void noteWhere(media.id, kind, meta.id, { none: true }), null;
+    return { meta, installed, hit };
+  };
+  const got = await Promise.race([run().catch(() => null), new Promise<null>((r) => setTimeout(r, TRIAL_MS, null))]);
+  over = true;
+  if (!got || !alive()) {
+    await dropTrial(meta.id);
+    return null;
+  }
+  return got;
+}
+const TRY_AT_ONCE = () => (slowLine() ? 3 : 8);
+
+/** What an entry holds, for the "who has what" list. */
+export async function unitsHeld(extId: string, itemId: string, title: string, kind: 'anime' | 'manga'): Promise<Partial<Held> | null> {
+  if (kind === 'manga') {
+    const nums = stretches((await sourceChapters(extId, itemId)).map((c) => c.number), kind);
+    return nums.length ? { itemId, title, nums } : null;
+  }
+  const eps = await sourceEpisodes(extId, itemId, 'sub');
+  const nums = stretches(eps.map((e) => e.number), kind);
+  if (!eps.length) return null;
+  const told = eps.filter((e) => e.audio?.length);
+  const out: Partial<Held> = { itemId, title, nums: nums.length ? nums : [[1, 1]] };
+  if (told.length > eps.length / 2) {
+    const dubs = stretches(told.filter((e) => e.audio!.includes('dub')).map((e) => e.number), kind);
+    out.dub = countIn(dubs) > 0;
+    out.sub = told.some((e) => e.audio!.includes('sub'));
+    if (dubs.length) out.dubNums = dubs;
+  }
+  return out;
+}
+
+/**
+ * Goes through the extensions in your repositories and tells of each one that has the title, with what it holds. None of
+ * them stays installed.
+ */
+export async function askRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max: number, found: (meta: ExtMeta, held: Partial<Held>) => void, step: (done: number, of: number) => void): Promise<number> {
+  const list = (await repoCandidates(media, kind)).slice(0, max);
+  let done = 0;
+  step(0, list.length);
+  await firstHit<never>(
+    list.map((meta) => async () => {
+      const got = await tryOut(meta, media, kind, alive);
+      if (got) {
+        const held = await unitsHeld(meta.id, got.hit.id, got.hit.title, kind).catch(() => null);
+        if (held) {
+          void noteWhere(media.id, kind, meta.id, { ...held, at: Date.now() });
+        }
+        // Gone before anyone hears of it: it may be installed for real right after.
+        await dropTrial(meta.id);
+        if (held && alive()) found(meta, held);
+      }
+      if (alive()) step(++done, list.length);
+      return null;
+    }),
+    TRY_AT_ONCE(),
+  );
+  return list.length;
+}
 
 /**
  * Tries the extensions in your repositories that you haven't installed (likeliest first: English, plain scripts
@@ -346,41 +443,15 @@ const RANK_LANG = (e: ExtMeta) => (e.lang === 'en' ? 0 : e.lang === 'all' || e.l
  * `check` can ask for more than the title (that an episode plays in your audio, say).
  */
 export async function findInRepos(media: Media, kind: 'anime' | 'manga', alive: () => boolean, max = 24, check?: (ext: ExtMeta, hit: ExtSearchItem) => Promise<boolean>): Promise<RepoFind | null> {
-  const s = getState();
-  const avail = [...availableMap(await refreshRepos().catch(() => null)).values()];
-  const candidates = avail
-    .filter((e) => !s.installed[e.id] && supports(e, kind) && (s.settings.showAdult || !e.nsfw) && RANK_LANG(e) < 2)
-    .sort((a, b) => RANK_LANG(a) - RANK_LANG(b) || Number(!!a.apk) - Number(!!b.apk) || Number(a.nsfw) - Number(b.nsfw))
-    .slice(0, max);
+  const candidates = (await repoCandidates(media, kind)).slice(0, max);
   if (!candidates.length || !alive()) return null;
   return firstHit(
     candidates.map((meta) => async () => {
-      if (!alive()) return null;
-      addTrial(meta.id);
-      let installed: ExtMeta | undefined;
-      try {
-        installed = (await window.lumina.ext.install(meta))[meta.id];
-      } catch {
-        void dropTrial(meta.id);
-        return null;
-      }
-      // By name, or (anime) cut out of an earlier season this extension lists, like the installed ones.
-      let hit: ExtSearchItem | null = null;
-      if (installed && alive()) {
-        const [named, slice] = await Promise.all([
-          matchOn(meta.id, media, true).catch(() => null),
-          kind === 'anime' ? findSeasonSlice(media, [installed]).catch(() => null) : Promise.resolve(null),
-        ]);
-        hit = named && (await hasUnits(meta.id, named.id, kind)) ? named : slice ? { ...slice.hit, id: slice.itemId } : null;
-      }
-      if (hit && installed && check && !(await check(installed, hit).catch(() => false))) hit = null;
-      if (!hit || !installed || !alive()) {
-        void dropTrial(meta.id);
-        return null;
-      }
-      return { meta, installed, hit };
+      const got = await tryOut(meta, media, kind, alive);
+      if (got && check && !(await check(got.installed, got.hit).catch(() => false))) return void dropTrial(meta.id), null;
+      return got;
     }),
-    4,
+    TRY_AT_ONCE(),
     // A second find after the first one won: not needed.
     (r) => void dropTrial(r.meta.id),
   );

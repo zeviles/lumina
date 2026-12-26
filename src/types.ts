@@ -95,6 +95,8 @@ export interface ExtEpisode {
   date?: number;
   /** Short plot summary of the episode. */
   summary?: string;
+  /** From another source than the rest of the list (lib/mix.ts). */
+  via?: string;
   /** Filler (non-canon) episode. */
   filler?: boolean;
 }
@@ -106,6 +108,8 @@ export interface ExtChapter {
   volume?: number;
   /** Release / scanlation group. */
   group?: string;
+  /** From another source than the rest of the list (lib/mix.ts). */
+  via?: string;
   /** Upload date, ms since epoch. */
   date?: number;
 }

@@ -2226,3 +2226,29 @@ html.window-effect .bg-shader { opacity: 0.35; }
   .touch-device .mode-pop, .touch-device .reader-menu { bottom: calc(var(--sab) + 112px); }
   .touch-device .page-pill { bottom: calc(var(--sab) + 12px); }
 }
+
+/* Subtitles: signs in their place, or small at the top when their place isn't known */
+.signs { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.signs-stage { position: absolute; left: 50%; top: 50%; transform-origin: center; }
+.signs-small { position: absolute; top: 4%; left: 50%; transform: translateX(-50%); max-width: 60%; padding: 0.3em 0.8em; border-radius: 0.5em; background: rgba(0,0,0,0.5); color: rgba(255,255,255,0.88); font-size: clamp(12px, 1.35vw, 22px); font-weight: 500; line-height: 1.35; text-align: center; white-space: pre-line; pointer-events: none; transition: top 0.35s var(--ease); }
+.signs-small.lift { top: 74px; }
+.touch-device .signs-small { font-size: clamp(11px, 3vmin, 17px); max-width: 70%; }
+.subs-overlay.at-top { bottom: auto; top: 5%; }
+.subs-overlay.at-top.lift { bottom: auto; top: 84px; }
+/* Dub: the offer to write down what is really said */
+.voice-offer { position: absolute; left: 24px; bottom: 130px; z-index: 6; width: min(380px, calc(100vw - 48px)); padding: 16px 18px; border-radius: 18px; display: grid; gap: 10px; animation: menuIn 0.25s var(--ease); }
+.voice-offer b { font-size: 15px; }
+.voice-offer p { margin: 0; font-size: 13px; line-height: 1.45; color: rgba(255,255,255,0.78); }
+.voice-offer .row-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.menu .sub-note { padding: 0 12px 8px; max-width: 260px; font-size: 12px; line-height: 1.4; color: rgba(255,255,255,0.6); }
+
+/* Is the whole series here? (Coverage.tsx) */
+.coverage { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin: 2px 0 10px; font-size: 13px; line-height: 1.45; }
+.coverage-text { flex: 1 1 320px; display: grid; gap: 3px; min-width: 0; }
+.coverage-warn { color: #ffc27a; }
+.coverage-busy { display: flex; align-items: center; gap: 8px; }
+.coverage-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.holders { display: grid; gap: 8px; margin-top: 10px; }
+.holder { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 14px; }
+.holder-body { flex: 1; min-width: 0; display: grid; gap: 1px; }
+.source-sheet-head .chx-sort { margin-left: auto; margin-right: 8px; }

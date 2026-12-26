@@ -1,3 +1,4 @@
+import { fitsLang } from '../lib/lang';
 import { SourceImg } from '../components/Cover';
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
@@ -516,7 +517,7 @@ const MAX_SOURCES = 10;
 function SourceMatches({ query, kind }: { query: string; kind: MediaKind }) {
   const installed = useAppState((s) => s.installed);
   const showAdult = useAppState((s) => s.settings.showAdult);
-  const sources = usableExtensions(installed, showAdult, kind).slice(0, MAX_SOURCES);
+  const sources = usableExtensions(installed, showAdult, kind).sort((a, b) => fitsLang(a.lang) - fitsLang(b.lang)).slice(0, MAX_SOURCES);
   const [settled, setSettled] = useState('');
   const [found, setFound] = useState<Record<string, ExtSearchItem[] | null>>({});
   useEffect(() => {

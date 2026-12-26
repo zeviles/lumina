@@ -184,7 +184,7 @@ export function englishCover(m: Media): Promise<string> {
  */
 export function useCover(m: Media, look = true): string {
   const original = m.coverImage.extraLarge ?? m.coverImage.large ?? '';
-  const wantEn = useAppState((s) => s.settings.mangaLang) === 'english' && isManga(m);
+  const wantEn = useAppState((s) => s.settings.mangaLang === 'english' && (s.settings.contentLang || 'en') === 'en') && isManga(m);
   const saver = useAppState((s) => s.settings.coverQuality) === 'fast';
   const [en, setEn] = useState<string | undefined>(() => (wantEn ? cachedEnglishCover(m.id) : undefined));
   useEffect(() => {

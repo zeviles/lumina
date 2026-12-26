@@ -2,6 +2,7 @@ import { useEffect, useSyncExternalStore, type ReactNode } from 'react';
 import { getState, updateSettings, useAppState } from '../state';
 import type { Audio } from '../types';
 import type { MangaLang } from '../state';
+import { langName } from '../lib/lang';
 import { allowChecks, NEEDS_CHECK } from '../lib/extensions';
 import { cx } from '../lib/util';
 
@@ -54,13 +55,14 @@ const ORIGIN_LANG: Record<string, string> = { JP: 'JAPANESE', KR: 'KOREAN', CN: 
 /** The global manga language switch: the original release or the English one. Picks sources and covers. */
 export function LangToggle({ size = 'md', origin }: { size?: 'sm' | 'md'; origin?: string | null }) {
   const lang = useAppState((s) => s.settings.mangaLang);
+  const mine = useAppState((s) => s.settings.contentLang) || 'en';
   return (
     <Segmented<MangaLang>
       size={size}
       value={lang}
       options={[
         { value: 'original', label: (origin && ORIGIN_LANG[origin]) || 'ORIGINAL' },
-        { value: 'english', label: 'ENGLISH' },
+        { value: 'english', label: langName(mine).toUpperCase() },
       ]}
       onChange={(l) => l !== getState().settings.mangaLang && updateSettings({ mangaLang: l })}
     />

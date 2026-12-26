@@ -240,6 +240,14 @@ final class Hls {
             String body = b.replaceAll("\\{[^}]*\\}", "").replaceAll("(?i)\\\\N", "\n").replace("\\h", " ").replaceAll("\n\\s*\n", "\n").trim(); // an empty line would end the cue
             if (!body.isEmpty()) out.append(assTime(parts[iS])).append(" --> ").append(assTime(parts[iE])).append('\n').append(body).append("\n\n");
         }
+        // The file itself goes along, packed: the player draws its signs and menus where they belong (src/lib/subCues.ts).
+        try {
+            java.io.ByteArrayOutputStream packed = new java.io.ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream z = new java.util.zip.GZIPOutputStream(packed)) {
+                z.write(text.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            out.append("NOTE lumina-ass\n").append(android.util.Base64.encodeToString(packed.toByteArray(), android.util.Base64.NO_WRAP)).append('\n');
+        } catch (java.io.IOException ignored) { /* the plain lines are enough */ }
         return out.toString();
     }
 }

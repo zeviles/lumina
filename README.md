@@ -12,6 +12,7 @@ Your progress syncs between devices through your AniList account.
 - **Extensions and repositories.** Add a repository by link, then install, update, disable or uninstall extensions. They're grouped into **General** and **18+**. Each has an error log.
 - **Offline downloads** of episodes (HLS or MP4, with subtitles) and chapters. Interrupted downloads resume where they stopped, nothing downloads twice, and failed ones can be retried one by one, per title, or all at once.
 - **Sync between your devices.** Type one code once (Settings → Your devices) and library, history, progress, categories, extensions and settings stay the same everywhere. Only one device needs to be on: each leaves its latest end-to-end encrypted copy on the sync relays for the others. Works in the background on Android, and minimised or in the tray on Windows.
+- **The whole series, put together.** In Auto, sources that each have a part are combined into one full list, for watching, reading and downloading. Lumina compares it with AniList, says what is missing and looks for it in your repositories.
 - **Auto source.** Lumina checks your sources at once and plays the best quality that really works, or you pick the server yourself. Your place carries over. With Dub selected it never switches to Sub on its own.
 - **Player** with speeds from 0.25× to 2.5×, aspect modes, frame stepping, ASS/SRT/VTT subtitles (size and delay), loading your own subtitle file, AniSkip intro/outro skipping, seek-bar previews, swipe gestures and auto-next.
 - **Watch parties** for up to 10 people, in sync. Lost connections are picked up again, and when the leader leaves the next person leads.
@@ -165,7 +166,8 @@ installer.nsi         Windows installer script
 ## Known limitations
 
 - Video uses the built-in HTML5 player with hls.js, not mpv/ExoPlayer, so formats are limited to what Chromium/Android WebView can play. Subtitle tracks embedded inside MKV files aren't read.
-- ASS subtitles are converted to plain text cues; their styling and positioning are dropped.
+- Spoken words (subtitles written down from an English Dub on your device) can mishear a word, and need one download of 132 MB. Other dub languages keep the source's subtitles.
+- Signs are drawn in their place only if the source's file says where that is (ASS). Otherwise they show small at the top. Text that is part of the video itself can't be changed.
 - Your library is stored as a JSON file, not a database.
 - The lock uses a PIN; fingerprint/face unlock isn't supported.
 - HLS streams with a separate audio playlist download only the video playlist. An interrupted download has to be restarted.

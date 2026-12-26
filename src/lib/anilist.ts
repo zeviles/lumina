@@ -533,6 +533,8 @@ export async function fullMedia(m: Media): Promise<Media> {
   return { ...m, ...d.Media, mediaListEntry: m.mediaListEntry ?? d.Media.mediaListEntry };
 }
 
+/** The same, from any copy saved on this device: for finding sources, which must not wait for AniList. */
+export const savedMedia = (id: number) => fetchMedia(id, false, () => {});
 export async function fetchMedia(id: number, fresh = false, onFresh?: (m: MediaDetail) => void) {
   const q = `query ($id: Int) { Media(id: $id) {
     ${MEDIA_FIELDS}

@@ -5,9 +5,9 @@ import { followPieces, PieceLoader } from '../lib/pieceLoader';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, toVtt, vttBlobUrl, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, findMapping } from '../lib/extensions';
 import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, savedShift, saveDelay, saveShift } from '../lib/ownSubs';
-import { fetchMedia, syncProgress } from '../lib/anilist';
+import { savedMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
 import { splitAudio } from '../lib/audio';
@@ -17,9 +17,15 @@ import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
-import { checkClock, listenToHls, listenToVideo } from '../lib/subSound';
+import Signs from './Signs';
+import { checkClock, listenAhead, listenToHls, listenToVideo } from '../lib/subSound';
+import { Ears, namesIn, saidShare } from '../voice/listen';
+import { checkModel, getModel, MODEL_MB, useModel } from '../voice/model';
 import { SubSync, type Line, type Shift } from '../lib/subSync';
-import { cueToText, langCode, nameTracks } from '../lib/subtitles';
+import { langCode, nameTracks } from '../lib/subtitles';
+import { baseLang, inEnglish, myLang } from '../lib/lang';
+import { mixId } from '../lib/mix';
+import { fromStream, readSubs, type SubCue, subsAt } from '../lib/subCues';
 import { logNote } from '../lib/diagnostics';
 import { downloadAhead } from '../lib/downloads';
 import type { ExtStream } from '../types';
@@ -31,13 +37,23 @@ import { PartyPanel } from '../components/PartyPanel';
 interface SubTrack {
   label: string;
   lang?: string;
-  /** A subtitle file (blob URL); or '' for a track inside the video stream (hlsId). */
+  /** A name of its own for a subtitle file; '' for a track inside the video stream (hlsId). */
   src: string;
+  cues?: SubCue[];
+  /** Its signs, to be drawn in the picture (Signs.tsx). */
+  ass?: string;
   /** hls.js subtitle track id, for subtitles that come inside the stream. */
   hlsId?: number;
   /** A file you added to this download yourself (ownSubs.ts): it can be removed again. */
   ownId?: string;
+  /** Written down from the voices (src/voice): there is no file. */
+  voice?: boolean;
 }
+const SPOKEN: SubTrack = { label: 'English · Spoken words', lang: 'en', src: '', voice: true };
+/** Captions made for the dub itself, as far as their name says. */
+const isCaptions = (s: SubTrack) => /\b(SDH|Dub)\b/.test(s.label);
+/** Where your choice is kept: a dub and a sub need different subtitles. */
+const pickKey = (dub: boolean) => (dub ? 'lumina.subPick.dub' : 'lumina.subPick');
 
 /**
  * The track to show: the one you picked last time (same name, else same language), else English (the full
@@ -50,13 +66,17 @@ function bufferAhead(v: HTMLVideoElement): number {
   return 0;
 }
 
-function pickSub(list: SubTrack[], want: string | null): number {
-  if (!list.length) return -1;
+function pickSub(all: SubTrack[], want: string | null, dub: boolean, voices: boolean): number {
+  if (!all.length) return -1;
+  const list = all.filter((s) => !s.voice);
+  const spoken = all.findIndex((s) => s.voice);
   const base = (x?: string) => (x ?? '').toLowerCase().split('-')[0];
   const partial = (s: SubTrack) => /Signs|Songs|Forced/.test(s.label);
   const firstOf = (lang: string) => {
     const same = list.map((s, i) => [s, i] as const).filter(([s]) => base(s.lang) === lang);
-    return (same.find(([s]) => !partial(s)) ?? same[0])?.[1] ?? -1;
+    const full = same.filter(([s]) => !partial(s));
+    // A dub's captions with a dub, and never with a sub: they don't say what the other one says.
+    return (full.find(([s]) => isCaptions(s) === dub) ?? full[0] ?? same[0])?.[1] ?? -1;
   };
   if (want) {
     let w: { lang?: string; label?: string } = {};
@@ -65,14 +85,17 @@ function pickSub(list: SubTrack[], want: string | null): number {
     } catch {
       /* old value */
     }
-    const exact = list.findIndex((s) => s.label === w.label);
+    const exact = all.findIndex((s) => s.label === w.label && (!s.voice || voices));
     if (exact >= 0) return exact;
     const lang = base(w.lang);
     const same = lang ? firstOf(lang) : -1;
-    if (same >= 0) return same;
+    if (same >= 0 && !(voices && lang === 'en')) return same;
   }
+  const mine = myLang() === 'en' ? -1 : firstOf(baseLang(myLang()));
+  if (mine >= 0) return mine;
   const en = firstOf('en');
-  return en >= 0 ? en : 0;
+  if (dub && voices && spoken >= 0 && !(en >= 0 && isCaptions(list[en]))) return spoken;
+  return en >= 0 ? en : list.length ? 0 : -1;
 }
 
 interface SkipRange {
@@ -150,6 +173,8 @@ export function Player(props: PlayerProps) {
 
   // What episode are we on?
   const ep = online ? props.episodes[props.index] : null;
+  /** Where this episode really comes from: a list can be put together from several sources. */
+  const srcId = ep?.via ?? (online ? props.extId : '');
   const task = online ? null : props.task;
   const mediaId = online ? props.mediaId : props.task.mediaId;
   const title = online ? props.title : props.task.title;
@@ -212,15 +237,22 @@ export function Player(props: PlayerProps) {
   const [activeSub, setActiveSub] = useState(-1);
   /** Subtitles that come inside the video stream (HLS), after the subtitle files. */
   const [streamSubs, setStreamSubs] = useState<SubTrack[]>([]);
-  const allSubs = [...subs, ...streamSubs];
+  /** An English dub is playing: subtitles translated from the Japanese don't say what these voices say. */
+  const dubbed = task ? task.audio === 'dub' : getState().settings.audio === 'dub' && streams?.[streamIdx]?.audio !== 'sub' && inEnglish(getState().installed[srcId]?.lang);
+  const dubSubs = useAppState((s) => s.settings.dubSubs);
+  const model = useModel();
+  /** The listening gave up on this video (its sound can't be read, or this device is too slow). */
+  const [deaf, setDeaf] = useState('');
+  const voices = dubbed && dubSubs === 'voices' && model.state === 'ready' && !deaf;
+  const allSubs = [...subs, ...streamSubs, ...(dubbed ? [SPOKEN] : [])];
   /** You picked a track (or Off) for this episode: no automatic choice replaces it. */
   const subChosen = useRef(false);
   // The track you picked last time (or Off), else English, as tracks arrive.
   useEffect(() => {
     if (subChosen.current) return;
-    const want = localStorage.getItem('lumina.subPick');
-    setActiveSub(want === 'off' ? -1 : pickSub([...subs, ...streamSubs], want));
-  }, [subs, streamSubs]);
+    const want = localStorage.getItem(pickKey(dubbed)) ?? (localStorage.getItem('lumina.subPick') === 'off' ? 'off' : null);
+    setActiveSub(want === 'off' ? -1 : pickSub([...subs, ...streamSubs, ...(dubbed ? [SPOKEN] : [])], want, dubbed, voices));
+  }, [subs, streamSubs, dubbed, voices]);
   // In-stream subtitles load only while chosen.
   useEffect(() => {
     const h = hlsRef.current;
@@ -236,10 +268,16 @@ export function Player(props: PlayerProps) {
     return f && f in FIT_LABEL ? f : 'contain';
   });
   // Subtitles that are early or late on a source usually are for every episode: the delay is kept per show and source.
-  const delayK = delayKey(mediaId, online ? props.extId : 'download');
+  const delayK = delayKey(mediaId, online ? srcId : 'download');
   const [subDelay, setSubDelay] = useState(() => savedDelay(delayK));
   useEffect(() => setSubDelay(savedDelay(delayK)), [delayK]);
   const nudgeDelay = (by: number) => {
+    if (voiceOn) {
+      const v = Math.round((voiceLag + by) * 10) / 10;
+      setVoiceLag(v);
+      saveDelay(`${delayK}:voice`, v);
+      return toast(`Spoken words ${v ? `${Math.abs(v).toFixed(1)} s ${v > 0 ? 'later' : 'earlier'}` : 'on time'}`, 'info', undefined, 1500);
+    }
     if (shift && !trustOwn) {
       // Lined up by itself: yours comes on top of that, for this show.
       const f = Math.round((fine + by) * 10) / 10;
@@ -265,7 +303,18 @@ export function Player(props: PlayerProps) {
   // A delay you set that agrees with what was found is kept as it is: you may like your lines a little late.
   const trustOwn = !!shift && shift.scale === 1 && subDelay !== 0 && Math.abs(subDelay - shift.lag) < 0.7;
   /** Where the lines go: a line of the file shows at time * scale + lag. */
-  const cueAt = { scale: shift && !trustOwn ? shift.scale : 1, lag: shift ? (trustOwn ? subDelay : shift.lag + fine) : subDelay - (subs[activeSub] ? clock : 0) };
+  const voiceOn = !!allSubs[activeSub]?.voice;
+  /** With spoken words, the signs still come from the source's English file, and its lines until the sound is heard. */
+  const signSub = (() => {
+    if (!voiceOn) return -1;
+    const en = subs.map((s, i) => [s, i] as const).filter(([s]) => s.lang?.startsWith('en'));
+    return (en.find(([s]) => s.ass && /Signs/.test(s.label)) ?? en.find(([s]) => s.ass) ?? en.find(([s]) => s.cues?.some((c) => c.sign)) ?? en[0])?.[1] ?? -1;
+  })();
+  /** The subtitle file in use: what gets lined up with the voices. */
+  const fileSub = activeSub >= 0 && activeSub < subs.length ? activeSub : signSub;
+  const [voiceLag, setVoiceLag] = useState(() => savedDelay(`${delayK}:voice`));
+  useEffect(() => setVoiceLag(savedDelay(`${delayK}:voice`)), [delayK]);
+  const cueAt = { scale: shift && !trustOwn ? shift.scale : 1, lag: shift ? (trustOwn ? subDelay : shift.lag + fine) : subDelay - (subs[fileSub] ? clock : 0) };
   const syncer = useRef<SubSync | null>(null);
   /** Are there subtitles to line up? Null while they're still loading. */
   const syncWanted = useRef<boolean | null>(null);
@@ -546,7 +595,7 @@ export function Player(props: PlayerProps) {
           void switchRef.current('', true);
           return;
         }
-        const sorted = mediaId > 0 ? preferMirror(mediaId, props.extId, sortStreams(usable, audio)) : sortStreams(usable, audio);
+        const sorted = mediaId > 0 ? preferMirror(mediaId, srcId, sortStreams(usable, audio)) : sortStreams(usable, audio);
         const checked = checkedStreams(props.extId, ep!.id, audio);
         // Start on a mirror that is fast enough to watch (the best ones are measured at once). With only one there is
         // nothing to choose: it starts right away, and the watchdog below sees to it if it doesn't play.
@@ -579,6 +628,16 @@ export function Player(props: PlayerProps) {
   }, [props.kind === 'online' ? props.extId : '', ep?.id, task?.id, audio, freshTry]);
 
   /** Carries on from the same moment on another source (or another entry of this one). */
+  /** One that was filled in from another source: only this episode changes, the rest of the list stays as it is. */
+  const swapThis = (win: FoundSource) => {
+    if (props.kind !== 'online') return;
+    const hit = win.episodes[win.index];
+    const now = { ...hit, number: ep!.number, id: hit.via ? hit.id : mixId(win.extId, hit.id), via: hit.via ?? win.extId };
+    beginSwap();
+    savePosition();
+    carryRef.current = true;
+    openPlayer({ ...props, episodes: props.episodes.map((e, i) => (i === props.index ? now : e)) });
+  };
   const playFound = (win: FoundSource, prefer: boolean) => {
     if (props.kind !== 'online') return;
     linkSource(mediaId, win, audio, prefer);
@@ -608,12 +667,16 @@ export function Player(props: PlayerProps) {
     setPhase(noAudio ? 'audio' : 'switch');
     const AUDIO = audio.toUpperCase();
     try {
-      const media = await fetchMedia(mediaId);
-      const { best, unlabelled } = await findBestSource(media, epNumber, audio, { skip: noAudio ? [] : [from.extId], alive: current });
+      const media = await savedMedia(mediaId);
+      const { best, unlabelled } = await findBestSource(media, epNumber, audio, { skip: noAudio ? [] : [srcId], alive: current });
       if (!current()) return true;
       if (best) {
         const name = getState().installed[best.extId]?.name ?? 'another source';
         toast(noAudio ? `${AUDIO} found on ${name}` : `That source stopped working. Switched to ${name}, same spot.`, 'success');
+        if (ep?.via) {
+          swapThis(best);
+          return true;
+        }
         const manual = isManualSource(mediaId);
         if (!manual) rememberPick(mediaId, audio, best);
         playFound(best, !manual);
@@ -659,7 +722,7 @@ export function Player(props: PlayerProps) {
     const name = extId === 'auto' ? '' : (getState().installed[extId]?.name ?? 'that source');
     const note = toast(extId === 'auto' ? 'Checking every source for the best video…' : `Looking on ${name}…`, 'info', undefined, 30_000);
     try {
-      const media = await fetchMedia(mediaId);
+      const media = await savedMedia(mediaId);
       let found: FoundSource | null = null;
       if (extId === 'auto') {
         setManualSource(mediaId, false);
@@ -693,7 +756,7 @@ export function Player(props: PlayerProps) {
     setLoading(true);
     setPhase('switch');
     toast(`${repo.meta.name} installed`, 'success');
-    void fetchMedia(mediaId)
+    void savedMedia(mediaId)
       .then((media) => tryOn(media, repo.installed, epNumber, audio))
       .then((found) => {
         if (!found) throw new Error(`${repo.meta.name} stopped answering. Try again in a moment.`);
@@ -717,7 +780,7 @@ export function Player(props: PlayerProps) {
   /** A stream failed: move on to the next one (keeping the position); after the last, try another source. */
   const standbyNow = () => {
     const b = standby.current;
-    return b && b.key === `${mediaId}:${epNumber}:${audio}` && Date.now() - b.at < 25 * 60_000 && (props.kind !== 'online' || b.found.extId !== props.extId) ? b.found : null;
+    return b && b.key === `${mediaId}:${epNumber}:${audio}` && Date.now() - b.at < 25 * 60_000 && (props.kind !== 'online' || b.found.extId !== srcId) ? b.found : null;
   };
   /** Moves to a source that is already known to play, at the same moment. */
   const takeStandby = () => {
@@ -725,14 +788,15 @@ export function Player(props: PlayerProps) {
     if (!found) return false;
     standby.current = null;
     toast(`Switched to ${getState().installed[found.extId]?.name ?? 'another source'}, same spot.`);
-    playFound(found, false);
+    if (ep?.via) swapThis(found);
+    else playFound(found, false);
     return true;
   };
   const standbyRef = useRef(takeStandby);
   standbyRef.current = takeStandby;
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
-    if (props.kind === 'online' && reason && navigator.onLine && !slowLine() && list && idx >= list.length - 1) notePlayback(props.extId, false);
+    if (props.kind === 'online' && reason && navigator.onLine && !slowLine() && list && idx >= list.length - 1) notePlayback(srcId, false);
     logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
     // Whatever it measured a moment ago, this mirror just failed: no other ranking puts it first again soon.
     if (list?.[idx] && reason) markMirrorDead(list[idx]);
@@ -808,7 +872,6 @@ export function Player(props: PlayerProps) {
     let stopStallWatch = () => {};
     let stopListening = () => {};
     let alive = true;
-    const blobUrls: string[] = [];
     setLoading(true);
     setPhase('connecting');
     setError('');
@@ -830,11 +893,11 @@ export function Player(props: PlayerProps) {
         ).then(async (l) => {
           const ok = l.filter((x): x is NonNullable<typeof x> => !!x);
           const named: SubTrack[] = nameTracks(
-            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.file, src: got.src })),
+            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.file, src: s.file, cues: got.cues, ass: got.ass })),
             ok.map(({ got }) => got.detected),
           );
           // Files you added to this download yourself.
-          const own = (await ownSubs(task.id).catch(() => [])).map((o) => ({ label: `${o.label} · Yours`, src: vttBlobUrl(o.vtt), ownId: o.id }));
+          const own = await Promise.all((await ownSubs(task.id).catch(() => [])).map(async (o) => ({ label: `${o.label} · Yours`, src: `own:${o.id}`, ownId: o.id, ...(await readSubs(o.vtt)) })));
           return [...named, ...own];
         });
       } else {
@@ -852,7 +915,7 @@ export function Player(props: PlayerProps) {
           // A source listing the same file twice shows it once.
           const ok = l.filter((x): x is NonNullable<typeof x> => !!x).filter((x, i, all) => all.findIndex((y) => y.s.url === x.s.url) === i);
           return nameTracks(
-            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.url, src: got.src })),
+            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.url, src: s.url, cues: got.cues, ass: got.ass })),
             ok.map(({ got }) => got.detected),
           );
         });
@@ -866,12 +929,32 @@ export function Player(props: PlayerProps) {
       setClock((clockRef.current = 0));
       syncWanted.current = null;
       const sync = (syncer.current = new SubSync());
+      setDeaf('');
+      checked.current = false;
+      const ears = (earsRef.current = dubbed
+        ? new Ears({
+            now: () => v.currentTime,
+            length: () => (v.duration > 0 && v.duration < 1e6 ? v.duration : 0),
+            on: () => hearing.current(),
+            song: (t) => skipsRef.current.find((s) => s.type !== 'recap' && t >= s.start && t < s.end)?.end ?? 0,
+            changed: () => alive && compare.current(),
+            failed: (why) => {
+              if (!alive) return;
+              setDeaf(why);
+              toast(why === 'slow' ? 'This device is too slow to write down the spoken words. Showing the source’s subtitles.' : why === 'sound' ? 'The sound of this video can’t be read. Showing the source’s subtitles.' : `Spoken words didn’t start: ${why}`, 'error');
+            },
+          })
+        : null);
+      // Its download broke off last time: on with it.
+      if (ears)
+        void checkModel().then((m) => {
+          if (m.state === 'none' && m.got > 0 && getState().settings.dubSubs === 'voices') void getModel();
+        });
       const listen = () => (getState().settings.subAutoSync ? syncWanted.current : false);
       // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
       subsReady.then(
         (subList) => {
-          if (!alive) return subList.forEach((s) => URL.revokeObjectURL(s.src));
-          blobUrls.push(...subList.map((s) => s.src));
+          if (!alive) return;
           syncWanted.current = subList.length > 0;
           setSubs(subList);
         },
@@ -937,7 +1020,7 @@ export function Player(props: PlayerProps) {
           playlistLoadPolicy: retry(4, 15_000),
         });
         arriving.current = followPieces(hls);
-        stopListening = listenToHls(hls, sync, listen);
+        stopListening = listenToHls(hls, sync, listen, ears);
         checkClock(hls, (by) => alive && setClock((clockRef.current = by)));
         // The first piece in a quality that's here in a moment; it climbs from the second on.
         if (remembered)
@@ -1033,7 +1116,8 @@ export function Player(props: PlayerProps) {
         hls.attachMedia(v);
       } else {
         v.src = src;
-        stopListening = listenToVideo(v, sync, listen);
+        const offs = [listenToVideo(v, sync, listen), ears ? listenAhead(v, ears, () => hearing.current()) : () => {}];
+        stopListening = () => offs.forEach((off) => off());
       }
       v.play().catch(() => {});
     })().catch((e) => {
@@ -1044,6 +1128,8 @@ export function Player(props: PlayerProps) {
       alive = false;
       savePosition();
       stopListening();
+      earsRef.current?.close();
+      earsRef.current = null;
       stopStallWatch();
       hls?.destroy();
       if (hlsRef.current === hls) hlsRef.current = null;
@@ -1052,7 +1138,6 @@ export function Player(props: PlayerProps) {
       if (hls) void fetch(`${window.lumina.proxyBase}?stop=1`).catch(() => {});
       v.removeAttribute('src');
       v.load();
-      blobUrls.forEach((u) => URL.revokeObjectURL(u));
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sourceKey]);
@@ -1060,13 +1145,14 @@ export function Player(props: PlayerProps) {
   // Lines the chosen subtitle file up with the voices, again and again: after a cut the rest needs another shift.
   useEffect(() => {
     const v = videoRef.current;
-    const sub = subs[activeSub];
+    const sub = subs[fileSub];
     if (!v || !sub || !autoSubs) return void setFound(null);
     syncWanted.current = true;
     const sync = syncer.current;
     sync?.forget();
     const key = () => `${watchKey}|${online ? props.extId : 'download'}|${sub.label}|${Math.round(v.duration || 0)}`;
-    let lines: Line[] = [];
+    // Speech only: signs say nothing about when someone talks.
+    const lines: Line[] = (sub.cues ?? []).filter((c) => !c.sign);
     let from = '';
     let told = false;
     let now: Shift | null = null;
@@ -1086,8 +1172,6 @@ export function Player(props: PlayerProps) {
         // Kept by the video's own clock: this time the player's may run differently.
         if (old && !now) apply({ ...old, lag: old.lag - clockRef.current });
       }
-      const cues = v.querySelectorAll('track')[activeSub]?.track.cues;
-      if (cues && cues.length !== lines.length) lines = Array.from(cues, (c) => ({ start: c.startTime, end: c.endTime }));
       if (lines.length < 10 || v.seeking) return;
       const s = sync.look(lines, v.currentTime);
       if (!s) return;
@@ -1100,72 +1184,112 @@ export function Player(props: PlayerProps) {
     const t = setInterval(look, 2500);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeSub, subs, autoSubs]);
+  }, [fileSub, subs, autoSubs]);
 
-  // Subtitles: the browser only parses the track; we draw the text ourselves (cleaner, it can move above
-  // the control bar, and it supports a delay offset).
-  const [cueText, setCueText] = useState('');
+  // ───── Spoken words (src/voice) ─────
+  const earsRef = useRef<Ears | null>(null);
+  const skipsRef = useRef<SkipRange[]>([]);
+  skipsRef.current = skips;
+  /** The source's own subtitles were compared with what is said. */
+  const checked = useRef(false);
+  const hearing = useRef<() => boolean>(() => false);
+  // Also for a while with the source's captions on: do they really say what the voices say?
+  hearing.current = () => voices && (voiceOn || (activeSub >= 0 && !subChosen.current && !checked.current));
+  const compare = useRef(() => {});
+  compare.current = () => {
+    const ears = earsRef.current;
+    if (!ears || subChosen.current || checked.current) return;
+    const move = (c: SubCue) => ({ ...c, start: c.start * cueAt.scale + cueAt.lag, end: c.end * cueAt.scale + cueAt.lag });
+    const shares = subs.map((s) => (s.lang?.startsWith('en') && s.cues ? saidShare(s.cues.filter((c) => !c.sign).map(move), ears.words, (t) => ears.covers(t)) : null));
+    if (!shares.some((x) => x !== null)) return;
+    checked.current = true;
+    const best = shares.reduce((a: number, x, i) => ((x ?? 0) > (shares[a] ?? 0) ? i : a), 0);
+    // The dub's real captions are better than anything written down by ear.
+    if ((shares[best] ?? 0) >= 0.66) {
+      if (activeSub !== best) setActiveSub(best);
+    } else if (!voiceOn) setActiveSub(allSubs.length - 1);
+  };
+  useEffect(() => {
+    if (dubbed && duration > 0) void earsRef.current?.remember(`${watchKey}|${online ? props.extId : 'download'}|${Math.round(duration)}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dubbed, duration, sourceKey]);
+  useEffect(() => {
+    const names = namesIn(subs.filter((s) => s.lang?.startsWith('en')).flatMap((s) => s.cues ?? []));
+    if (names.length) earsRef.current?.setNames(names);
+  }, [subs, sourceKey]);
+  /** Spoken words from now on, for every dub: the model is fetched first if it isn't here. */
+  const matchVoices = () => {
+    localStorage.setItem(pickKey(true), ''); // no other choice for dubs any more
+    subChosen.current = false;
+    checked.current = false;
+    setDeaf('');
+    updateSettings({ dubSubs: 'voices' });
+    if (model.state === 'ready') return setActiveSub(allSubs.length - 1);
+    toast(`Getting the speech model (${MODEL_MB} MB, only once). It switches over by itself.`, 'info');
+    void getModel().then((m) => {
+      if (m.state === 'ready') toast('Spoken words are on for every dub.', 'success');
+      else if (m.error) toast(`The speech model didn’t arrive: ${m.error}. What’s here is kept.`, 'error');
+    });
+  };
+
+  // Subtitles are drawn by Lumina itself: they can move above the control bar and take a delay.
+  const signs = useAppState((s) => s.settings.signs) ?? 'place';
+  const [shown, setShown] = useState({ text: '', top: '', signs: '' });
+  const inPlace = activeSub >= 0 && signs === 'place' ? subs[fileSub]?.ass : undefined;
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    setCueText('');
+    const none = { text: '', top: '', signs: '' };
+    setShown(none);
     let raf = 0;
-    let last = '';
+    let last = none;
     let lastAt = -1;
     let frame = 0;
+    // Lines inside the stream arrive bit by bit.
+    let streamed: SubCue[] = [];
+    let had = -1;
+    const file = subs[fileSub]?.cues;
     const tick = () => {
       raf = requestAnimationFrame(tick);
-      // Paused, or between frames of the video: nothing new to show (looked at now and then, tracks load late).
+      // Paused, or between frames of the video: nothing new to show (looked at now and then, lines load late).
       if (v.currentTime === lastAt && ++frame % 20) return;
       lastAt = v.currentTime;
-      // Lumina's own tracks are the <track> elements, in the order of `subs`. (The video's textTracks list also has
-      // the stream's own tracks, so its positions don't match the menu.)
-      const els = v.querySelectorAll('track');
-      let track: TextTrack | null = null;
-      els.forEach((el, i) => {
-        const want = i === activeSub ? 'hidden' : 'disabled';
-        if (el.track.mode !== want) el.track.mode = want;
-        if (i === activeSub) track = el.track;
-      });
-      if (!track && activeSub >= subs.length) {
-        const own = new Set(Array.from(els, (el) => el.track));
+      let cues = file;
+      if (!cues && activeSub >= subs.length && !voiceOn) {
         // The stream's chosen track (hls.js keeps it "hidden" while Lumina draws it).
-        for (let i = 0; i < v.textTracks.length; i++) {
-          const t = v.textTracks[i];
-          if (!own.has(t) && t.mode !== 'disabled' && (t.kind === 'subtitles' || t.kind === 'captions')) track = t;
+        for (const t of Array.from(v.textTracks)) {
+          if (t.mode === 'disabled' || (t.kind !== 'subtitles' && t.kind !== 'captions') || !t.cues || t.cues.length === had) continue;
+          had = t.cues.length;
+          streamed = fromStream(Array.from(t.cues, (c) => ({ start: c.startTime, end: c.endTime, text: (c as VTTCue).text })));
         }
+        cues = streamed;
       }
-      const cues = (track as TextTrack | null)?.cues;
-      let text = '';
-      if (cues) {
-        const t = (v.currentTime - cueAt.lag) / cueAt.scale;
-        const parts: string[] = [];
-        for (let i = 0; i < cues.length; i++) {
-          const c = cues[i] as VTTCue;
-          if (c.startTime <= t && c.endTime > t) parts.push(c.text);
-        }
-        text = parts.map(cueToText).filter(Boolean).join('\n');
+      const now = activeSub >= 0 && cues ? subsAt(cues, (v.currentTime - cueAt.lag) / cueAt.scale) : { ...none };
+      const heardAt = v.currentTime - voiceLag;
+      // The first seconds after a start or a jump aren't written down yet: the source's line till then.
+      if (voiceOn && earsRef.current?.covers(heardAt)) {
+        now.text = earsRef.current.at(heardAt);
+        now.top = '';
       }
-      if (text !== last) {
-        last = text;
-        setCueText(text);
-      }
+      if (inPlace || signs === 'off') now.signs = '';
+      if (now.text !== last.text || now.top !== last.top || now.signs !== last.signs) setShown((last = now));
     };
     tick();
     return () => cancelAnimationFrame(raf);
-  }, [activeSub, subs, streamSubs, cueAt.lag, cueAt.scale]);
+  }, [activeSub, fileSub, voiceOn, voiceLag, subs, streamSubs, cueAt.lag, cueAt.scale, signs, inPlace]);
 
   const loadSubFile = async (f: File) => {
     try {
-      const vtt = toVtt(await f.text());
-      if (!/-->/.test(vtt)) throw new Error('no subtitle lines in it');
+      const vtt = await f.text();
+      const read = await readSubs(vtt);
+      if (!read.cues.length && !read.ass) throw new Error('no subtitle lines in it');
       const label = f.name.replace(/\.[^.]+$/, '');
       // A download keeps the file: it's there again next time (Remove in this menu takes it away).
       const own = task ? await addOwnSub(task.id, label, vtt).catch(() => null) : null;
-      const src = vttBlobUrl(vtt);
+      const src = `own:${own?.id ?? Date.now()}`;
       // The same file added again replaces the older copy.
       const rest = own ? subs.filter((s) => !(s.ownId && s.label === `${label} · Yours`)) : subs;
-      setSubs([...rest, { label: own ? `${label} · Yours` : label, src, ownId: own?.id }]);
+      setSubs([...rest, { label: own ? `${label} · Yours` : label, src, ownId: own?.id, ...read }]);
       subChosen.current = true;
       setActiveSub(rest.length);
       toast(own ? `Subtitles added to this download: ${f.name}` : `Loaded subtitles: ${f.name}`, 'success');
@@ -1177,7 +1301,6 @@ export function Player(props: PlayerProps) {
     const s = subs[i];
     if (!s?.ownId || !task) return;
     void removeOwnSub(task.id, s.ownId);
-    URL.revokeObjectURL(s.src);
     setSubs((prev) => prev.filter((_, k) => k !== i));
     setActiveSub((a) => (a === i ? -1 : a > i ? a - 1 : a));
     toast('Subtitles removed from this download.');
@@ -1246,10 +1369,10 @@ export function Player(props: PlayerProps) {
     if (props.kind !== 'online' || mediaId <= 0 || standbyNow()) return;
     const key = `${mediaId}:${epNumber}:${audio}`;
     const id = searchId.current;
-    const all = videoSources(null).first.filter((e) => e.id !== props.extId);
+    const all = videoSources(null).first.filter((e) => e.id !== srcId);
     if (!all.length) return;
-    const from = props.extId;
-    void fetchMedia(mediaId)
+    const from = srcId;
+    void savedMedia(mediaId)
       .then((media) => findBestSource(media, epNumber, audio, { skip: [from], only: all.slice(0, 4), alive: () => id === searchId.current }))
       .then(({ best }) => {
         if (best?.smooth && id === searchId.current) standby.current = { key, at: Date.now(), found: best };
@@ -1321,7 +1444,7 @@ export function Player(props: PlayerProps) {
         if (!started) firstT = t;
         else if (!noted && t - firstT > 5 && props.kind === 'online') {
           noted = true;
-          notePlayback(props.extId, true);
+          notePlayback(srcId, true);
         }
         started = true;
       }
@@ -2058,7 +2181,7 @@ export function Player(props: PlayerProps) {
           const cur = streams?.[streamIdx];
           if (cur && props.kind === 'online' && mediaId > 0 && mirrorSaved.current !== cur.url) {
             mirrorSaved.current = cur.url;
-            rememberMirror(mediaId, props.extId, cur);
+            rememberMirror(mediaId, srcId, cur);
           }
         }}
         onCanPlay={() => (setLoading(false), setError(''))}
@@ -2070,11 +2193,7 @@ export function Player(props: PlayerProps) {
           if (!v?.src || v.src.startsWith('blob:')) return; // hls.js reports its own errors
           failover('This video format could not be played.');
         }}
-      >
-        {subs.map((s, i) => (
-          <track key={s.src} kind="subtitles" src={s.src} label={s.label} srcLang={s.lang} />
-        ))}
-      </video>
+      />
 
       {loading && !error && !duration && cover && <div className="player-backdrop" />}
       {loading && !error && (
@@ -2261,7 +2380,22 @@ export function Player(props: PlayerProps) {
         </div>
       )}
 
-      {activeSub >= 0 && <SubLines text={cueText} lift={showControls || !playing} />}
+      {inPlace && <Signs key={fileSub} ass={inPlace} video={videoRef} fit={fit} clock={cueAt} />}
+      {activeSub >= 0 && shown.signs && <div className={cx('signs-small', showControls && 'lift')}>{shown.signs}</div>}
+      {activeSub >= 0 && <SubLines text={shown.top} top lift={showControls || !playing} />}
+      {activeSub >= 0 && <SubLines text={shown.text} lift={showControls || !playing} />}
+      {dubbed && dubSubs === undefined && duration > 0 && !loading && activeSub >= 0 && activeSub < allSubs.length - 1 && !isCaptions(allSubs[activeSub]) && (
+        <div className="voice-offer glass strong" role="dialog" aria-label="Subtitles for the dub">
+          <b>Subtitles that match the voices?</b>
+          <p>
+            These are usually translated from the Japanese, so the Dub says other words. Lumina can write down what is really said, on this device. Now and then it mishears a word. One download of {MODEL_MB} MB.
+          </p>
+          <div className="row-actions">
+            <button className="btn sm primary" onClick={matchVoices}>Match the voices</button>
+            <button className="btn sm glass" onClick={() => updateSettings({ dubSubs: 'source' })}>Keep these</button>
+          </div>
+        </div>
+      )}
       {gesture && (
         <div className="gesture-hud glass strong">
           {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}
@@ -2419,19 +2553,22 @@ export function Player(props: PlayerProps) {
             </button>
             {menu === 'subs' && (
               <div className="menu glass strong">
-                <button className={cx(activeSub === -1 && 'on')} onClick={() => ((subChosen.current = true), setActiveSub(-1), localStorage.setItem('lumina.subPick', 'off'), setMenu('none'))}>Off</button>
+                <button className={cx(activeSub === -1 && 'on')} onClick={() => ((subChosen.current = true), setActiveSub(-1), localStorage.setItem(pickKey(dubbed), 'off'), setMenu('none'))}>Off</button>
                 {allSubs.map((s, i) => (
                   <button
-                    key={s.src || `hls${s.hlsId}`}
+                    key={s.voice ? 'voice' : s.src || `hls${s.hlsId}`}
                     className={cx(activeSub === i && 'on')}
                     onClick={() => {
+                      setMenu('none');
+                      if (s.voice) return matchVoices();
                       subChosen.current = true;
                       setActiveSub(i);
-                      localStorage.setItem('lumina.subPick', JSON.stringify({ lang: s.lang ?? '', label: s.label }));
-                      setMenu('none');
+                      if (dubbed && dubSubs === undefined) updateSettings({ dubSubs: 'source' });
+                      localStorage.setItem(pickKey(dubbed), JSON.stringify({ lang: s.lang ?? '', label: s.label }));
                     }}
                   >
                     {s.label}
+                    {s.voice && model.state !== 'ready' && (model.state === 'loading' ? ` · ${Math.floor((model.got / 1e6 / MODEL_MB) * 100)}%` : ` · ${MODEL_MB} MB`)}
                     {s.ownId && (
                       <span
                         role="button"
@@ -2447,12 +2584,13 @@ export function Player(props: PlayerProps) {
                     )}
                   </button>
                 ))}
+                {dubbed && <div className="sub-note">{voiceOn ? 'Written down from the voices on this device. A word can be misheard.' : 'Subtitles from the source are often translated from the Japanese and differ from the Dub.'}</div>}
                 {!allSubs.length && <span className="muted small">No subtitle tracks</span>}
                 <button onClick={() => subFileRef.current?.click()}>{task ? 'Add a file to this download… (SRT / VTT / ASS)' : 'Load file… (SRT / VTT / ASS)'}</button>
                 <div className="menu-row">
                   <span>Delay</span>
                   <button onClick={() => nudgeDelay(-0.1)} title="Z">−</button>
-                  <b>{cueAt.lag.toFixed(1)}s</b>
+                  <b>{(voiceOn ? voiceLag : cueAt.lag).toFixed(1)}s</b>
                   <button onClick={() => nudgeDelay(0.1)} title="X">+</button>
                 </div>
                 {activeSub >= 0 && activeSub < subs.length && (
@@ -2472,7 +2610,7 @@ export function Player(props: PlayerProps) {
           {props.kind === 'online' && mediaId > 0 && (
             <div className="menu-wrap">
               <button className="btn sm glass player-source" onClick={() => setMenu(menu === 'source' ? 'none' : 'source')} title="Source">
-                {getState().installed[props.extId]?.name ?? 'Source'}
+                {getState().installed[srcId]?.name ?? 'Source'}
               </button>
               {menu === 'source' && (
                 <div className="menu glass strong">
@@ -2481,7 +2619,7 @@ export function Player(props: PlayerProps) {
                     Auto · best that plays
                   </button>
                   {[...videoSources(null).first, ...videoSources(null).rest].map((e) => (
-                    <button key={e.id} className={cx(e.id === props.extId && 'on')} onClick={() => void pickSource(e.id)}>
+                    <button key={e.id} className={cx(e.id === srcId && 'on')} onClick={() => void pickSource(e.id)}>
                       {e.name}
                     </button>
                   ))}

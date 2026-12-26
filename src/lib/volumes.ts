@@ -1,6 +1,7 @@
 // Manga volumes: which chapters each volume holds, and its cover in English or the original language.
 // The source's own volume numbers are used when it has them; otherwise MangaDex's volume list (matched by the
 // AniList link) fills them in. Everything is cached on the device for a week, so the Volumes view opens at once.
+import { myLang } from './lang';
 import { useEffect, useState } from 'react';
 import type { Media } from './anilist';
 import { mangadexId, queuedJson } from './mangaCovers';
@@ -110,7 +111,7 @@ export function volumeCover(d: VolumeData | null, vol: string, lang: 'english' |
   const set = d?.covers[String(Number(vol)) || vol];
   if (!d || !set) return null;
   const own = country === 'KR' ? 'ko' : country === 'CN' || country === 'TW' ? 'zh' : 'ja';
-  const order = lang === 'english' ? ['en', own] : [own, 'en'];
+  const order = lang === 'english' ? [myLang(), 'en', own] : [own, 'en'];
   const file = order.map((l) => set[l]).find(Boolean) ?? Object.values(set)[0];
   return file ? `https://uploads.mangadex.org/covers/${d.mdId}/${file}.256.jpg` : null;
 }

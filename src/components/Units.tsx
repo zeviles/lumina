@@ -1,3 +1,4 @@
+import { useMixVersion } from '../lib/mix';
 import { SourceImg } from './Cover';
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -71,6 +72,9 @@ export interface UnitTarget {
 }
 
 export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
+  // Filled in from other sources, or no longer: the list is read again.
+  const mixed = useMixVersion();
+  const installed = useAppState((s) => s.installed);
   const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
@@ -108,10 +112,13 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
     [episodes, meta],
   );
 
+  const listed = useRef('');
   useEffect(() => {
     let alive = true;
     // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
-    setEpisodes(sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
+    const same = `${t.extId}|${t.itemId}|${audio}`;
+    if (listed.current !== same) setEpisodes(sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
+    listed.current = same;
     setError('');
     sourceEpisodes(t.extId, t.itemId, audio)
       .then((eps) => alive && setEpisodes(sortByNumber(eps ?? [])))
@@ -119,7 +126,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
     return () => {
       alive = false;
     };
-  }, [t.extId, t.itemId, audio, reload]);
+  }, [t.extId, t.itemId, audio, reload, mixed]);
 
   // Video links are fetched ahead of time: the next episode once the list is here, others when you point at
   // them. Opening one then starts with the links already in hand.
@@ -248,6 +255,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
                       {a.toUpperCase()}
                     </span>
                   ))}
+                  {ep.via && <span className="tag" title="Filled in from another source">{installed[ep.via]?.name ?? ep.via}</span>}
                   {ep.filler && <span className="tag">Filler</span>}
                   {watched && (
                     <span className="tag ok">
@@ -280,6 +288,8 @@ const SORTS: { id: ChSort; label: string }[] = [
   { id: 'unread', label: 'Unread first' },
 ];
 export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
+  const mixed = useMixVersion();
+  const installed = useAppState((s) => s.installed);
   const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const readPos = useAppState((s) => s.readPos);
   const [chapters, setChapters] = useState<ExtChapter[] | null>(() => sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
@@ -305,9 +315,11 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     if (el && volsRef.current) volsRef.current.scrollLeft = el.offsetLeft - volsRef.current.clientWidth / 2 + el.clientWidth / 2;
   }, [view, vols, chapters, openVol]);
 
+  const listed = useRef('');
   useEffect(() => {
     let alive = true;
-    setChapters(sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
+    if (listed.current !== `${t.extId}|${t.itemId}`) setChapters(sortByNumber(peekSaved<ExtChapter[]>(cacheKeys.chapters(t.extId, t.itemId))));
+    listed.current = `${t.extId}|${t.itemId}`;
     setError('');
     sourceChapters(t.extId, t.itemId)
       .then((ch) => alive && setChapters(sortByNumber(ch ?? [])))
@@ -315,7 +327,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     return () => {
       alive = false;
     };
-  }, [t.extId, t.itemId, reload]);
+  }, [t.extId, t.itemId, reload, mixed]);
 
   const read = (index: number) => {
     if (!chapters) return;
@@ -412,7 +424,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     const pos = readPos[`${t.mediaId}:c${ch.number}`];
     const started = pos && !read && pos.page > 0;
     const group = groupCount > 1 ? realGroup(ch.group) : '';
-    const sub = [named(ch) ? ch.title : null, group, started ? `Page ${pos.page + 1} of ${pos.total}` : null].filter(Boolean).join(' · ');
+    const sub = [named(ch) ? ch.title : null, ch.via ? `From ${installed[ch.via]?.name ?? ch.via}` : null, group, started ? `Page ${pos.page + 1} of ${pos.total}` : null].filter(Boolean).join(' · ');
     return (
       <div key={ch.id} className={cx('ch', read && 'watched', i === nextIdx && 'next')} onClick={() => read_(i)} title={ch.title || `Chapter ${ch.number}`}>
         <div className="ch-body">

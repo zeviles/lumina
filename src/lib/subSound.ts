@@ -2,6 +2,8 @@
 // picture), or, for a plain video file, from the sound as it plays.
 import Hls from 'hls.js';
 import type { SubSync } from './subSync';
+import type { Ears } from '../voice/listen';
+import { RATE as SPEECH_RATE } from '../voice/ear';
 
 const RATE = 8000;
 
@@ -24,8 +26,11 @@ const hasBox = (d: Uint8Array, name: string) => {
   return false;
 };
 
-/** `wanted`: true (there are subtitles to line up), false (there aren't), null (not known yet: the sound is kept). */
-export function listenToHls(hls: Hls, sync: SubSync, wanted: () => boolean | null): () => void {
+/**
+ * `wanted`: true (there are subtitles to line up), false (there aren't), null (not known yet: the sound is kept).
+ * `ears` ("Spoken words", for a dub) gets every piece as well, still packed.
+ */
+export function listenToHls(hls: Hls, sync: SubSync, wanted: () => boolean | null, ears: Ears | null): () => void {
   let alive = true;
   let init: Uint8Array | null = null;
   let parts: { frag: unknown; type: string; data: Uint8Array }[] = [];
@@ -59,7 +64,7 @@ export function listenToHls(hls: Hls, sync: SubSync, wanted: () => boolean | nul
   };
 
   hls.on(Hls.Events.BUFFER_APPENDING, (_e, d) => {
-    if (!alive || (d.type !== 'audio' && d.type !== 'audiovideo') || failures >= 4 || wanted() === false) return;
+    if (!alive || (d.type !== 'audio' && d.type !== 'audiovideo') || (!ears && (failures >= 4 || wanted() === false))) return;
     const data = d.data.slice();
     if (hasBox(data, 'moov')) init = data;
     else parts.push({ frag: d.frag, type: d.type, data });
@@ -69,8 +74,11 @@ export function listenToHls(hls: Hls, sync: SubSync, wanted: () => boolean | nul
     const mine = parts.filter((p) => p.frag === d.frag);
     if (mine.length) {
       parts = parts.filter((p) => p.frag !== d.frag);
-      const es = d.frag.elementaryStreams as Record<string, { startPTS: number } | null>;
-      const start = es[mine[0].type]?.startPTS ?? d.frag.start;
+      const es = d.frag.elementaryStreams as Record<string, { startPTS: number; endPTS: number } | null>;
+      const own = es[mine[0].type];
+      const start = own?.startPTS ?? d.frag.start;
+      ears?.addPacked(start, own ? own.endPTS - own.startPTS : d.frag.duration, init, mine.map((p) => p.data));
+      if (failures >= 4 || wanted() === false) return;
       ready.push({ start, init, data: mine.map((p) => p.data) });
       // Subtitles that take long to load: the latest few minutes are enough.
       if (ready.length > 40) ready.shift();
@@ -129,6 +137,90 @@ export function listenToVideo(v: HTMLVideoElement, sync: SubSync, wanted: () => 
     clearInterval(wait);
     stop();
   };
+}
+
+/** How far ahead of the picture the silent copy below gets, in seconds. */
+const LEAD = 30;
+/** It plays this much faster. Taken up at as many more samples a second, that is the original sound again. */
+const FAST = 2;
+/**
+ * "Spoken words" for a plain video file: its sound can't be taken out of the file, so a silent copy that nobody sees
+ * plays a little ahead, and that one is listened to.
+ */
+export function listenAhead(v: HTMLVideoElement, ears: Ears, on: () => boolean): () => void {
+  let copy: HTMLVideoElement | null = null;
+  let ctx: AudioContext | null = null;
+  let tap: ScriptProcessorNode | null = null;
+  let from: MediaStreamAudioSourceNode | null = null;
+  const drop = () => {
+    if (tap) tap.onaudioprocess = null;
+    from?.disconnect();
+    from = tap = null;
+    void ctx?.close().catch(() => {});
+    ctx = null;
+    copy?.removeAttribute('src');
+    copy?.load();
+    copy = null;
+  };
+  const begin = () => {
+    const c = (copy = document.createElement('video'));
+    c.crossOrigin = v.crossOrigin;
+    c.preload = 'auto';
+    c.volume = 0;
+    c.muted = true;
+    c.preservesPitch = false;
+    c.playbackRate = c.defaultPlaybackRate = FAST;
+    c.src = v.currentSrc || v.src;
+    c.currentTime = v.currentTime;
+    c.onplaying = () => {
+      const capture = (c as unknown as { captureStream?: () => MediaStream }).captureStream;
+      if (tap || !capture || copy !== c) return;
+      try {
+        const stream = capture.call(c);
+        stream.getVideoTracks().forEach((t) => t.stop());
+        if (!stream.getAudioTracks().length) return;
+        ctx = new AudioContext({ sampleRate: SPEECH_RATE * FAST });
+        from = ctx.createMediaStreamSource(stream);
+        tap = ctx.createScriptProcessor(4096, 2, 1);
+        tap.onaudioprocess = (e) => {
+          if (c.paused || c.seeking || c.readyState < 3) return;
+          const now = mono(e.inputBuffer);
+          ears.addSound(now, c.currentTime - now.length / SPEECH_RATE);
+        };
+        from.connect(tap);
+        tap.connect(ctx.destination);
+      } catch {
+        drop();
+      }
+    };
+  };
+  const step = setInterval(() => {
+    if (!on() || !(v.currentSrc || v.src) || v.readyState < 2) {
+      if (copy && !on()) drop();
+      return;
+    }
+    // The picture comes first: a second reader of the file waits until there is some in hand.
+    if (!copy && !inHand(v)) return;
+    if (!copy) begin();
+    const c = copy!;
+    const lead = c.currentTime - v.currentTime;
+    // Somewhere else in the video now, or overtaken by the picture.
+    if (!c.seeking && (lead < -0.5 || lead > LEAD * 2)) c.currentTime = v.currentTime;
+    else if (lead > LEAD) c.pause();
+    else if (c.paused && !c.ended && lead < LEAD - 8) void c.play().catch(() => {});
+  }, 500);
+  return () => {
+    clearInterval(step);
+    drop();
+  };
+}
+
+/** Ten seconds loaded ahead, or everything there is. */
+function inHand(v: HTMLVideoElement): boolean {
+  for (let i = 0; i < v.buffered.length; i++) {
+    if (v.buffered.start(i) <= v.currentTime + 0.1 && v.buffered.end(i) >= Math.min(v.currentTime + 10, v.duration - 0.5)) return true;
+  }
+  return false;
 }
 
 /** How long the clock in a video stream runs before it starts over: 33 bits at 90 kHz. */

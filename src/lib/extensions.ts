@@ -20,6 +20,10 @@ import { knownAbout, learnAbout } from './otherNames';
 import { fitOf, fitsWithoutYear, namesOf, searchRounds, titleScore } from './titleMatch';
 import { isPlaylist, readSubPlaylist } from './subPlaylist';
 import { detectLang } from './subtitles';
+import { fitsLang } from './lang';
+import { join, mixOf, unmix } from './mix';
+import { idbGet, idbSet } from './idb';
+import { readSubs, type SubFile } from './subCues';
 import { isDubTitle as isDub, labelStreams, matchesAudio, qualityNum } from './audio';
 
 // ───────────── Error log (per extension, newest first) ─────────────
@@ -153,6 +157,10 @@ window.addEventListener('online', () => {
 
 // ───────────── Calls ─────────────
 export async function callExt<T>(id: string, method: string, args: unknown[], audio?: Audio): Promise<T> {
+  if (method === 'getStreams' || method === 'getPages') {
+    const [ext, unit] = unmix(id, args[0] as string);
+    [id, args] = [ext, [unit, ...args.slice(1)]];
+  }
   const tracked = !method.startsWith('__');
   try {
     const r = await window.lumina.ext.call(id, method, args, { audio: audio ?? getState().settings.audio });
@@ -207,6 +215,7 @@ export function clearSourceDown(id: string, error?: string) {
   allowChecks(error);
   downUntil.delete(id);
   strikes.delete(id);
+  bypass.add(id);
   for (const k of [...searchCache.keys()]) if (k.startsWith(id + '\u0000')) searchCache.delete(k);
   dropShared(id);
   for (const k of [...searchPageCache.keys()]) if (k.startsWith(id + '\u0000')) searchPageCache.delete(k);
@@ -220,6 +229,30 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
   const key = `${id}\u0000${query.trim().toLowerCase()}`;
   const hit = plain ? searchPageCache.get(key) : undefined;
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
+  if (plain && !hit && !bypass.has(id)) {
+    const p = fromBefore(id, key).then((old) => {
+      if (!old) return askPage(id, query, page, filters, key);
+      // Known from an earlier search: shown at once, and asked again behind it when it's older.
+      if (Date.now() - old.at > 30 * 60_000) setTimeout(() => void askPage(id, query, page, filters, key).catch(() => {}), 1500);
+      return { items: old.items, hasNextPage: old.more };
+    });
+    searchPageCache.set(key, { at: Date.now(), p });
+    p.catch(() => searchPageCache.get(key)?.p === p && searchPageCache.delete(key));
+    void p.then((r) => !r.items.length && setTimeout(() => searchPageCache.get(key)?.p === p && searchPageCache.delete(key), EMPTY_KEEP_MS), () => {});
+    return p;
+  }
+  return askPage(id, query, page, filters, plain ? key : '');
+}
+// Plain searches that found something are kept on the device for some days: finding a title again takes no waiting.
+const BEFORE_MS = 4 * 24 * 3600_000;
+/** Retry was pressed for these: really ask the site. */
+const bypass = new Set<string>();
+const beforeKey = (id: string, key: string) => `srch:1:${getState().installed[id]?.version ?? ''}:${key}`;
+async function fromBefore(id: string, key: string) {
+  const v = await idbGet<{ at: number; items: ExtSearchItem[]; more: boolean }>(beforeKey(id, key));
+  return v?.items?.length && Date.now() - v.at < BEFORE_MS ? v : null;
+}
+function askPage(id: string, query: string, page: number, filters: Record<string, unknown>, key: string): Promise<ExtPage> {
   const down = sourceDown(id);
   if (down) return Promise.reject(new Error(`Skipped: this site was down a moment ago (${down}). Retry to check again.`));
   const asked = Date.now();
@@ -227,15 +260,19 @@ export function searchSourcePage(id: string, query: string, page = 1, filters: R
     .then(toPage)
     .then((r) => {
       strikes.delete(id);
+      if (key && r.items.length) {
+        bypass.delete(id);
+        void idbSet(beforeKey(id, key), { at: Date.now(), items: r.items.slice(0, 60), more: r.hasNextPage });
+      }
       return r;
     })
     .catch((e: Error) => {
       if (navigator.onLine && DOWN_ERROR.test(e.message)) strike(id, e.message, asked);
       throw e;
     });
-  if (plain) {
+  if (key && (!searchPageCache.has(key) || bypass.has(id))) {
     searchPageCache.set(key, { at: Date.now(), p });
-    p.catch(() => searchPageCache.delete(key));
+    p.catch(() => searchPageCache.get(key)?.p === p && searchPageCache.delete(key));
     // Nothing found isn't kept long: a busy site sometimes answers empty, and that said "not there" for 10 minutes.
     void p.then((r) => !r.items.length && setTimeout(() => searchPageCache.get(key)?.p === p && searchPageCache.delete(key), EMPTY_KEEP_MS), () => {});
   }
@@ -414,15 +451,38 @@ export const sourceDetails = (id: string, itemId: string) => {
   itemId = baseItemId(itemId);
   return shared(cacheKeys.details(id, itemId), 30 * MIN, () => callExt<ExtDetails>(id, 'getDetails', [itemId]), true);
 };
-export const sourceEpisodes = (id: string, itemId: string, audio?: Audio): Promise<ExtEpisode[]> => {
+/** The episodes of this entry alone. For lists people see, sourceEpisodes adds what other sources fill in. */
+export const ownEpisodes = (id: string, itemId: string, audio?: Audio): Promise<ExtEpisode[]> => {
   const a = audio ?? getState().settings.audio;
   return units(itemId, (plain) => shared(cacheKeys.episodes(id, plain, a), 5 * MIN, () => callExt<ExtEpisode[]>(id, 'getEpisodes', [plain], a), true));
 };
-export const sourceChapters = (id: string, itemId: string): Promise<ExtChapter[]> =>
+export const ownChapters = (id: string, itemId: string): Promise<ExtChapter[]> =>
   units(itemId, (plain) => shared(cacheKeys.chapters(id, plain), 5 * MIN, () => callExt<ExtChapter[]>(id, 'getChapters', [plain]), true));
+/** A source that fills in gets this long, so a slow one doesn't hold up the list. */
+const FILL_MS = 12_000;
+async function filled<T extends { id: string; number: number; audio?: Audio[]; via?: string }>(kind: 'anime' | 'manga', id: string, itemId: string, audio: Audio | undefined, load: (id: string, itemId: string) => Promise<T[]>): Promise<T[]> {
+  const s = getState();
+  const mix = mixOf(kind, id, itemId, audio);
+  const from = (mix?.from ?? []).filter((x) => s.installed[x.extId] && !isExtOff(s, x.extId) && !s.manualSource[mix!.mediaId]);
+  if (!from.length) return load(id, itemId);
+  const [own, ...others] = await Promise.all([
+    load(id, itemId).then((list) => ({ list: list ?? [], error: null as unknown }), (error) => ({ list: [] as T[], error })),
+    ...from.map(async (x) => ({ extId: x.extId, list: await withTimeout(load(x.extId, x.itemId), FILL_MS, 'The list').catch(() => [] as T[]) })),
+  ]);
+  const list = join(own.list, others, mix!.total, kind, audio);
+  // The source itself is down, but the others have episodes: better those than an error.
+  if (!list.length && own.error) throw own.error;
+  return list;
+}
+export const sourceEpisodes = (id: string, itemId: string, audio?: Audio): Promise<ExtEpisode[]> => {
+  const a = audio ?? getState().settings.audio;
+  return filled('anime', id, itemId, a, (e, i) => ownEpisodes(e, i, a));
+};
+export const sourceChapters = (id: string, itemId: string): Promise<ExtChapter[]> => filled('manga', id, itemId, undefined, ownChapters);
 // Page lists are cached so the next chapter can be fetched while you read the current one.
 const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
 export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
+  [id, chapterId] = unmix(id, chapterId);
   const key = `${id}\u0000${chapterId}`;
   const hit = pageCache.get(key);
   if (hit && Date.now() - hit.at < 15 * 60_000) return hit.p;
@@ -434,7 +494,7 @@ export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage
 }
 
 /** A chapter's page links stopped working: ask for new ones next time. */
-export const forgetPages = (id: string, chapterId: string) => void pageCache.delete(`${id}\u0000${chapterId}`);
+export const forgetPages = (id: string, chapterId: string) => void pageCache.delete(unmix(id, chapterId).join('\u0000'));
 
 /** Which optional methods an installed extension implements (cached). */
 const methodCache = new Map<string, Promise<string[]>>();
@@ -508,6 +568,7 @@ function keepStreams(key: string, list: ExtStream[]) {
 }
 /** A kept list stopped working (links expired): forget it here and on this device, so the next ask is fresh. */
 export function forgetStreams(id: string, episodeId: string) {
+  [id, episodeId] = unmix(id, episodeId);
   const all = readKept();
   for (const a of ['sub', 'dub']) {
     const key = `${id}\u0000${episodeId}\u0000${a}`;
@@ -572,6 +633,7 @@ function askStreams(id: string, episodeId: string, a: Audio, key: string): Promi
 /** A list that has the audio asked for, or that doesn't label audio at all. */
 const hasWanted = (list: ExtStream[], a: Audio) => list.length > 0 && (list.some((x) => matchesAudio(x, a)) || list.every((x) => !x.audio));
 export function sourceStreams(id: string, episodeId: string, audio?: Audio): Promise<ExtStream[]> {
+  [id, episodeId] = unmix(id, episodeId);
   const a = audio ?? getState().settings.audio;
   const key = `${id}\u0000${episodeId}\u0000${a}`;
   const hit = streamCache.get(key);
@@ -857,7 +919,7 @@ export interface Ranked {
  * Orders an episode's streams by how well they'll really play. The best few are measured at once; the top quality
  * wins as long as its server keeps up, and a slow server goes behind a lower quality that plays without stopping.
  */
-export async function rankStreams(sorted: ExtStream[], budgetMs = 6000): Promise<Ranked> {
+export async function rankStreams(sorted: ExtStream[], budgetMs = slowLine() ? 12_000 : 6000): Promise<Ranked> {
   const q = (s: ExtStream, m?: Measured | null) => qualityNum(s.quality) || m?.height || 0;
   const got = new Map<ExtStream, Measured | null>();
   const GROUP = 4;
@@ -988,12 +1050,12 @@ export function findMapping(
 
 /**
  * How well a manga source fits the language switch (lower is better).
- * English: English sources, then multi-language ones. Original: sources in the title's own language first.
+ * Your language: its sources, then multi-language ones, then English. Original: sources in the title's own language first.
  */
 export function langRank(e: Pick<ExtMeta, 'lang'>, mode: 'original' | 'english', country?: string | null): number {
   const l = (e.lang || '').toLowerCase();
   const multi = l === 'all' || l === 'multi' || l === '';
-  if (mode === 'english') return l === 'en' ? 0 : multi ? 1 : 2;
+  if (mode === 'english') return fitsLang(l);
   const own = country === 'KR' ? ['ko'] : country === 'CN' || country === 'TW' ? ['zh', 'zh-hans', 'zh-hant', 'zh-tw', 'zh-cn'] : ['ja'];
   return own.includes(l) ? 0 : multi ? 1 : l === 'en' ? 3 : 2;
 }
@@ -1131,68 +1193,8 @@ export function compareVersions(a: string, b: string) {
 }
 
 // ───────────── Subtitles ─────────────
-const ts = (t: string) => {
-  // ASS "h:mm:ss.cc" → "hh:mm:ss.mmm"
-  const m = /(\d+):(\d\d):(\d\d)[.,](\d+)/.exec(t.trim());
-  if (!m) return '00:00:00.000';
-  const ms = m[4].padEnd(3, '0').slice(0, 3);
-  return `${m[1].padStart(2, '0')}:${m[2]}:${m[3]}.${ms}`;
-};
-
-/** One timestamp as WebVTT wants it, "hh:mm:ss.mmm" ("0:01:02,5" and "01:02.50" too); unchanged if it isn't one. */
-function cueTime(t: string): string {
-  const m = /^(?:(\d+):)?(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?$/.exec(t.trim());
-  if (!m) return t;
-  const [, h = '0', mm, ss, frac = '0'] = m;
-  return `${h.padStart(2, '0')}:${mm.padStart(2, '0')}:${ss.padStart(2, '0')}.${frac.padEnd(3, '0')}`;
-}
-/**
- * Every "start --> end" line in exact WebVTT form. The browser drops a cue whose time is written any other way
- * (a comma, one digit, no hours with a short fraction): lines went missing or showed at the wrong moment.
- */
-export function fixCueTimes(vtt: string): string {
-  return vtt
-    .split('\n')
-    .map((line) => (line.includes('-->') ? line.replace(/^\s*(\S+)\s*-->\s*(\S+)(.*)$/, (_m, a: string, b: string, rest: string) => `${cueTime(a)} --> ${cueTime(b)}${rest}`) : line))
-    .join('\n');
-}
-
-/** Converts SRT / ASS / SSA / VTT text to WebVTT. ASS styling is dropped (text only). */
-export function toVtt(text: string): string {
-  text = text.replace(/^\uFEFF/, '').replace(/\r/g, '');
-  if (text.trimStart().startsWith('WEBVTT')) return fixCueTimes(text);
-  if (/^\[Script Info\]/im.test(text) || /^Dialogue:/m.test(text)) {
-    const format = /^Format:\s*(.*)$/m.exec(text.slice(text.search(/\[Events\]/i)))?.[1]?.split(',').map((s) => s.trim().toLowerCase()) ?? [
-      'layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text',
-    ];
-    const iS = format.indexOf('start');
-    const iE = format.indexOf('end');
-    const iT = format.indexOf('text');
-    const cues: string[] = [];
-    for (const line of text.split('\n')) {
-      if (!line.startsWith('Dialogue:')) continue;
-      const parts = line.slice(9).split(',');
-      const rawBody = parts.slice(iT).join(',');
-      // Vector drawings (\p1…): shapes for on-screen signs, not words.
-      if (/\{[^}]*\\p[1-9]/.test(rawBody)) continue;
-      const body = rawBody.replace(/\{[^}]*\}/g, '').replace(/\\N/gi, '\n').replace(/\\h/g, ' ').replace(/\n\s*\n/g, '\n').trim(); // an empty line would end the cue
-      if (body) cues.push(`${ts(parts[iS])} --> ${ts(parts[iE])}\n${body}`);
-    }
-    return 'WEBVTT\n\n' + cues.join('\n\n') + '\n';
-  }
-  return 'WEBVTT\n\n' + fixCueTimes(text);
-}
-
-export function vttBlobUrl(text: string) {
-  return URL.createObjectURL(new Blob([toVtt(text)], { type: 'text/vtt' }));
-}
-
-export async function loadSubtitle(url: string, headers?: Record<string, string>): Promise<string> {
-  return (await loadSubtitleTrack(url, headers)).src;
-}
-
-/** A subtitle file as a WebVTT blob URL, with the language its text is in (when that's clear). */
-export async function loadSubtitleTrack(url: string, headers?: Record<string, string>): Promise<{ src: string; detected?: string }> {
+/** A subtitle file, with the language its text is in (when that's clear). */
+export async function loadSubtitleTrack(url: string, headers?: Record<string, string>): Promise<SubFile & { detected?: string }> {
   const read = async (u: string): Promise<string> => {
     let status = 0;
     for (let i = 0; i < 3; i++) {
@@ -1211,7 +1213,7 @@ export async function loadSubtitleTrack(url: string, headers?: Record<string, st
   };
   let text = await read(url);
   if (isPlaylist(text)) text = await readSubPlaylist(text, url, read);
-  const vtt = toVtt(text);
-  if (!/-->/.test(vtt)) throw new Error('not a subtitle file');
-  return { src: URL.createObjectURL(new Blob([vtt], { type: 'text/vtt' })), detected: detectLang(vtt) };
+  const file = await readSubs(text);
+  if (!file.cues.length && !file.ass) throw new Error('not a subtitle file');
+  return { ...file, detected: detectLang(file.cues.filter((c) => !c.sign).map((c) => c.text).join('\n')) };
 }

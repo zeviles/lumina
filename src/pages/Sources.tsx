@@ -1,4 +1,6 @@
 // Mihon-style source browsing: pick a source, browse its Popular / Latest / Search, open a title.
+import { fitsLang } from '../lib/lang';
+import { slowLine } from '../lib/images';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
 import {
@@ -357,8 +359,8 @@ function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] })
   useEffect(() => {
     if (!submitted) return;
     setResults({});
-    // A few sources at a time: on a slow connection, all at once made every one of them slow.
-    void inParallel(list, 4, run);
+    // On a slow connection a few at a time: all at once made every one of them slow.
+    void inParallel([...list].sort((a, b) => fitsLang(a.lang) - fitsLang(b.lang)), slowLine() ? 4 : 12, run);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [submitted, ids]);
   return (

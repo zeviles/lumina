@@ -7,10 +7,13 @@ import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
 import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourceEpisodes, sourcePages, sourceStreams } from './extensions';
 import { qualityNum, splitAudio } from './audio';
-import { getState } from '../state';
-import { fetchMedia } from './anilist';
-import { findBestSource, isManualSource } from './autoSource';
-import { findOnInstalled } from './sourceFinder';
+import { getState, setState } from '../state';
+import { toast } from './toast';
+import { savedMedia } from './anilist';
+import { findBestSource, isManualSource, tryOn, type FoundSource } from './autoSource';
+import { chapterElsewhere } from './coverage';
+import { unmix } from './mix';
+import { dropTrial, findInRepos, keepTrial } from './sourceFinder';
 import { usableExtensions } from './extensions';
 
 let tasks: DownloadTask[] = [];
@@ -182,6 +185,27 @@ const findTask = (id: string) => tasks.find((t) => t.id === id);
 /** True while a failed download is going to be tried again by itself. */
 export const willRetry = (t: DownloadTask) => t.status === 'error' && !!healing.get(t.id)?.timer && navigator.onLine !== false;
 
+/** This episode from another source, in Auto: your sources first, then an extension from your repositories, which is added. */
+async function episodeElsewhere(mediaId: number, number: number, audio: Audio, skip: string, alive: () => boolean = () => true): Promise<FoundSource | null> {
+  if (mediaId <= 0 || isManualSource(mediaId)) return null;
+  const media = await savedMedia(mediaId);
+  const { best } = await findBestSource(media, number, audio, { skip: [skip] });
+  if (best || !alive()) return best;
+  let found: FoundSource | null = null;
+  const repo = await findInRepos(media, 'anime', alive, 12, async (ext) => {
+    const f = await tryOn(media, ext, number, audio);
+    if (f) found ??= f;
+    return !!f;
+  });
+  if (!repo) return null;
+  const got = found as FoundSource | null;
+  if (got?.extId !== repo.meta.id) return void dropTrial(repo.meta.id), null;
+  keepTrial(repo.meta.id);
+  setState('installed', { ...getState().installed, [repo.meta.id]: repo.installed });
+  toast(`${repo.installed.name} was added: it has this episode.`, 'success');
+  return got;
+}
+
 /** The same episode (same audio) or chapter from another of your sources. Not for titles where you chose the source. */
 async function fromElsewhere(t: DownloadTask): Promise<boolean> {
   if (t.mediaId <= 0 || !t.source) return false;
@@ -190,17 +214,13 @@ async function fromElsewhere(t: DownloadTask): Promise<boolean> {
   if (kindOf(t) === 'anime') {
     if (isManualSource(t.mediaId)) return false;
     const audio = t.audio ?? getState().settings.audio;
-    const { best } = await findBestSource(await fetchMedia(t.mediaId), t.episode, audio, { skip: [from] });
+    const best = await episodeElsewhere(t.mediaId, t.episode, audio, from, () => findTask(t.id)?.status === 'error');
     if (!best || findTask(t.id)?.status !== 'error') return false;
-    return (await downloadEpisode({ ...base, extId: best.extId, itemId: best.itemId }, { ...best.episodes[best.index], number: t.episode }, audio, t.maxHeight ?? 0)) === 'retried';
+    return (await downloadEpisode({ ...base, extId: best.extId, itemId: best.itemId }, { ...best.episodes[best.index], number: t.episode }, audio, t.maxHeight ?? 0, { here: true })) === 'retried';
   }
-  const s = getState();
-  const lang = s.installed[from]?.lang;
-  const others = usableExtensions(s.installed, s.settings.showAdult, 'manga').filter((e) => e.id !== from && e.lang === lang);
-  const hit = others.length ? await findOnInstalled(await fetchMedia(t.mediaId), others, from) : null;
-  const ch = hit && (await sourceChapters(hit.ext.id, hit.hit.id)).find((c) => c.number === t.episode);
-  if (!hit || !ch || findTask(t.id)?.status !== 'error') return false;
-  return (await downloadChapter({ ...base, extId: hit.ext.id, itemId: hit.hit.id }, ch)) === 'retried';
+  const hit = await chapterElsewhere(t.mediaId, t.episode, unmix(from, t.source.unitId)[0], () => findTask(t.id)?.status === 'error');
+  if (!hit || findTask(t.id)?.status !== 'error') return false;
+  return (await downloadChapter({ ...base, extId: hit.ext.id, itemId: hit.itemId }, hit.chapter, { here: true })) === 'retried';
 }
 
 /** Why a download stopped, in words that say what can be done. */
@@ -229,6 +249,8 @@ async function send(req: DownloadRequest, prev?: DownloadTask): Promise<StartRes
 /** Options for starting a download. `auto`: started by Lumina (queue, next episodes), not by you. */
 export interface StartOpts {
   auto?: boolean;
+  /** From this source or not at all (it is the replacement already). */
+  here?: boolean;
 }
 /** A download Lumina may not start on its own: one you paused, while "continue by themselves" is off. */
 const leaveAlone = (prev: DownloadTask | undefined, opts?: StartOpts) => !!opts?.auto && isPaused(prev) && !autoResume();
@@ -238,8 +260,16 @@ export async function downloadChapter(t: DownloadTarget, ch: ExtChapter, opts?: 
   const prev = findDownload(t.mediaId, 'manga', ch.number);
   if (prev && !isFailed(prev)) return 'skipped';
   if (leaveAlone(prev, opts)) return 'skipped';
-  const pages = await sourcePages(t.extId, ch.id);
-  if (!pages?.length) throw new Error('No pages found');
+  const pages = await sourcePages(t.extId, ch.id).catch((e) => {
+    if (opts?.here) throw e;
+    return null;
+  });
+  if (!pages?.length) {
+    // The source doesn't work any more: another one that has this chapter.
+    const other = opts?.here ? null : await chapterElsewhere(t.mediaId, ch.number, unmix(t.extId, ch.id)[0]).catch(() => null);
+    if (!other) throw new Error('No pages found');
+    return downloadChapter({ ...t, extId: other.ext.id, itemId: other.itemId }, other.chapter, { ...opts, here: true });
+  }
   return send(
     {
       mediaId: t.mediaId,
@@ -329,8 +359,13 @@ export async function downloadEpisode(
   const prev = findDownload(t.mediaId, 'anime', ep.number);
   if (prev && !isFailed(prev)) return 'skipped';
   if (leaveAlone(prev, opts)) return 'skipped';
-  const all = (await sourceStreams(t.extId, ep.id, audio)) ?? [];
-  if (!all.length) throw new Error('No streams found');
+  let why: unknown;
+  const all = (await sourceStreams(t.extId, ep.id, audio).catch((e) => ((why = e), null))) ?? [];
+  if (!all.length) {
+    const other = opts?.here ? null : await episodeElsewhere(t.mediaId, ep.number, audio, unmix(t.extId, ep.id)[0]).catch(() => null);
+    if (!other) throw why ?? new Error('No streams found');
+    return downloadEpisode({ ...t, extId: other.extId, itemId: other.itemId }, { ...other.episodes[other.index], number: ep.number }, audio, maxHeight, { ...opts, here: true });
+  }
   const link = findMapping(getState().mappings, t.mediaId, t.extId, audio);
   const { ok, unknown } = splitAudio(all, audio, [link?.itemId === t.itemId ? link?.title : '', ep.title], ep.audio);
   // Never the other audio without you knowing.

@@ -3,12 +3,13 @@
 // its turn comes, a few ahead of the download itself.
 import type { Audio } from '../types';
 import { getState, setState, subscribeState, type MediaKind, type SeriesJob } from '../state';
-import { fetchMedia } from './anilist';
+import { savedMedia } from './anilist';
 import { findBestSource, isManualSource, linkSource } from './autoSource';
 import { downloadChapter, downloadEpisode, downloadsLoaded, findDownload, getDownloadTasks, isActive, isFailed, isPaused, onDownloadsChanged, onUnmeteredNetwork } from './downloads';
 import { findMapping, langRank, mappingKey, sourceChapters, sourceEpisodes, usableExtensions } from './extensions';
 import { checkLinks } from './savedLinks';
 import { findOnInstalled } from './sourceFinder';
+import { completeSeries } from './coverage';
 import { formatBytes } from './util';
 import { toast } from './toast';
 
@@ -78,18 +79,20 @@ async function findSource(j: SeriesJob): Promise<Pick<SeriesJob, 'extId' | 'item
   if (!j.extId) await limit(checkLinks(j.mediaId), 6000, '').catch(() => false);
   const known = j.extId && j.itemId ? { extId: j.extId, itemId: j.itemId } : knownSource(j.mediaId, j.kind, j.audio);
   if (known) {
+    if (!j.extId) await completeSeries(await savedMedia(j.mediaId), j.kind, j.audio ?? getState().settings.audio, known).catch(() => {});
     const list = await listOf(known.extId, known.itemId).catch(() => []);
     if (list?.length) return { ...known, units: slim(list) };
     if (j.extId) throw new Error("The source doesn't answer right now");
   }
-  const media = await fetchMedia(j.mediaId);
+  const media = await savedMedia(j.mediaId);
   const s = getState();
   if (j.kind === 'anime') {
     const audio = j.audio ?? s.settings.audio;
     const { best } = await findBestSource(media, 1, audio);
     if (!best) throw new Error(`No installed source has ${audio === 'dub' ? 'a Dub' : 'this'}`);
     linkSource(j.mediaId, best, audio, !isManualSource(j.mediaId));
-    return { extId: best.extId, itemId: best.itemId, units: slim(best.episodes) };
+    await completeSeries(media, 'anime', audio, best);
+    return { extId: best.extId, itemId: best.itemId, units: slim(await listOf(best.extId, best.itemId).catch(() => best.episodes)) };
   }
   // Manga: sources in the language you read first.
   const rank = (e: { lang: string }) => langRank(e, s.settings.mangaLang, media.countryOfOrigin);
@@ -98,6 +101,7 @@ async function findSource(j: SeriesJob): Promise<Pick<SeriesJob, 'extId' | 'item
     const hit = await findOnInstalled(media, sources.filter((e) => rank(e) === r), '');
     if (!hit) continue;
     setState('mappings', { ...getState().mappings, [mappingKey(j.mediaId, hit.ext.id, undefined, 'manga')]: { extId: hit.ext.id, itemId: hit.hit.id, title: hit.hit.title } });
+    await completeSeries(media, 'manga', 'sub', { extId: hit.ext.id, itemId: hit.hit.id });
     return { extId: hit.ext.id, itemId: hit.hit.id, units: slim(await sourceChapters(hit.ext.id, hit.hit.id)) };
   }
   throw new Error('No installed source has this');

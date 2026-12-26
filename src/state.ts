@@ -63,7 +63,10 @@ export interface DlSchedule {
 export interface Settings {
   showAdult: boolean;
   audio: Audio;
+  /** english: in your language (contentLang; the name is from before there was a choice). original: as it came out. */
   mangaLang: MangaLang;
+  /** Your language, for anime and manga alike: sources, Dub, subtitles (lib/lang.ts). Unset: English. */
+  contentLang?: string;
   trailerPreviews: boolean;
   anilistClientId: string;
   autoSync: boolean;
@@ -125,6 +128,10 @@ export interface Settings {
   subScale: number;
   /** Line subtitle files up with the voices by itself (subSync.ts). */
   subAutoSync: boolean;
+  /** Dub: write the subtitles down from the voices (src/voice), or show the source's translation. Unset: asked once. */
+  dubSubs?: 'voices' | 'source';
+  /** Translated signs and menus: where they are in the picture, small at the top, or not at all. */
+  signs?: 'place' | 'small' | 'off';
   /** How subtitle lines come in (ease-out) and leave (ease-in). */
   subAnim?: import('./lib/subStyle').SubAnim;
   subAnimMs?: number;
@@ -544,7 +551,7 @@ export const getState = () => state;
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
  * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality', 'dubSubs'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {
