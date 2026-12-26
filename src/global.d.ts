@@ -49,6 +49,12 @@ declare global {
         call(id: string, method: string, args: unknown[], ctx: unknown): Promise<any>;
       };
       net: { register(headers: Record<string, string>): Promise<string> };
+      /** Pictures and pages kept so they show at once (bytes), and throwing them away. */
+      storage?: { usage(): Promise<{ covers: number; web: number }>; clear(): Promise<void>; /** Android: MB for covers (the desktop reads the setting itself). */ limit?(mb: number): void };
+      /** Android: covers come from a port of their own, so they never wait behind manga pages. */
+      coverBase?: string;
+      /** Android: the volume keys turn pages while `cb` is set (1 = volume down). */
+      volumeKeys?(cb: ((dir: 1 | -1) => void) | null): void;
       dl: {
         start(req: DownloadRequest): Promise<DownloadTask>;
         cancel(id: string): Promise<void>;

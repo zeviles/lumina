@@ -7,6 +7,7 @@ import { IPlay, IStar } from '../components/icons';
 import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { cap } from '../lib/util';
+import { quiet, slowLine } from '../lib/images';
 import { continueList, continueNow, findNext, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
@@ -154,11 +155,16 @@ function Hero({ items }: { items: Media[] }) {
     return () => clearInterval(t);
   }, [items.length]);
   // Only the banner on screen and the next one are loaded, so the covers below don't wait for all of them.
-  const [reach, setReach] = useState(0);
+  // On a slow line they come after the covers too: one banner is as big as thirty of those.
+  const [reach, setReach] = useState(-1);
   useEffect(() => {
-    setReach((r) => Math.max(r, i));
-    const t = setTimeout(() => setReach((r) => Math.max(r, i + 1)), 4000);
-    return () => clearTimeout(t);
+    let alive = true;
+    void quiet().then(() => alive && setReach((r) => Math.max(r, i)));
+    const t = setTimeout(() => void quiet().then(() => alive && !slowLine() && setReach((r) => Math.max(r, i + 1))), 4000);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
   }, [i]);
   const m = items[i];
   return (

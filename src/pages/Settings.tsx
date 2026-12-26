@@ -1,5 +1,5 @@
 import { askForLogin, stayLoggedOut, useDevices } from '../lib/devices';
-import { useEffect, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { cx } from '../lib/util';
 import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
 import { artPalette, BG_FILE_TYPES, clearOwnMedia, hexHsl, hslHex, ownMedia, setOwnMedia, useArt, type Palette } from '../lib/backdrop';
@@ -10,26 +10,66 @@ import { clearDiagnostics, diagnosticsCount, diagnosticsReport } from '../lib/di
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
 import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
-import { getState, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
+import { getState, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
 import { ProfileSection } from '../components/ProfilePicker';
 import { SubLines } from '../player/SubLines';
 import { SUB_ANIMS, SUB_COLORS, SUB_FONTS, SUB_LOOKS, type SubAnim, type SubFont, type SubLook } from '../lib/subStyle';
-import { IExternal, ISearch, IX } from '../components/icons';
+import { IBook, IChevronR, IDownload, IExternal, IPlay, IRefresh, ISearch, IShield, ISliders, IUsers, IX } from '../components/icons';
+import { navigate, type SettingsTab } from '../nav';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
 const isDesktop = () => ['win32', 'darwin', 'linux'].includes(window.lumina.platform);
 
-export function Settings() {
-  const s = useAppState((st) => st.settings);
-  const pending = useAppState((st) => st.pendingSync);
-  const seriesCount = useAppState((st) => Object.keys(st.readerSeries ?? {}).length);
+const TABS: { id: SettingsTab; label: string; note: string; icon: typeof IBook }[] = [
+  { id: 'account', label: 'Account', note: 'Your profile, AniList and your other devices', icon: IUsers },
+  { id: 'look', label: 'Look', note: 'Theme, background and text', icon: ISliders },
+  { id: 'watch', label: 'Watching', note: 'Player and subtitles', icon: IPlay },
+  { id: 'read', label: 'Reading', note: 'Pages, controls and going back', icon: IBook },
+  { id: 'content', label: 'Content', note: 'What is shown, and what stays hidden', icon: IShield },
+  { id: 'storage', label: 'Storage', note: 'Covers, downloads and backups', icon: IDownload },
+  { id: 'about', label: 'Updates & help', note: 'New versions and problem reports', icon: IRefresh },
+];
+/** The category you were in last, while Lumina is open. */
+let lastTab: SettingsTab = 'account';
+/** True while searching: everything folded away is open, so it can be found. */
+const Searching = createContext(false);
+
+/** Settings most people never need, out of the way until asked for. */
+function More({ label = 'More options', children }: { label?: string; children: React.ReactNode }) {
+  const searching = useContext(Searching);
+  const [open, setOpen] = useState(false);
+  if (searching) return <>{children}</>;
+  return (
+    <>
+      <button className={cx('setting-more', open && 'open')} aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? 'Fewer options' : label} <IChevronR size={14} />
+      </button>
+      {open && children}
+    </>
+  );
+}
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="glass card-section">
+      <h2>{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+export function Settings({ tab: wanted }: { tab?: SettingsTab }) {
+  const [tab, setTab] = useState<SettingsTab>(wanted ?? lastTab);
+  useEffect(() => void (wanted && setTab(wanted)), [wanted]);
+  lastTab = tab;
   const pageRef = useRef<HTMLDivElement>(null);
   const [find, setFind] = useState('');
   const [found, setFound] = useState(-1);
-  // Search: only the settings (and their sections) whose text matches stay on screen.
+  const searching = !!find.trim();
+  // Search looks through every category: only the settings (and their sections) whose text matches stay on screen.
   useEffect(() => {
     const root = pageRef.current;
     if (!root) return;
@@ -49,39 +89,86 @@ export function Settings() {
       sec.style.display = secHit ? '' : 'none';
     }
     setFound(words.length ? count : -1);
-  }, [find]);
+  }, [find, tab]);
+  // Another category starts at its top, with its tab in view on a phone.
+  const tabsRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    tabsRef.current?.querySelector('.on')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+    pageRef.current?.closest('.content')?.scrollTo({ top: 0 });
+  }, [tab, searching]);
+  const show = (t: SettingsTab) => searching || tab === t;
+  const info = TABS.find((t) => t.id === tab)!;
   return (
-    <div className="page settings" ref={pageRef}>
-      <h1>Settings</h1>
-      <div className="settings-find glass">
-        <ISearch size={16} />
-        <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Search settings…" aria-label="Search settings" />
-        {find && (
-          <button className="icon-btn" onClick={() => setFind('')} title="Clear">
-            <IX size={14} />
-          </button>
-        )}
+    <div className="page settings">
+      <div className="settings-side">
+        <h1>Settings</h1>
+        <div className="settings-find glass">
+          <ISearch size={16} />
+          <input value={find} onChange={(e) => setFind(e.target.value)} placeholder="Search settings…" aria-label="Search settings" />
+          {find && (
+            <button className="icon-btn" onClick={() => setFind('')} title="Clear">
+              <IX size={14} />
+            </button>
+          )}
+        </div>
+        <nav className="settings-tabs" ref={tabsRef} aria-label="Settings categories">
+          {TABS.map((t) => (
+            <button
+              key={t.id}
+              className={cx('settings-tab', !searching && t.id === tab && 'on')}
+              aria-current={!searching && t.id === tab ? 'page' : undefined}
+              onClick={() => (setFind(''), setTab(t.id))}
+            >
+              <t.icon size={17} />
+              <span>{t.label}</span>
+            </button>
+          ))}
+        </nav>
       </div>
-      {found === 0 && <div className="muted center-pad">No settings match “{find}”.</div>}
-      <Account />
-      <ProfileSection />
+      <div className="settings-main">
+        <header className="settings-head">
+          <h2>{searching ? 'Search' : info.label}</h2>
+          <p className="muted">{searching ? (found > 0 ? `${found} setting${found === 1 ? '' : 's'} found` : `No settings match “${find}”.`) : info.note}</p>
+        </header>
+        <Searching.Provider value={searching}>
+          <div className="settings-body" ref={pageRef} key={searching ? 'find' : tab}>
+            {show('account') && (
+              <>
+                <ProfileSection />
+                <Account />
+                <DeviceSync />
+              </>
+            )}
+            {show('look') && <Appearance />}
+            {show('watch') && <Watching />}
+            {show('read') && <Reading />}
+            {show('content') && <Content />}
+            {show('storage') && (
+              <>
+                <Storage />
+                <Automatic />
+                <Backup />
+              </>
+            )}
+            {show('about') && (
+              <>
+                <AppUpdates />
+                <ReportProblem />
+              </>
+            )}
+          </div>
+        </Searching.Provider>
+        <p className="muted small center">Lumina {APP_VERSION} · Lumina hosts no content. Titles come from AniList, sources from the repositories you add.</p>
+      </div>
+    </div>
+  );
+}
 
-      <section className="glass card-section">
-        <h2>Content</h2>
-        <SettingRow
-          title="Show 18+ content"
-          desc={`Shows adult titles from AniList and 18+ extensions. When off, they are hidden everywhere in the app.${s.pinHash ? ' Turning it on needs your PIN.' : ''}`}
-        >
-          <Toggle checked={s.showAdult} onChange={(v) => void setShowAdult(v)} />
-        </SettingRow>
-        <SettingRow title="Blur 18+ covers" desc="When 18+ is shown, adult covers stay blurred until you hover or open them. Off: they show like any other cover.">
-          <Toggle checked={s.blurAdult} onChange={(v) => updateSettings({ blurAdult: v })} />
-        </SettingRow>
-        <BlockedTags />
-        <PinSetting />
-        <SettingRow title="Trailer previews on hover" desc="Plays a muted trailer in the hover card (long-press on phones) after a moment.">
-          <Toggle checked={s.trailerPreviews} onChange={(v) => updateSettings({ trailerPreviews: v })} />
-        </SettingRow>
+function Content() {
+  const s = useAppState((st) => st.settings);
+  return (
+    <>
+      <Section title="Titles">
         <SettingRow title="Title language">
           <Segmented<TitleLang>
             size="sm"
@@ -94,59 +181,115 @@ export function Settings() {
             ]}
           />
         </SettingRow>
-      </section>
+        <SettingRow title="Trailer previews" desc="A muted trailer plays when you rest on a title.">
+          <Toggle checked={s.trailerPreviews} onChange={(v) => updateSettings({ trailerPreviews: v })} />
+        </SettingRow>
+        <BlockedTags />
+      </Section>
+      <Section title="Adult content">
+        <SettingRow title="Show 18+ content" desc={`Off: hidden everywhere in Lumina.${s.pinHash ? ' Turning it on needs your PIN.' : ''}`}>
+          <Toggle checked={s.showAdult} onChange={(v) => void setShowAdult(v)} />
+        </SettingRow>
+        <SettingRow title="Blur 18+ covers" desc="Until you point at them or open them.">
+          <Toggle checked={s.blurAdult} onChange={(v) => updateSettings({ blurAdult: v })} />
+        </SettingRow>
+        <PinSetting />
+      </Section>
+    </>
+  );
+}
 
-      <Appearance />
-
-      <section className="glass card-section">
-        <h2>Player</h2>
-        <SettingRow title="Audio" desc="Default to subtitles or dub. You can also switch from the top bar or inside the player.">
+function Watching() {
+  const s = useAppState((st) => st.settings);
+  return (
+    <>
+      <Section title="Player">
+        <SettingRow title="Audio" desc="What episodes open in.">
           <AudioToggle size="sm" />
         </SettingRow>
-        <SettingRow title="Auto-play next episode">
+        <SettingRow title="Play the next episode by itself">
           <Toggle checked={s.autoNext} onChange={(v) => updateSettings({ autoNext: v })} />
         </SettingRow>
-        <SettingRow title="Download the next episodes on Wi-Fi" desc="When you finish an episode, the next ones download for offline watching, only on Wi-Fi (never on mobile data).">
-          <Segmented<string>
-            size="sm"
-            value={String(s.autoDownloadNext ?? 0)}
-            onChange={(v) => updateSettings({ autoDownloadNext: Number(v) })}
-            options={[
-              { value: '0', label: 'Off' },
-              { value: '1', label: '1' },
-              { value: '2', label: '2' },
-              { value: '3', label: '3' },
-            ]}
-          />
-        </SettingRow>
-        <SettingRow title="Skip intros and outros automatically" desc="Uses AniSkip timestamps when they exist for the episode. Otherwise a Skip button appears.">
+        <SettingRow title="Skip intros and outros" desc="Off: a Skip button appears instead.">
           <Toggle checked={s.autoSkipIntro} onChange={(v) => updateSettings({ autoSkipIntro: v })} />
         </SettingRow>
-        <SettingRow title="Thumbnail preview on the seek bar">
-          <Toggle checked={s.scrubPreview} onChange={(v) => updateSettings({ scrubPreview: v })} />
-        </SettingRow>
-      </section>
-
+        <More>
+          <SettingRow title="Preview pictures on the seek bar">
+            <Toggle checked={s.scrubPreview} onChange={(v) => updateSettings({ scrubPreview: v })} />
+          </SettingRow>
+          <SettingRow title="Download the next episodes" desc="After you finish one, only on Wi-Fi.">
+            <Segmented<string>
+              size="sm"
+              value={String(s.autoDownloadNext ?? 0)}
+              onChange={(v) => updateSettings({ autoDownloadNext: Number(v) })}
+              options={[
+                { value: '0', label: 'Off' },
+                { value: '1', label: '1' },
+                { value: '2', label: '2' },
+                { value: '3', label: '3' },
+              ]}
+            />
+          </SettingRow>
+          <SettingRow title="Episode counts as watched at">
+            <div className="range-wrap">
+              <input type="range" min={50} max={100} step={5} value={Math.round(s.syncThreshold * 100)} onChange={(e) => updateSettings({ syncThreshold: Number(e.target.value) / 100 })} aria-label="Episode counts as watched at" />
+              <span>{Math.round(s.syncThreshold * 100)}%</span>
+            </div>
+          </SettingRow>
+        </More>
+      </Section>
       <SubtitleSettings />
+    </>
+  );
+}
 
-      <section className="glass card-section">
-        <h2>Reader</h2>
-        <SettingRow title="Manga language" desc="English picks English sources and shows English edition covers. Original picks sources in the title's own language (Japanese, Korean or Chinese). You can also switch from the top bar on the Manga tab.">
+function Reading() {
+  const s = useAppState((st) => st.settings);
+  const seriesCount = useAppState((st) => Object.keys(st.readerSeries ?? {}).length);
+  const range = (key: 'readerBright' | 'readerContrast' | 'readerNight', min: number, max: number, dflt: number, name: string) => (
+    <div className="range-wrap">
+      <input type="range" min={min} max={max} step={0.05} value={s[key] ?? dflt} onChange={(e) => updateSettings({ [key]: Number(e.target.value) })} aria-label={name} />
+      <span>{Math.round((s[key] ?? dflt) * 100)}%</span>
+    </div>
+  );
+  return (
+    <>
+      <Section title="Pages">
+        <ReadingModePicker />
+        <SettingRow title="Manga language" desc="Original: Japanese, Korean or Chinese, like the title itself.">
           <LangToggle size="sm" />
         </SettingRow>
-        <ReadingModePicker />
-        <SettingRow title="Read long-strip chapters as webtoons" desc="When a series has no mode of its own and its pages are long vertical strips, open it in Webtoon mode.">
-          <Toggle checked={s.readerAutoDetect ?? true} onChange={(v) => updateSettings({ readerAutoDetect: v })} />
+        <More>
+          <SettingRow title="Open long strips as webtoons" desc="For series without a reading mode of their own.">
+            <Toggle checked={s.readerAutoDetect ?? true} onChange={(v) => updateSettings({ readerAutoDetect: v })} />
+          </SettingRow>
+          <SettingRow title="Series with their own reading mode" desc={seriesCount ? `${seriesCount} so far.` : 'None yet. A mode you pick in the reader is kept for that series.'}>
+            <button className="btn sm glass" disabled={!seriesCount} onClick={() => setState('readerSeries', {})}>
+              Reset all
+            </button>
+          </SettingRow>
+          <SettingRow title="Crop white margins">
+            <Toggle checked={s.readerCrop} onChange={(v) => updateSettings({ readerCrop: v })} />
+          </SettingRow>
+          <SettingRow title="Page number while reading">
+            <Toggle checked={s.readerPageNum ?? true} onChange={(v) => updateSettings({ readerPageNum: v })} />
+          </SettingRow>
+          <SettingRow title="Pages to load ahead" desc="More is smoother, fewer uses less data.">
+            <div className="range-wrap">
+              <input type="range" min={1} max={12} value={s.readerPrefetch} onChange={(e) => updateSettings({ readerPrefetch: Number(e.target.value) })} aria-label="Pages to load ahead" />
+              <span>{s.readerPrefetch}</span>
+            </div>
+          </SettingRow>
+        </More>
+      </Section>
+      <Section title="Going back and turning pages">
+        <SettingRow title="Back from a chapter's first page" desc="One page: the end of the chapter before. Chapter: its beginning.">
+          <Segmented size="sm" value={s.readerBackTo ?? 'page'} onChange={(v) => updateSettings({ readerBackTo: v })} options={READER_BACK_TO} />
         </SettingRow>
-        <SettingRow
-          title="Series with their own reading mode"
-          desc={seriesCount ? `${seriesCount} ${seriesCount === 1 ? 'series has its' : 'series have their'} own mode.` : 'None yet: a mode you pick in the reader is kept for that series.'}
-        >
-          <button className="btn sm glass" disabled={!seriesCount} onClick={() => setState('readerSeries', {})}>
-            Reset all to preferred
-          </button>
+        <SettingRow title={window.lumina.volumeKeys ? 'The phone’s back button' : 'The mouse’s back button'} desc="While you are reading.">
+          <Segmented size="sm" value={s.readerBackButton ?? 'close'} onChange={(v) => updateSettings({ readerBackButton: v })} options={READER_BACK_BUTTON} />
         </SettingRow>
-        <SettingRow title="Tap zones" desc="Tap the right side for the next page and the left side to go back (in Webtoon it scrolls). The middle shows the controls.">
+        <SettingRow title="Tap zones" desc="Right side: next page. Left side: back. Middle: the controls.">
           <Segmented
             size="sm"
             value={s.readerTapZones ?? 'normal'}
@@ -158,54 +301,150 @@ export function Settings() {
             ]}
           />
         </SettingRow>
-        <SettingRow title="Webtoon: go on to the next chapter by itself" desc="At the end of a chapter, the next one opens after 3 seconds (auto-scroll keeps going).">
-          <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
-        </SettingRow>
-        <SettingRow title="Update AniList when a chapter is read" desc="Counts a chapter (or a light novel chapter) as read once you reach the share of pages set in Chapter counts as read at (AniList account, above).">
-          <Toggle checked={s.readerSync} onChange={(v) => updateSettings({ readerSync: v })} />
-        </SettingRow>
-      </section>
-
-      <section className="glass card-section">
-        <h2>Library</h2>
-        <SettingRow title="Check for new episodes and chapters" desc="Checks the sources of your library and of what you watched or read recently: when the app starts, every hour while it's open, and when you come back to it.">
-          <Toggle
-            checked={s.autoCheckUpdates}
-            onChange={(v) => {
-              updateSettings({ autoCheckUpdates: v });
-              if (v && 'Notification' in window && Notification.permission === 'default') void Notification.requestPermission();
-            }}
-          />
-        </SettingRow>
-        <SettingRow title="Update extensions automatically" desc="Installs new versions of your extensions from their repositories when the app starts, every hour, and when you come back to it.">
-          <Toggle checked={s.autoUpdateExts} onChange={(v) => updateSettings({ autoUpdateExts: v })} />
-        </SettingRow>
-        <SettingRow title="Download folder" desc="Downloaded episodes and chapters are stored in the app's data folder.">
-          {window.lumina.canOpenFolder ? (
-            <button className="btn glass" onClick={() => window.lumina.dl.openFolder()}>Open folder</button>
-          ) : (
-            <span className="muted small">Inside the app's storage</span>
-          )}
-        </SettingRow>
-        {pending.length > 0 && (
-          <SettingRow title={`${pending.length} AniList change${pending.length > 1 ? 's' : ''} waiting to sync`} desc="Made while offline. They're sent automatically when you're back online.">
-            <button className="btn glass" onClick={() => flushPendingSync().then((n) => !n && toast('Still offline, or nothing to send'))}>
-              Sync now
-            </button>
+        {window.lumina.volumeKeys && (
+          <SettingRow title="Volume keys turn pages">
+            <Toggle checked={!!s.readerVolumeKeys} onChange={(v) => updateSettings({ readerVolumeKeys: v })} />
           </SettingRow>
         )}
-      </section>
+        <SettingRow title="Next chapter by itself" desc="Webtoon: opens at the end of a chapter.">
+          <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
+        </SettingRow>
+      </Section>
+      <Section title="Picture">
+        <SettingRow title="Brightness">{range('readerBright', 0.3, 1, 1, 'Brightness')}</SettingRow>
+        <SettingRow title="Night tint" desc="Warmer pages for the evening.">{range('readerNight', 0, 1, 0, 'Night tint')}</SettingRow>
+        <SettingRow title="Colours">
+          <Segmented size="sm" value={s.readerColor ?? 'normal'} onChange={(v) => updateSettings({ readerColor: v })} options={READER_COLORS} />
+        </SettingRow>
+        <More>
+          <SettingRow title="Contrast">{range('readerContrast', 1, 1.6, 1, 'Contrast')}</SettingRow>
+          <SettingRow title="Background">
+            <Segmented
+              size="sm"
+              value={s.readerBg ?? 'black'}
+              onChange={(v) => updateSettings({ readerBg: v })}
+              options={[
+                { value: 'black', label: 'Black' },
+                { value: 'gray', label: 'Grey' },
+                { value: 'white', label: 'White' },
+              ]}
+            />
+          </SettingRow>
+        </More>
+      </Section>
+      <Section title="Progress">
+        <SettingRow title="Update AniList when a chapter is read">
+          <Toggle checked={s.readerSync} onChange={(v) => updateSettings({ readerSync: v })} />
+        </SettingRow>
+        <ReadThreshold />
+      </Section>
+    </>
+  );
+}
 
-      <DeviceSync />
+const mb = (bytes: number) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`);
 
-      <Backup />
+/** What Lumina keeps on this device besides your downloads, and how much of it. */
+function Storage() {
+  const s = useAppState((st) => st.settings);
+  const [used, setUsed] = useState<Record<string, number> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const look = () => void window.lumina.storage?.usage().then((u) => setUsed(u as unknown as Record<string, number>), () => {});
+  useEffect(look, []);
+  const total = used ? Object.values(used).reduce((a, b) => a + (b || 0), 0) : 0;
+  return (
+    <Section title="On this device">
+      {window.lumina.storage && (
+        <SettingRow title="Temporary files" desc="Covers and pages kept so they open at once. Safe to clear: your library, downloads and progress stay.">
+          <div className="row-actions">
+            <span className="muted">{used ? mb(total) : '…'}</span>
+            <button
+              className="btn sm glass"
+              disabled={busy || !total}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  await window.lumina.storage!.clear();
+                  toast(`Cleared ${mb(total)}`, 'success');
+                } catch (e: any) {
+                  toast(`Couldn't clear it: ${e.message}`, 'error');
+                } finally {
+                  setBusy(false);
+                  look();
+                }
+              }}
+            >
+              {busy ? 'Clearing…' : 'Clear'}
+            </button>
+          </div>
+        </SettingRow>
+      )}
+      <SettingRow title="Cover quality" desc="Automatic loads small covers first when your internet is slow. Data saver keeps them small.">
+        <Segmented
+          size="sm"
+          value={s.coverQuality ?? 'auto'}
+          onChange={(v) => updateSettings({ coverQuality: v })}
+          options={[
+            { value: 'auto', label: 'Automatic' },
+            { value: 'fast', label: 'Data saver' },
+            { value: 'sharp', label: 'Sharp' },
+          ]}
+        />
+      </SettingRow>
+      {window.lumina.storage && (
+        <SettingRow title="Space for covers" desc="The ones you haven't seen for longest make room.">
+          <Segmented<string>
+            size="sm"
+            value={String(s.coverSpace ?? 150)}
+            onChange={(v) => {
+              updateSettings({ coverSpace: Number(v) });
+              setTimeout(look, 1500);
+            }}
+            options={[
+              { value: '50', label: '50 MB' },
+              { value: '150', label: '150 MB' },
+              { value: '400', label: '400 MB' },
+            ]}
+          />
+        </SettingRow>
+      )}
+      <SettingRow title="Downloads" desc="Quality, clean-up and what is on this device.">
+        <div className="row-actions">
+          {window.lumina.canOpenFolder && (
+            <button className="btn sm glass" onClick={() => window.lumina.dl.openFolder()}>Open folder</button>
+          )}
+          <button className="btn sm glass" onClick={() => navigate({ name: 'downloads' })}>Manage</button>
+        </div>
+      </SettingRow>
+    </Section>
+  );
+}
 
-      <AppUpdates />
-
-      <ReportProblem />
-
-      <p className="muted small center">Lumina {APP_VERSION} · Data from AniList. Lumina hosts no content; sources come from the repositories you add.</p>
-    </div>
+function Automatic() {
+  const s = useAppState((st) => st.settings);
+  const pending = useAppState((st) => st.pendingSync);
+  return (
+    <Section title="In the background">
+      <SettingRow title="Look for new episodes and chapters" desc="For your library and what you watched or read lately.">
+        <Toggle
+          checked={s.autoCheckUpdates}
+          onChange={(v) => {
+            updateSettings({ autoCheckUpdates: v });
+            if (v && 'Notification' in window && Notification.permission === 'default') void Notification.requestPermission();
+          }}
+        />
+      </SettingRow>
+      <SettingRow title="Update extensions" desc="From the repositories you added.">
+        <Toggle checked={s.autoUpdateExts} onChange={(v) => updateSettings({ autoUpdateExts: v })} />
+      </SettingRow>
+      {pending.length > 0 && (
+        <SettingRow title={`${pending.length} AniList change${pending.length > 1 ? 's' : ''} waiting`} desc="Made offline. They're sent when you're back online.">
+          <button className="btn sm glass" onClick={() => flushPendingSync().then((n) => !n && toast('Still offline, or nothing to send'))}>
+            Send now
+          </button>
+        </SettingRow>
+      )}
+    </Section>
   );
 }
 
@@ -251,13 +490,13 @@ function Account() {
 
   return (
     <section className="glass card-section">
-      <h2>AniList account</h2>
+      <h2>AniList</h2>
       {auth ? (
         <div className="account">
           {(s.profilePic || auth.user.avatar) && <img src={s.profilePic || auth.user.avatar} alt="" referrerPolicy="no-referrer" />}
           <div>
             <div className="account-name">{auth.user.name}</div>
-            <div className="muted">Anime and manga progress, lists, scores and dates sync with AniList. Your login is stored encrypted.</div>
+            <div className="muted">Lists, progress and scores stay in sync.</div>
           </div>
           <div className="spacer" />
           <button className="btn glass" onClick={() => window.lumina.openExternal(`https://anilist.co/user/${auth.user.name}`)}>
@@ -283,8 +522,7 @@ function Account() {
             </button>
           )}
           <p className="muted small">
-            AniList opens in a window here. Approve Lumina and you're in: lists, progress and scores sync both ways. You stay logged in
-            through updates.{' '}
+            Keeps your lists, progress and scores in sync.{' '}
             <a href="#" onClick={(e) => (e.preventDefault(), void login('browser'))}>
               Use my browser instead
             </a>
@@ -316,23 +554,9 @@ function Account() {
           )}
         </div>
       )}
-      <SettingRow title="Auto-sync progress" desc="Update AniList when you finish an episode or chapter.">
+      <SettingRow title="Update my progress" desc="When you finish an episode or chapter.">
         <Toggle checked={s.autoSync} onChange={(v) => updateSettings({ autoSync: v })} />
       </SettingRow>
-      <SettingRow title="Episode counts as watched at" desc="How much of an episode you need to watch before it syncs.">
-        <div className="range-wrap">
-          <input
-            type="range"
-            min={50}
-            max={100}
-            step={5}
-            value={Math.round(s.syncThreshold * 100)}
-            onChange={(e) => updateSettings({ syncThreshold: Number(e.target.value) / 100 })}
-          />
-          <span>{Math.round(s.syncThreshold * 100)}%</span>
-        </div>
-      </SettingRow>
-      <ReadThreshold />
       <CloudSyncSetting />
     </section>
   );
@@ -343,7 +567,7 @@ function ReadThreshold() {
   const v = useAppState((st) => st.settings.readThreshold ?? 1);
   const pct = Math.round(v * 100);
   return (
-    <SettingRow title="Chapter counts as read at" desc={pct >= 100 ? 'Manga and light novels: a chapter counts as read on its last page.' : `Manga and light novels: a chapter counts as read once you've seen ${pct}% of its pages.`}>
+    <SettingRow title="Chapter counts as read at" desc={pct >= 100 ? 'Its last page.' : `Once you've seen ${pct}% of its pages.`}>
       <div className="range-wrap">
         <input type="range" min={50} max={100} step={5} value={pct} onChange={(e) => updateSettings({ readThreshold: Number(e.target.value) / 100 })} aria-label="Chapter counts as read at" />
         <span>{pct >= 100 ? 'Last page' : `${pct}%`}</span>
@@ -361,7 +585,7 @@ function ReadingModePicker() {
     <div className="setting-row col">
       <div>
         <div className="setting-title">Preferred reading mode</div>
-        <div className="muted small">Used for every series without a mode of its own. Picking a mode in the reader (or pressing M) keeps it for that series.</div>
+        <div className="muted small">A mode you pick while reading is kept for that series only.</div>
       </div>
       <div className="mode-cards" role="radiogroup" aria-label="Preferred reading mode">
         {READER_MODES.map((m) => (
@@ -439,8 +663,8 @@ function CloudSyncSetting() {
       title="Sync extensions and repositories"
       desc={
         auth
-          ? `Keeps your repositories, installed extensions, their settings (not passwords) and where you stopped in each episode the same on every device you log in to with this AniList account. Stored privately in your AniList account (no other cloud). ${status}`
-          : 'Log in to AniList to keep repositories and extensions the same on all your devices.'
+          ? `The same on every device with this AniList account, along with where you stopped. Passwords aren't included. ${status}`
+          : 'Log in to AniList to have them on all your devices.'
       }
     >
       <div className="row-actions">
@@ -481,7 +705,7 @@ function BlockedTags() {
     <div className="setting-row col">
       <div>
         <div className="setting-title">Hidden genres and tags</div>
-        <div className="muted small">Titles with any of these AniList genres or tags are hidden everywhere, even when 18+ is on.</div>
+        <div className="muted small">Titles with any of these are hidden everywhere.</div>
       </div>
       <div className="tag-editor">
         {tags.map((x) => (
@@ -531,7 +755,7 @@ function PinSetting() {
     setB('');
   };
   return (
-    <SettingRow title="PIN lock" desc="Ask for a PIN before turning on 18+ content and before opening hidden library categories.">
+    <SettingRow title="PIN lock" desc="Asked before 18+ content is turned on and hidden library categories open.">
       <div className="row-actions">
         <button className="btn glass" onClick={start}>{has ? 'Change PIN' : 'Set PIN'}</button>
         {has && (
@@ -577,9 +801,10 @@ function Appearance() {
     <section className="glass card-section">
       <h2>Appearance</h2>
       <ThemePicker />
-      <SettingRow title="Pure black (OLED) mode" desc="Turns off transparency and blur for true black backgrounds and longer battery life.">
+      <SettingRow title="Pure black" desc="No transparency or blur. Easiest on the battery and on weak devices.">
         <Toggle checked={s.oled} onChange={(v) => updateSettings({ oled: v })} />
       </SettingRow>
+      <More>
       {!s.oled && (
         <>
           <SettingRow title="Surface opacity" desc="How solid cards and menus are over the background.">
@@ -658,6 +883,7 @@ function Appearance() {
           />
         </SettingRow>
       )}
+      </More>
     </section>
   );
 }
@@ -710,7 +936,7 @@ function AppUpdates() {
           </button>
         </div>
       </SettingRow>
-      <SettingRow title="Ask me when an update is available" desc="Checks when Lumina starts, every hour, and when you come back to it. Nothing is installed until you say yes.">
+      <SettingRow title="Ask me when an update is available" desc="Nothing is installed until you say yes.">
         <Toggle checked={s.appUpdateCheck} onChange={(v) => updateSettings({ appUpdateCheck: v })} />
       </SettingRow>
       {skipped && (
@@ -718,6 +944,7 @@ function AppUpdates() {
           <button className="btn glass" onClick={() => setState('skippedAppVersion', '')}>Remind me again</button>
         </SettingRow>
       )}
+      <More>
       <SettingRow title="Update source" desc="A GitHub repository (owner/repo) whose releases hold the installers, or a link to a latest.json file.">
         <form
           className="inline-form"
@@ -730,6 +957,7 @@ function AppUpdates() {
           <button className="btn glass" disabled={feed.trim() === s.updateFeed}>Save</button>
         </form>
       </SettingRow>
+      </More>
     </section>
   );
 }
@@ -770,8 +998,7 @@ function ReportProblem() {
     <section className="glass card-section">
       <h2>Report a problem</h2>
       <p className="muted small">
-        Something didn't work (a stream, sync, an update)? Lumina keeps a short log of recent errors on this device. Save or copy it and send
-        it along with what you were doing. Nothing is sent by itself, and links and passwords are blanked out.
+        Save or copy the report and send it along with what you were doing. Nothing is sent by itself, and links and passwords are blanked out.
       </p>
       <div className="inline-form">
         <button className="btn primary" onClick={save}>Save report</button>
@@ -812,8 +1039,7 @@ function Backup() {
     <section className="glass card-section">
       <h2>Backup and restore</h2>
       <p className="muted small">
-        Saves your library, categories, history, reading and watch positions, repositories, installed extensions and their
-        settings, AniList links and app settings. Your AniList login and PIN aren't included. Add a password to encrypt the file.
+        Your library, history, positions, extensions and settings in one file. Your AniList login and PIN aren't included.
       </p>
       <div className="inline-form">
         <input className="input glass" type="password" placeholder="Password (optional)" value={pw} onChange={(e) => setPw(e.target.value)} />
@@ -884,7 +1110,7 @@ function SubtitleSettings() {
       <div className="sub-preview" aria-hidden>
         <SubLines text={SAMPLE_LINES[i]} preview />
       </div>
-      <SettingRow title="Sync automatically" desc="Lines subtitles up with the voices when they come early or late. Works on this device, nothing is sent.">
+      <SettingRow title="Sync automatically" desc="Lines them up with the voices when they come early or late.">
         <Toggle checked={s.subAutoSync} onChange={(v) => updateSettings({ subAutoSync: v })} />
       </SettingRow>
       <SettingRow title="Size">
@@ -893,7 +1119,8 @@ function SubtitleSettings() {
           <span>{Math.round(s.subScale * 100)}%</span>
         </div>
       </SettingRow>
-      <SettingRow title="Animation" desc="How each line comes in (eases out) and leaves (eases in).">
+      <More>
+      <SettingRow title="Animation" desc="How each line comes in and leaves.">
         <select className="input glass" value={s.subAnim ?? 'fade'} onChange={(e) => updateSettings({ subAnim: e.target.value as SubAnim })}>
           {SUB_ANIMS.map((a) => (
             <option key={a.value} value={a.value}>{a.label}</option>
@@ -953,6 +1180,7 @@ function SubtitleSettings() {
           Reset
         </button>
       </SettingRow>
+      </More>
     </section>
   );
 }
@@ -982,8 +1210,7 @@ function ThemePicker() {
     <>
       <div className="setting-row col">
         <div className="setting-title">Theme</div>
-        <div className="muted small">Sets the accent colour and the background gradient together. Fine-tune the accent below.</div>
-        <div className="theme-grid">
+                <div className="theme-grid">
           <button
             className={cx('theme-swatch', cur === ADAPTIVE && 'on')}
             style={{ background: artColors ? themePreview(artColors.c, artColors.base) : 'conic-gradient(from 210deg at 50% 60%, #6a1b9a, #0e7490, #14532d, #a16207, #b91c1c, #6a1b9a)' }}

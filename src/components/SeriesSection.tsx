@@ -1,3 +1,4 @@
+import { SourceImg } from './Cover';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { fetchMedia, peekMedia } from '../lib/anilist';
 import { nextInStory, peekStory, storyOf, type Season, type Story, type StoryEntry } from '../lib/seasons';
@@ -153,7 +154,7 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
                     onClick={() => !on && go(to.id)}
                   >
                     <span className="season-cover">
-                      {coverOf(g.items[0].id) ? <img src={coverOf(g.items[0].id)} alt="" loading="lazy" decoding="async" /> : <i />}
+                      <SourceImg src={coverOf(g.items[0].id)} wide={110} none={<i />} />
                       {all && (
                         <em className="season-done" title="Finished">
                           <ICheck size={13} />
@@ -196,7 +197,7 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
                 <li key={e.id}>
                   <button className={cx('story-row', e.id === id && 'on', !e.main && 'side', fin && 'fin')} aria-current={e.id === id} onPointerEnter={() => warm(e.id)} onClick={() => go(e.id)}>
                     <span className="story-no">{fin ? <ICheck size={14} /> : at >= 0 ? at + 1 : '·'}</span>
-                    {e.cover ? <img src={e.cover} alt="" loading="lazy" decoding="async" /> : <i className="story-ph" />}
+                    <SourceImg src={e.cover} wide={38} none={<i className="story-ph" />} />
                     <span className="story-text">
                       <b>{e.title}</b>
                       <small>

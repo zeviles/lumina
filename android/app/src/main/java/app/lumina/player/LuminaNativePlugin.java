@@ -63,7 +63,7 @@ public class LuminaNativePlugin extends Plugin {
         if (base == null) base = getContext().getFilesDir();
         dlRoot = new File(base, "downloads");
         dlRoot.mkdirs();
-        server = new MediaServer(dlRoot);
+        server = new MediaServer(dlRoot, getContext().getCacheDir());
         downloader = new Downloader(getContext(), dlRoot, task -> {
             JSObject ev = new JSObject();
             ev.put("task", task.toString());
@@ -87,6 +87,7 @@ public class LuminaNativePlugin extends Plugin {
         try {
             JSObject r = new JSObject();
             r.put("port", server.start());
+            r.put("coverPort", server.coverPort);
             call.resolve(r);
         } catch (Exception e) {
             call.reject("Could not start the media server: " + e.getMessage());
@@ -326,6 +327,34 @@ public class LuminaNativePlugin extends Plugin {
         } catch (Exception e) {
             call.reject("Couldn't save the file: " + e.getMessage());
         }
+    }
+
+    /** Pictures kept on the phone: how much room they take ("usage"), throwing them away ("clear"), and the limit. */
+    @PluginMethod
+    public void pictures(PluginCall call) {
+        String act = call.getString("act", "usage");
+        apkPool.execute(() -> {
+            if ("clear".equals(act)) {
+                server.pictures.clear();
+                getActivity().runOnUiThread(() -> getBridge().getWebView().clearCache(true));
+            } else if ("limit".equals(act)) server.pictures.coverSpace(call.getInt("mb", 150));
+            JSObject r = new JSObject();
+            r.put("used", server.pictures.used());
+            call.resolve(r);
+        });
+    }
+
+    /** The reader is open and wants the volume keys to turn pages (see MainActivity). */
+    @PluginMethod
+    public void setVolumeKeys(PluginCall call) {
+        MainActivity.volumeKeys = Boolean.TRUE.equals(call.getBoolean("on", false))
+            ? down -> {
+                JSObject ev = new JSObject();
+                ev.put("dir", down ? 1 : -1);
+                notifyListeners("volumeKey", ev);
+            }
+            : null;
+        call.resolve();
     }
 
     @PluginMethod

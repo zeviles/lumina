@@ -23,7 +23,8 @@ import { cleanSourceDescription, cx } from '../lib/util';
 import { navigate, openBrowser } from '../nav';
 import { getState, setState, sourceMediaId, updateSettings, useAppState, watchedUpTo } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
-import { SourceCard, SourceImg } from '../components/AnimeCard';
+import { SourceCard } from '../components/AnimeCard';
+import { SourceImg } from '../components/Cover';
 import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
 import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
@@ -498,7 +499,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
         <div className="hero-fade" />
       </div>
       <div className="anime-head glass strong">
-        <SourceImg className="anime-cover" src={details.cover} headers={details.coverHeaders} />
+        <SourceImg className="anime-cover" wide={230} src={details.cover} headers={details.coverHeaders} />
         <div className="anime-info">
           <h1>{details.title}</h1>
           <div className="hero-meta">
@@ -613,7 +614,7 @@ export function LinkModal({ kind, initial, onPick, onClose }: { kind: 'anime' | 
       <div className="match-results">
         {shown.map((m) => (
           <button key={m.id} className="match-item glass" onClick={() => onPick(m)}>
-            <img src={m.coverImage.large ?? ''} alt="" />
+            <SourceImg src={m.coverImage.large} wide={44} />
             <span>
               {titleOf(m)}
               <span className="muted">

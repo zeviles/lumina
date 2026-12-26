@@ -1,6 +1,7 @@
 // Repositories and extensions made for other apps: recognised here, run by src/extRuntime. Shared by the desktop's
 // main process and Android.
 import type { ContentType, ExtMeta, ForeignFormat, RepoResult } from '../types';
+import { readJson } from './repoAny';
 
 export const FORMAT_NAME: Record<ForeignFormat, string> = { sora: 'Sora / Luna', mangayomi: 'Mangayomi', miru: 'Miru', seanime: 'Seanime', stremio: 'Stremio' };
 
@@ -196,15 +197,15 @@ export async function parseForeign(data: any, indexUrl: string, repoUrl: string,
   if (!kind) {
     const links = manifestLinks(data, indexUrl).slice(0, 400);
     if (!links.length) return null;
-    const first = await get(links[0]).then(JSON.parse, () => null);
-    const next = links.length > 1 && !KINDS.some((k) => k.is(first)) ? await get(links[1]).then(JSON.parse, () => null) : null;
+    const first = await get(links[0]).then(readJson).catch(() => null);
+    const next = links.length > 1 && !KINDS.some((k) => k.is(first)) ? await get(links[1]).then(readJson).catch(() => null) : null;
     if (![first, next].some((x) => KINDS.some((k) => k.is(x)))) return null;
     items = [];
     const todo = [...links];
     const one = async (): Promise<void> => {
       const u = todo.shift();
       if (!u) return;
-      const x = await get(u).then(JSON.parse, () => null);
+      const x = await get(u).then(readJson).catch(() => null);
       if (x) (items.push(x), from.set(x, u));
       return one();
     };
@@ -302,17 +303,26 @@ export function scriptFormat(code: string): { format: ForeignFormat; meta: Parti
   return null;
 }
 
+/** A script from a list that doesn't say who it was made for: the script itself does. */
+export async function ownOrForeign(meta: ExtMeta, code: string): Promise<{ meta: ExtMeta; code: string }> {
+  if (/module\.exports|exports\./.test(code)) return { meta, code };
+  const other = scriptFormat(code);
+  if (!other) throw new Error(`“${meta.name}” ${NOT_ONE}`);
+  const { info, type } = other.meta;
+  return { meta: { ...meta, format: other.format, info, type: type ?? meta.type }, code: withMark(other.format, info, await plainJs(code)) };
+}
+
 /** Gets a foreign extension ready to be saved: its script (found through its manifest if need be), marked. */
 export async function foreignInstall(meta: ExtMeta, get: (url: string) => Promise<string>, check: (code: string) => Promise<void>): Promise<{ meta: ExtMeta; code: string }> {
   const format = meta.format!;
   if (format === 'stremio') {
-    const fresh = JSON.parse(await get(meta.script));
+    const fresh = readJson(await get(meta.script));
     const m = isStremio(fresh) ? stremioMeta(fresh, meta.script)! : meta;
     return { meta: { ...meta, version: m.version, info: m.info }, code: withMark(format, m.info, '') };
   }
   let { script, info } = meta;
   if (format === 'seanime' && info?.manifest) {
-    const man = JSON.parse(await get(script));
+    const man = readJson(await get(script));
     const m = seanimeMeta({ ...man, type: man.type ?? info.type }, script);
     if (!m || (!man.payloadURI && !man.payload)) throw new Error('its manifest names no script');
     info = { ...m.info, language: man.language, manifest: undefined };

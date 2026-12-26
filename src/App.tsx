@@ -12,7 +12,7 @@ import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
 const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
-import { goBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
+import { goBack, handleBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
 import { toast, useToasts, dismissToast } from './lib/toast';
 import { cx } from './lib/util';
@@ -283,7 +283,9 @@ export function App() {
 
   useEffect(() => {
     const onMouse = (e: MouseEvent) => {
-      if (e.button === 3) goBack(); // mouse "back" button
+      if (e.button !== 3) return; // the mouse's "back" button
+      if (document.querySelector('.reader')) handleBack();
+      else if (!getStateOpen()) goBack();
     };
     // Keyboard shortcuts: Ctrl/Cmd+K or "/" search, Alt+1…9 sections, Alt+← back, Ctrl+B sidebar.
     const onKey = (e: KeyboardEvent) => {
@@ -352,12 +354,14 @@ export function App() {
       page = <Downloads group={route.group} />;
       break;
     case 'settings':
-      page = <Settings />;
+      page = <Settings tab={route.tab} />;
       break;
   }
 
   const playerKey = player ? (player.kind === 'online' ? `o${player.mediaId}` : `d${player.task.mediaId}`) : '';
   // One reader per chapter: nothing from the last chapter (scroll position, page shapes, spreads) can leak into the next.
+  const coverSpace = useAppState((s) => s.settings.coverSpace);
+  useEffect(() => window.lumina.storage?.limit?.(coverSpace ?? 150), [coverSpace]);
   const readerKey = reader ? (reader.kind === 'online' ? `o${reader.mediaId}:${reader.chapters[reader.index]?.id ?? reader.index}` : `d${reader.task.id}`) : '';
   const section = SECTION[route.name] ?? route.name;
   const badge = (r: Route['name']) =>

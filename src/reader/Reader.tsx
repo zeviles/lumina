@@ -1,16 +1,17 @@
 // Manga / comic reader: vertical webtoon scroll, single pages (LTR / RTL) and two-page spreads,
 // with zoom (Ctrl+wheel / pinch / double-click / + -), drag to pan, fit modes and webtoon auto-scroll.
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { closeReader, openReader, type ReaderProps } from '../nav';
-import { playableUrl, sourcePages } from '../lib/extensions';
+import { closeReader, openReader, setReaderBack, type ReaderProps, type ReaderStart } from '../nav';
+import { forgetPages, pageUrl, sourcePages } from '../lib/extensions';
+import { PageLoader, shapeOf } from '../lib/pageLoader';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { addHistory, getState, isIncognito, persistNow, READER_MODES, setState, subscribeState, updateSettings, useAppState, type ReaderFit, type ReaderMode, type ReadPos } from '../state';
+import { addHistory, getState, isIncognito, persistNow, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, subscribeState, updateSettings, useAppState, type ReaderFit, type ReaderMode, type ReadPos } from '../state';
 import { askDevices } from '../lib/devices';
 import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
-import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
+import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, INext, IPrev, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
 import { useActiveArt } from '../lib/backdrop';
 
 const ZOOM_MIN = 1;
@@ -21,13 +22,24 @@ let lastZoom = 1;
 let carryAuto = false;
 /** "Moving to chapter 12" — shown by the next Reader when it opens. */
 let announce: string | null = null;
+/** Series whose pages turned out to be long strips: their next chapters open as Webtoon at once. */
+const strips = new Set<number>();
+/** The usual page shape of a series, to keep the right room for pages that aren't here yet. */
+const usualShape = new Map<number, number>();
 /** The "tap here" hint shows once per launch. */
 let tapHintShown = false;
 const chapterLabel = (n: number, t?: string) => `chapter ${n}${t && !/^(chapter|ch\.?)\s*[\d.]+$/i.test(t.trim()) ? `: ${t}` : ''}`;
 
 // ───────────── Auto-crop white / black margins ─────────────
 const cropCache = new Map<string, Promise<string>>();
+/** Cropped copies live in memory until they're let go: the oldest make room. */
+const CROPS = 60;
 function cropMargins(src: string): Promise<string> {
+  if (!cropCache.has(src) && cropCache.size >= CROPS) {
+    const [old, p] = cropCache.entries().next().value!;
+    cropCache.delete(old);
+    void p.then((u) => u.startsWith('blob:') && setTimeout(() => URL.revokeObjectURL(u), 60_000));
+  }
   if (!cropCache.has(src)) {
     cropCache.set(
       src,
@@ -92,55 +104,89 @@ function cropMargins(src: string): Promise<string> {
   return cropCache.get(src)!;
 }
 
+/** One page. Until its turn comes (`show`) or it arrives, it keeps its place in the right shape. */
 function PageImg({
   src,
   crop,
+  show = true,
+  ratio,
   onRatio,
+  onDead,
   className,
-  eager,
   index,
   style,
 }: {
   src: string;
   crop: boolean;
+  show?: boolean;
+  /** Webtoon: the shape to keep free (width / height). */
+  ratio?: number;
   onRatio: (r: number) => void;
+  /** Didn't load after several tries: its link may have run out. */
+  onDead?: () => void;
   className?: string;
-  eager?: boolean;
   index: number;
   style?: React.CSSProperties;
 }) {
   const [url, setUrl] = useState(crop ? '' : src);
-  const [failed, setFailed] = useState(0);
+  const [tries, setTries] = useState(0);
+  const [waiting, setWaiting] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   useEffect(() => {
+    if (!crop) return setUrl(src);
+    if (!show) return;
     let alive = true;
-    if (!crop) setUrl(src);
-    else void cropMargins(src).then((u) => alive && setUrl(u));
+    void cropMargins(src).then((u) => alive && setUrl(u));
     return () => {
       alive = false;
     };
-  }, [src, crop]);
-  if (failed > 2)
+  }, [src, crop, show]);
+  // A page that failed is asked for again after a moment, and as soon as the connection is back.
+  useEffect(() => {
+    if (!waiting) return;
+    const again = () => (setWaiting(false), setTries((n) => n + 1));
+    const t = tries < 3 ? setTimeout(again, 600 * 2 ** tries) : undefined;
+    window.addEventListener('online', again);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener('online', again);
+    };
+  }, [waiting, tries]);
+  const room = ratio ? { ...style, aspectRatio: String(ratio) } : style;
+  if (waiting && tries >= 3)
     return (
-      <div className={cx('page-error', className)} data-index={index} style={style}>
-        Page {index + 1} failed to load.
-        <button className="btn sm glass" onClick={(e) => (e.stopPropagation(), setFailed(0))}>Retry</button>
+      <div className={cx('page-error', className)} data-index={index} style={room}>
+        <span>Page {index + 1} didn’t load.</span>
+        <button className="btn sm glass" onClick={(e) => (e.stopPropagation(), setWaiting(false), setTries(0), onDead?.())}>Try again</button>
       </div>
     );
-  if (!url) return <div className={cx('page-loading', className)} data-index={index} style={style}><Spinner /></div>;
+  if (!show || !url || waiting)
+    return (
+      <div className={cx('page-loading', className)} data-index={index} style={room}>
+        <span className="page-wait">{index + 1}</span>
+      </div>
+    );
   return (
     <img
-      key={`${url}#${failed}`}
-      className={className}
-      style={style}
+      key={`${url}#${tries}`}
+      className={cx(className, !loaded && 'coming')}
+      // "auto": its own shape as soon as that is known.
+      style={ratio ? { ...style, aspectRatio: `auto ${ratio}` } : style}
       data-index={index}
-      src={failed ? `${url}${url.includes('?') ? '&' : '?'}retry=${failed}` : url}
-      loading={eager ? 'eager' : 'lazy'}
+      data-noretry=""
+      src={tries && !url.startsWith('blob:') ? `${url}${url.includes('?') ? '&' : '?'}retry=${tries}` : url}
       decoding="async"
-      fetchPriority={eager ? 'high' : 'auto'}
+      fetchPriority="high"
       draggable={false}
       alt={`Page ${index + 1}`}
-      onLoad={(e) => onRatio(e.currentTarget.naturalWidth / Math.max(1, e.currentTarget.naturalHeight))}
-      onError={() => setFailed((f) => f + 1)}
+      onLoad={(e) => {
+        setLoaded(true);
+        onRatio(e.currentTarget.naturalWidth / Math.max(1, e.currentTarget.naturalHeight));
+      }}
+      onError={() => {
+        if (tries === 2) onDead?.();
+        setWaiting(true);
+      }}
     />
   );
 }
@@ -219,8 +265,11 @@ export function Reader(props: ReaderProps) {
   const [page, setPage] = useState(0);
   const [ui, setUi] = useState(true);
   const [menu, setMenu] = useState(false);
+  const [menuTab, setMenuTab] = useState<'layout' | 'picture' | 'controls'>('layout');
   const [ratios, setRatios] = useState<Record<number, number>>({});
   const [zoom, setZoom] = useState(lastZoom);
+  /** Asked again after a failure. */
+  const [attempt, setAttempt] = useState(0);
   const [auto, setAuto] = useState(() => {
     const a = carryAuto;
     carryAuto = false;
@@ -232,8 +281,9 @@ export function Reader(props: ReaderProps) {
   const endRef = useRef<HTMLDivElement>(null);
   const autoReachedEnd = useRef(false);
   /** Mode picked for this chapter by long-strip detection (not saved). */
-  const [autoMode, setAutoMode] = useState<ReaderMode | null>(null);
+  const [autoMode, setAutoMode] = useState<ReaderMode | null>(() => (s.readerAutoDetect && strips.has(mediaId) && s.readerMode !== 'webtoon' ? 'webtoon' : null));
   const seriesMode = useAppState((st) => st.readerSeries?.[mediaId]?.mode);
+  const shift = useAppState((st) => !!st.readerSeries?.[mediaId]?.shift);
   const [vp, setVp] = useState({ w: window.innerWidth, h: window.innerHeight });
   const scroller = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
@@ -247,6 +297,12 @@ export function Reader(props: ReaderProps) {
   const restored = useRef(false);
   /** Webtoon: the restored page while the layout settles (-1 when not restoring). */
   const holding = useRef(-1);
+  /** Gone back into this chapter: a page starts at its bottom, where you came from. */
+  const cameBack = useRef(props.at === 'end');
+  /** You scrolled or tapped here yourself: from then on the end of the chapter may lead to the next one. */
+  const moved = useRef(false);
+  /** Webtoon: the first and last page on screen. */
+  const [span, setSpan] = useState<[number, number]>([0, 1]);
   // Reading mode: the series' own choice, else what long-strip detection picked, else the default.
   const mode: ReaderMode = seriesMode ?? autoMode ?? s.readerMode;
   const paged = mode !== 'webtoon';
@@ -269,20 +325,41 @@ export function Reader(props: ReaderProps) {
       if (saved && (task || (saved.status === 'done' && saved.pages?.length))) return (saved.pages ?? []).map((f) => `${window.lumina.dlBase}${saved.id}/${f}`);
       const list = await sourcePages((props as Extract<ReaderProps, { kind: 'online' }>).extId, ch!.id);
       if (!list?.length) throw new Error('This chapter has no pages.');
-      return Promise.all(list.map((p) => playableUrl(p.url, p.headers)));
+      return Promise.all(list.map((p) => pageUrl(p.url, p.headers)));
     })()
       .then((urls) => {
         if (!alive) return;
+        if (!urls.length) throw new Error('This chapter has no pages.');
+        const at = props.at === 'end' ? urls.length - 1 : props.at === 'start' ? 0 : spotIn(getState().readPos[posKey], urls.length);
+        // Shapes seen before (this chapter was open already): the layout is right from the start.
+        const known: Record<number, number> = {};
+        urls.forEach((u, i) => {
+          const r = shapeOf(u);
+          if (r) known[i] = r;
+        });
+        setRatios(known);
         setPages(urls);
-        const pos = getState().readPos[posKey];
-        setPage(spotIn(pos, urls.length));
+        setPage(at);
+        setSpan([at, at + 1]);
       })
       .catch((e) => alive && setError(e.message));
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ch?.id, task?.id]);
+  }, [ch?.id, task?.id, attempt]);
+
+  // Page links run out after a while (a chapter left open, an old list): asked for again once, without losing the page.
+  const renewed = useRef(0);
+  const renew = () => {
+    if (props.kind !== 'online' || Date.now() - renewed.current < 20_000 || !pages) return;
+    renewed.current = Date.now();
+    forgetPages(props.extId, ch!.id);
+    void sourcePages(props.extId, ch!.id)
+      .then((list) => Promise.all(list.map((p) => pageUrl(p.url, p.headers))))
+      .then((urls) => urls.length === pages.length && setPages(urls))
+      .catch(() => {});
+  };
 
   useEffect(() => {
     window.lumina.immersive?.(true);
@@ -311,7 +388,7 @@ export function Reader(props: ReaderProps) {
     let i = 0;
     while (i < pages.length) {
       const wide = (ratios[i] ?? 0.7) > 1;
-      if (i === 0 || wide || i === pages.length - 1 || (ratios[i + 1] ?? 0.7) > 1) {
+      if ((i === 0 && !shift) || wide || i === pages.length - 1 || (ratios[i + 1] ?? 0.7) > 1) {
         out.push([i]);
         i++;
       } else {
@@ -320,7 +397,7 @@ export function Reader(props: ReaderProps) {
       }
     }
     return out;
-  }, [pages, ratios, mode]);
+  }, [pages, ratios, mode, shift]);
   const spreadIdx = Math.max(0, spreads.findIndex((sp) => sp.includes(page)));
   const lastIdx = (pages?.length ?? 1) - 1;
   const atEnd = !!pages && (paged ? spreads[spreadIdx]?.includes(lastIdx) : page >= lastIdx);
@@ -382,17 +459,59 @@ export function Reader(props: ReaderProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pages, posKey]);
 
-  // Prefetch upcoming pages
+  // What's on screen loads first, then the pages after it (and the one before, for turning back).
+  const [, redraw] = useState(0);
+  const loader = useRef<PageLoader | null>(null);
   useEffect(() => {
     if (!pages) return;
-    for (let i = page + 1; i <= Math.min(lastIdx, page + s.readerPrefetch); i++) {
-      if (s.readerCrop) void cropMargins(pages[i]);
-      else {
-        const im = new Image();
-        im.src = pages[i];
-      }
-    }
-  }, [page, pages, s.readerPrefetch, s.readerCrop, lastIdx]);
+    const l = new PageLoader((url, r) => {
+      const i = pages.indexOf(url);
+      if (i >= 0) onRatio(i)(r);
+      if (getState().settings.readerCrop) void cropMargins(url);
+      redraw((n) => n + 1);
+    });
+    loader.current = l;
+    return () => {
+      l.close();
+      loader.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages]);
+  const [a, b] = paged ? [spreads[spreadIdx]?.[0] ?? page, spreads[spreadIdx]?.at(-1) ?? page] : [Math.min(span[0], page), Math.max(span[1], page)];
+  useEffect(() => {
+    if (!pages) return;
+    const front = pages.slice(a, b + 1);
+    const ahead = pages.slice(b + 1, b + 1 + Math.max(1, s.readerPrefetch));
+    if (a > 0) ahead.splice(Math.min(2, ahead.length), 0, pages[a - 1]);
+    loader.current?.want(front, ahead);
+  }, [pages, a, b, s.readerPrefetch]);
+  /** On screen, or here already: shown. The rest keeps its place until it has arrived. */
+  const shows = (i: number) => (i >= a && i <= b) || !!loader.current?.has(pages![i]);
+  /** The room a page that isn't here yet will need: like the other pages of this chapter or series. */
+  const usual = useMemo(() => {
+    const rs = Object.values(ratios).sort((x, y) => x - y);
+    const mid = rs[Math.floor(rs.length / 2)];
+    if (mid) usualShape.set(mediaId, mid);
+    return mid ?? usualShape.get(mediaId) ?? 0.7;
+  }, [ratios, mediaId]);
+
+  // The end of the chapter before, ready while you are on the first pages: going back a page is then instant.
+  useEffect(() => {
+    if (props.kind !== 'online' || !pages || !hasPrev || page > 1 || s.readerBackTo !== 'page' || !loader.current?.has(pages[a])) return;
+    const prev = props.chapters[props.index - 1];
+    let alive = true;
+    const t = setTimeout(() => {
+      void sourcePages(props.extId, prev.id)
+        .then((list) => Promise.all(list.slice(-1).map((p) => pageUrl(p.url, p.headers))))
+        .then((urls) => alive && urls.forEach((u) => (new Image().src = u)))
+        .catch(() => {});
+    }, 1200);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pages, page, hasPrev, ratios[a]]);
 
   // The next chapter, ready before you get there: its page list as soon as this chapter has loaded (one small
   // request), its first pages from halfway through, and a few more near the end. "Next chapter" then opens at once.
@@ -408,12 +527,22 @@ export function Reader(props: ReaderProps) {
     const from = nextFetched.current.upTo;
     nextFetched.current.upTo = want;
     list
-      .then((all) => Promise.all(all.slice(from, want).map((p) => playableUrl(p.url, p.headers))))
+      .then((all) => Promise.all(all.slice(from, want).map((p) => pageUrl(p.url, p.headers))))
+      // One after the other, so they don't slow down the pages of this chapter.
       .then((urls) =>
-        urls.forEach((u) => {
-          if (s.readerCrop) void cropMargins(u);
-          else new Image().src = u;
-        }),
+        urls.reduce(
+          (p, u) =>
+            p.then(
+              () =>
+                new Promise<void>((res) => {
+                  const im = new Image();
+                  im.dataset.noretry = '';
+                  im.onload = im.onerror = () => res();
+                  im.src = u;
+                }),
+            ),
+          Promise.resolve(),
+        ),
       )
       .catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -422,9 +551,14 @@ export function Reader(props: ReaderProps) {
   // ───── Reading mode (per series) ─────
   const saveSeriesMode = (m: ReaderMode | undefined) => {
     const all = { ...getState().readerSeries };
-    if (m) all[mediaId] = { ...all[mediaId], mode: m };
+    const { mode: _, ...rest } = all[mediaId] ?? {};
+    if (m || rest.shift) all[mediaId] = m ? { ...rest, mode: m } : rest;
     else delete all[mediaId];
     setState('readerSeries', all);
+  };
+  const setShift = (on: boolean) => {
+    const { shift: _, ...rest } = getState().readerSeries[mediaId] ?? {};
+    setState('readerSeries', { ...getState().readerSeries, [mediaId]: on ? { ...rest, shift: true } : rest });
   };
   /** Picking a mode in the reader keeps it for this series. */
   const setMode = (m: ReaderMode) => {
@@ -453,9 +587,9 @@ export function Reader(props: ReaderProps) {
   const detected = useRef(false);
   useEffect(() => {
     if (!pages || detected.current || seriesMode || autoMode || !s.readerAutoDetect || s.readerMode === 'webtoon') return;
-    const rs = [0, 1, 2, 3].map((i) => ratios[i]).filter((r): r is number => r != null);
-    if (rs.some((r) => r < 0.45)) {
+    if (Object.values(ratios).some((r) => r < 0.45)) {
       detected.current = true;
+      strips.add(mediaId);
       restored.current = false;
       setAutoMode('webtoon');
       toast('Long-strip pages, so this chapter opens as Webtoon');
@@ -464,31 +598,48 @@ export function Reader(props: ReaderProps) {
   }, [ratios, pages, seriesMode, s.readerAutoDetect, s.readerMode]);
 
   const goChapter = useCallback(
-    (delta: number) => {
+    (delta: number, at?: ReaderStart) => {
       const verb = delta > 0 ? 'Moving to' : 'Back to';
       if (props.kind === 'online') {
         const index = props.index + delta;
         const c = props.chapters[index];
         if (c) {
           announce = `${verb} ${chapterLabel(c.number, c.title)}`;
-          openReader({ ...props, index });
+          openReader({ ...props, index, at });
         }
       } else {
         const next = props.queue[queueIdx + delta];
         if (next) {
           announce = `${verb} ${chapterLabel(next.episode, next.episodeTitle)}`;
-          openReader({ ...props, task: next });
+          openReader({ ...props, task: next, at });
         }
       }
     },
     [props, queueIdx],
   );
 
+  // Back from the first page: the last page of the chapter before (one page back, not a whole chapter), unless
+  // Settings → Reading says otherwise.
+  const pastStart = useCallback(() => {
+    if (!hasPrev) return void toast('This is the first page of the first chapter');
+    if (s.readerBackTo === 'stay') return void toast('First page of this chapter', 'info', { label: 'Previous chapter', run: () => goChapter(-1) });
+    goChapter(-1, s.readerBackTo === 'start' ? 'start' : 'end');
+  }, [hasPrev, goChapter, s.readerBackTo]);
+  const pastEnd = useCallback(() => (hasNext ? goChapter(1) : void toast('That was the last chapter')), [hasNext, goChapter]);
+
+  /** Webtoon: at the top of the first page (the button to the chapter before is above it). */
+  const atTop = () => (scroller.current?.scrollTop ?? 0) <= (scroller.current?.querySelector<HTMLElement>('[data-index="0"]')?.offsetTop ?? 0) + 4;
   const step = useCallback(
-    (dir: 1 | -1) => {
+    (dir: 1 | -1, share = 0.85) => {
       if (!pages) return;
+      moved.current = true;
+      holding.current = -1;
       if (!paged) {
-        scroller.current?.scrollBy({ top: dir * scroller.current.clientHeight * 0.85, behavior: 'smooth' });
+        const el = scroller.current;
+        if (!el) return;
+        if (dir < 0 && atTop()) return pastStart();
+        if (dir > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 4) return pastEnd();
+        el.scrollBy({ top: dir * el.clientHeight * share, behavior: 'smooth' });
         return;
       }
       // A page taller than the screen (fit to width, zoomed in) is scrolled through before the page turns.
@@ -501,16 +652,21 @@ export function Reader(props: ReaderProps) {
         }
       }
       const ni = spreadIdx + dir;
-      if (ni < 0) return hasPrev && goChapter(-1);
-      if (ni >= spreads.length) return hasNext ? goChapter(1) : toast('Last chapter');
+      if (ni < 0) return pastStart();
+      if (ni >= spreads.length) return pastEnd();
+      cameBack.current = dir < 0;
       setPage(spreads[ni][0]);
     },
-    [pages, paged, spreadIdx, spreads, hasPrev, hasNext, goChapter],
+    [pages, paged, spreadIdx, spreads, pastStart, pastEnd],
   );
   const stepRef = useRef(step);
   stepRef.current = step;
 
   const jumpTo = (i: number) => {
+    cameBack.current = false;
+    moved.current = true;
+    holding.current = -1;
+    setSpan([i, i + 1]);
     setPage(i);
     if (!paged) scroller.current?.querySelector(`[data-index="${i}"]`)?.scrollIntoView();
     setOverview(false);
@@ -523,11 +679,23 @@ export function Reader(props: ReaderProps) {
     if (!root) return;
     // Current page = the last page whose top edge is above the reading line (a third of the way down).
     const update = () => {
-      const line = root.getBoundingClientRect().top + root.clientHeight / 3;
+      const top = root.getBoundingClientRect().top;
+      const line = top + root.clientHeight / 3;
+      const bottom = top + root.clientHeight;
       let cur = 0;
-      root.querySelectorAll<HTMLElement>('[data-index]').forEach((el) => {
-        if (el.getBoundingClientRect().top <= line) cur = Number(el.dataset.index) || 0;
-      });
+      let from = -1;
+      let to = 0;
+      for (const el of root.querySelectorAll<HTMLElement>('[data-index]')) {
+        const r = el.getBoundingClientRect();
+        if (r.top > bottom) break;
+        const i = Number(el.dataset.index) || 0;
+        if (r.top <= line) cur = i;
+        if (r.bottom >= top) {
+          if (from < 0) from = i;
+          to = i;
+        }
+      }
+      if (from >= 0) setSpan((x) => (x[0] === from && x[1] === to ? x : [from, to]));
       if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) cur = pages.length - 1;
       if (holding.current >= 0) return; // still settling on the restored page
       setPage(cur);
@@ -553,18 +721,25 @@ export function Reader(props: ReaderProps) {
     if (!restored.current) {
       restored.current = true;
       const target = page;
-      if (target > 0) {
+      if (target > 0 || hasPrev) {
         holding.current = target;
-        const snap = () => root.querySelector(`[data-index="${target}"]`)?.scrollIntoView();
-        setTimeout(snap, 60);
+        // Gone back into this chapter: the end of its last page, at the bottom of the screen.
+        const snap = () => root.querySelector(`[data-index="${target}"]`)?.scrollIntoView({ block: cameBack.current ? 'end' : 'start' });
+        snap();
+        setTimeout(() => holding.current === target && snap(), 60);
         if (typeof ResizeObserver !== 'undefined') {
-          ro = new ResizeObserver(() => holding.current === target && snap());
+          ro = new ResizeObserver(() => {
+            if (holding.current !== target) return;
+            snap();
+            onScroll();
+          });
           for (const el of Array.from(root.children)) ro.observe(el);
         }
         hold = window.setTimeout(release, 6000);
         for (const ev of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) window.addEventListener(ev, release, { capture: true, passive: true });
       }
     }
+    onScroll();
     return () => {
       release();
       root.removeEventListener('scroll', onScroll);
@@ -672,9 +847,63 @@ export function Reader(props: ReaderProps) {
   useLayoutEffect(() => {
     const el = stage.current;
     if (!el) return;
-    el.scrollTop = 0;
-    el.scrollLeft = rtl ? el.scrollWidth : 0;
-  }, [spreadIdx, paged, rtl]);
+    el.scrollTop = cameBack.current ? el.scrollHeight : 0;
+    el.scrollLeft = rtl !== cameBack.current ? el.scrollWidth : 0;
+  }, [spreadIdx, paged, rtl, !!pages]);
+
+  // The mouse wheel turns pages. A page taller than the window scrolls first; the same spin never does both.
+  useEffect(() => {
+    if (!paged) return;
+    let sum = 0;
+    let last = 0;
+    let turned = 0;
+    let scrolled = 0;
+    const onWheel = (e: WheelEvent) => {
+      const el = stage.current;
+      if (e.ctrlKey || !el || !el.contains(e.target as Node)) return;
+      const now = Date.now();
+      const d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : rtl ? -e.deltaX : e.deltaX;
+      const room = d > 0 ? el.scrollHeight - el.clientHeight - el.scrollTop : el.scrollTop;
+      if (room > 4 || now - scrolled < 220) return void (scrolled = now);
+      sum = now - last > 300 || Math.sign(sum) !== Math.sign(d) ? d : sum + d;
+      last = now;
+      if (Math.abs(sum) < 60 || now - turned < 320) return;
+      turned = now;
+      sum = 0;
+      stepRef.current(d > 0 ? 1 : -1);
+    };
+    window.addEventListener('wheel', onWheel, { passive: true });
+    return () => window.removeEventListener('wheel', onWheel);
+  }, [paged, rtl]);
+
+  // The volume keys turn pages (Android, when switched on).
+  useEffect(() => {
+    if (!s.readerVolumeKeys || !window.lumina.volumeKeys) return;
+    window.lumina.volumeKeys((dir) => stepRef.current(dir));
+    return () => window.lumina.volumeKeys?.(null);
+  }, [s.readerVolumeKeys]);
+
+  // The phone's or mouse's back button: closes what's open on top first, then goes by the setting.
+  useEffect(() => {
+    setReaderBack(() => {
+      if (overview) return setOverview(false), true;
+      if (modeMenu) return setModeMenu(false), true;
+      if (menu) return setMenu(false), true;
+      const first = !hasPrev && (paged ? spreadIdx === 0 : atTop());
+      if (s.readerBackButton !== 'page' || !pages || first) return false;
+      step(-1);
+      return true;
+    });
+    return () => setReaderBack(null);
+  });
+
+  useEffect(() => {
+    const yes = () => void (moved.current = true);
+    for (const ev of ['wheel', 'touchmove', 'keydown'] as const) window.addEventListener(ev, yes, { passive: true });
+    return () => {
+      for (const ev of ['wheel', 'touchmove', 'keydown'] as const) window.removeEventListener(ev, yes);
+    };
+  }, []);
 
   // Drag with the mouse to pan a page that's bigger than the window.
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -707,6 +936,7 @@ export function Reader(props: ReaderProps) {
     if (!auto || paged) return;
     const el = scroller.current;
     if (!el) return;
+    holding.current = -1; // moving from here on: not held in place
     let pos = el.scrollTop;
     let last = performance.now();
     let raf = 0;
@@ -739,10 +969,10 @@ export function Reader(props: ReaderProps) {
     const el = endRef.current;
     if (!el || paged || !hasNext || !s.readerAutoNext) return;
     // Only once you've actually scrolled through (a short chapter whose pages are still loading shouldn't skip ahead).
-    const io = new IntersectionObserver(([en]) => setNextIn(en.isIntersecting && (scroller.current?.scrollTop ?? 0) > 300 ? 1 : null), { threshold: 0.6 });
+    const io = new IntersectionObserver(([en]) => setNextIn(en.isIntersecting && (moved.current || auto) && (scroller.current?.scrollTop ?? 0) > 300 ? 1 : null), { threshold: 0.6 });
     io.observe(el);
     return () => io.disconnect();
-  }, [paged, hasNext, s.readerAutoNext, pages]);
+  }, [paged, hasNext, s.readerAutoNext, pages, auto]);
   useEffect(() => {
     if (nextIn == null) return;
     if (nextIn <= 0) {
@@ -758,7 +988,7 @@ export function Reader(props: ReaderProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'SELECT' || (tag === 'BUTTON' && e.key === ' ')) return;
       if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         return zoomTo(zoomRef.current * 1.25);
@@ -777,12 +1007,18 @@ export function Reader(props: ReaderProps) {
       if (e.key === 'g') return setOverview((v) => !v);
       const fwd = rtl ? 'ArrowLeft' : 'ArrowRight';
       const back = rtl ? 'ArrowRight' : 'ArrowLeft';
-      if (e.key === fwd || e.key === 'PageDown' || (e.key === ' ' && paged) || (paged && e.key === 'ArrowDown')) {
+      if (e.key === fwd || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey) || (paged && e.key === 'ArrowDown')) {
         e.preventDefault();
         step(1);
-      } else if (e.key === back || e.key === 'PageUp' || (paged && e.key === 'ArrowUp')) {
+      } else if (e.key === back || e.key === 'PageUp' || e.key === ' ' || (paged && e.key === 'ArrowUp')) {
         e.preventDefault();
         step(-1);
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        scroller.current?.scrollBy({ top: (e.key === 'ArrowDown' ? 0.25 : -0.25) * scroller.current.clientHeight, behavior: 'smooth' });
+      } else if (pages && (e.key === 'Home' || e.key === 'End')) {
+        e.preventDefault();
+        jumpTo(e.key === 'Home' ? 0 : lastIdx);
       } else if (e.key === 'Escape') {
         if (overview) setOverview(false);
         else if (modeMenu) setModeMenu(false);
@@ -820,8 +1056,7 @@ export function Reader(props: ReaderProps) {
     let forward = pos >= 0.65;
     if (zones === 'reversed') forward = !forward;
     setUi(false);
-    if (paged) step(forward ? 1 : -1);
-    else scroller.current?.scrollBy({ top: (forward ? 0.85 : -0.6) * scroller.current.clientHeight, behavior: 'smooth' });
+    step(forward ? 1 : -1, forward ? 0.85 : 0.6);
   };
   /** Where the tap landed across the screen, left (0) → right (1). */
   const tapPos = (e: React.MouseEvent) => {
@@ -847,7 +1082,7 @@ export function Reader(props: ReaderProps) {
   }, [spreads, spreadIdx, ratios, fit, vp, zoom]);
 
   const onRatio = (i: number) => (r: number) => setRatios((prev) => (prev[i] === r ? prev : { ...prev, [i]: r }));
-  const filter = `contrast(${s.readerContrast}) ${s.readerNight ? `sepia(${s.readerNight * 0.55}) brightness(${1 - s.readerNight * 0.2})` : ''}`;
+  const filter = `${(s.readerBright ?? 1) < 1 ? `brightness(${s.readerBright}) ` : ''}${s.readerColor === 'gray' ? 'grayscale(1) ' : s.readerColor === 'invert' ? 'invert(1) hue-rotate(180deg) ' : ''}contrast(${s.readerContrast}) ${s.readerNight ? `sepia(${s.readerNight * 0.55}) brightness(${1 - s.readerNight * 0.2})` : ''}`;
 
   const chapters = online ? props.chapters : null;
   const pannable = zoom > 1.01 || (paged && fit !== 'screen');
@@ -868,6 +1103,7 @@ export function Reader(props: ReaderProps) {
             <b>Can't open this chapter</b>
             <span>{error}</span>
             <div className="row-actions">
+              <button className="btn primary" onClick={() => (online && forgetPages(props.extId, ch!.id), setAttempt((n) => n + 1))}>Try again</button>
               <button className="btn glass" onClick={close}>Close</button>
             </div>
           </div>
@@ -889,14 +1125,17 @@ export function Reader(props: ReaderProps) {
         >
           <div className={cx('spread', rtl && 'rtl', spreads[spreadIdx]?.length === 2 && 'two')}>
             {(spreads[spreadIdx] ?? []).map((i, k) => (
-              <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} className="rpage" style={pageSizes[k]} eager />
+              <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} onDead={renew} className="rpage" style={pageSizes[k]} />
             ))}
           </div>
           {/* keep neighbours decoded for instant turns */}
           <div className="preload" aria-hidden>
-            {[spreadIdx + 1, spreadIdx - 1].flatMap((si) => spreads[si] ?? []).map((i) => (
-              <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} eager />
-            ))}
+            {[spreadIdx + 1, spreadIdx - 1]
+              .flatMap((si) => spreads[si] ?? [])
+              .filter(shows)
+              .map((i) => (
+                <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} />
+              ))}
           </div>
         </div>
       ) : (
@@ -910,8 +1149,13 @@ export function Reader(props: ReaderProps) {
           onPointerUp={onPointerUp}
           onPointerCancel={onPointerUp}
         >
+          {hasPrev && (
+            <button className="btn sm ghost chapter-start" onClick={(e) => (e.stopPropagation(), goChapter(-1, 'end'))}>
+              <IChevronL size={14} /> Chapter {props.kind === 'online' ? props.chapters[props.index - 1].number : props.queue[queueIdx - 1].episode}
+            </button>
+          )}
           {pages.map((src, i) => (
-            <PageImg key={src} src={src} index={i} crop={s.readerCrop} onRatio={onRatio(i)} className="rpage" eager={Math.abs(i - page) <= 2} />
+            <PageImg key={src} src={src} index={i} crop={s.readerCrop} show={shows(i)} ratio={ratios[i] ?? usual} onRatio={onRatio(i)} onDead={renew} className="rpage" />
           ))}
           <div className="chapter-end" ref={endRef}>
             <b>End of chapter {number}</b>
@@ -964,7 +1208,7 @@ export function Reader(props: ReaderProps) {
             <select
               className="ch-select"
               value={(props as Extract<ReaderProps, { kind: 'online' }>).index}
-              onChange={(e) => openReader({ ...(props as Extract<ReaderProps, { kind: 'online' }>), index: Number(e.target.value) })}
+              onChange={(e) => openReader({ ...(props as Extract<ReaderProps, { kind: 'online' }>), index: Number(e.target.value), at: undefined })}
               title="Go to chapter"
             >
               {chapters.map((c, i) => (
@@ -993,126 +1237,181 @@ export function Reader(props: ReaderProps) {
 
       {menu && (
         <div className="reader-menu glass strong" onClick={(e) => e.stopPropagation()}>
-          <div className="field">
-            <span>Reading mode {seriesMode ? '(this series)' : autoMode ? '(long strips detected)' : '(default)'}</span>
-            <Segmented<ReaderMode> size="sm" value={mode} onChange={setMode} options={READER_MODES.map((m) => ({ value: m.value, label: m.short }))} />
-            <ModeScope seriesMode={seriesMode} defaultMode={s.readerMode} mode={mode} onMakeDefault={makeDefault} onUseDefault={useDefault} />
-          </div>
-          {paged ? (
-            <div className="field">
-              <span>Page fit</span>
-              <Segmented<ReaderFit>
-                size="sm"
-                value={fit}
-                onChange={(v) => updateSettings({ readerFit: v })}
-                options={[
-                  { value: 'screen', label: 'Whole page' },
-                  { value: 'width', label: 'Width' },
-                  { value: 'height', label: 'Height' },
-                ]}
-              />
-            </div>
-          ) : (
+          <Segmented
+            size="sm"
+            value={menuTab}
+            onChange={setMenuTab}
+            options={[
+              { value: 'layout', label: 'Layout' },
+              { value: 'picture', label: 'Picture' },
+              { value: 'controls', label: 'Controls' },
+            ]}
+          />
+          {menuTab === 'layout' && (
             <>
-              <label className="field">
-                <span>Page width: {s.readerWidth ?? 900}px</span>
-                <input type="range" min={400} max={2400} step={50} value={s.readerWidth ?? 900} onChange={(e) => updateSettings({ readerWidth: Number(e.target.value) })} />
-              </label>
-              <label className="field">
-                <span>Gap between pages: {s.readerGap}px</span>
-                <input type="range" min={0} max={40} value={s.readerGap} onChange={(e) => updateSettings({ readerGap: Number(e.target.value) })} />
-              </label>
-              <label className="field">
-                <span>Auto-scroll speed: {s.readerAutoSpeed ?? 120} px/s</span>
-                <input type="range" min={20} max={600} step={10} value={s.readerAutoSpeed ?? 120} onChange={(e) => updateSettings({ readerAutoSpeed: Number(e.target.value) })} />
-              </label>
+              <div className="field">
+                <span>Reading mode {seriesMode ? '(this series)' : autoMode ? '(long strips detected)' : '(default)'}</span>
+                <Segmented<ReaderMode> size="sm" value={mode} onChange={setMode} options={READER_MODES.map((m) => ({ value: m.value, label: m.short }))} />
+                <ModeScope seriesMode={seriesMode} defaultMode={s.readerMode} mode={mode} onMakeDefault={makeDefault} onUseDefault={useDefault} />
+              </div>
+              {paged ? (
+                <div className="field">
+                  <span>Page fit</span>
+                  <Segmented<ReaderFit>
+                    size="sm"
+                    value={fit}
+                    onChange={(v) => updateSettings({ readerFit: v })}
+                    options={[
+                      { value: 'screen', label: 'Whole page' },
+                      { value: 'width', label: 'Width' },
+                      { value: 'height', label: 'Height' },
+                    ]}
+                  />
+                </div>
+              ) : (
+                <>
+                  <label className="field">
+                    <span>Page width: {s.readerWidth ?? 900}px</span>
+                    <input type="range" min={400} max={2400} step={50} value={s.readerWidth ?? 900} onChange={(e) => updateSettings({ readerWidth: Number(e.target.value) })} />
+                  </label>
+                  <label className="field">
+                    <span>Gap between pages: {s.readerGap}px</span>
+                    <input type="range" min={0} max={40} value={s.readerGap} onChange={(e) => updateSettings({ readerGap: Number(e.target.value) })} />
+                  </label>
+                </>
+              )}
+              {mode === 'double' && (
+                <div className="field row">
+                  <span>Shift the pairs by one page</span>
+                  <Toggle checked={shift} onChange={setShift} />
+                </div>
+              )}
+              <div className="field row">
+                <span>Crop white margins</span>
+                <Toggle checked={s.readerCrop} onChange={(v) => updateSettings({ readerCrop: v })} />
+              </div>
+              <div className="field row">
+                <span>Page number while reading</span>
+                <Toggle checked={s.readerPageNum ?? true} onChange={(v) => updateSettings({ readerPageNum: v })} />
+              </div>
             </>
           )}
-          <label className="field">
-            <span>Contrast: {Math.round(s.readerContrast * 100)}%</span>
-            <input type="range" min={1} max={1.6} step={0.05} value={s.readerContrast} onChange={(e) => updateSettings({ readerContrast: Number(e.target.value) })} />
-          </label>
-          <label className="field">
-            <span>Night tint: {Math.round(s.readerNight * 100)}%</span>
-            <input type="range" min={0} max={1} step={0.05} value={s.readerNight} onChange={(e) => updateSettings({ readerNight: Number(e.target.value) })} />
-          </label>
-          <div className="field row">
-            <span>Crop white margins</span>
-            <Toggle checked={s.readerCrop} onChange={(v) => updateSettings({ readerCrop: v })} />
-          </div>
-          <div className="field">
-            <span>Background</span>
-            <Segmented
-              size="sm"
-              value={s.readerBg ?? 'black'}
-              onChange={(v) => updateSettings({ readerBg: v })}
-              options={[
-                { value: 'black', label: 'Black' },
-                { value: 'gray', label: 'Grey' },
-                { value: 'white', label: 'White' },
-              ]}
-            />
-          </div>
-          {paged && (
-            <div className="field">
-              <span>Tap zones</span>
-              <Segmented
-                size="sm"
-                value={s.readerTapZones ?? 'normal'}
-                onChange={(v) => updateSettings({ readerTapZones: v })}
-                options={[
-                  { value: 'normal', label: 'Normal' },
-                  { value: 'reversed', label: 'Reversed' },
-                  { value: 'off', label: 'Off' },
-                ]}
-              />
-            </div>
+          {menuTab === 'picture' && (
+            <>
+              <label className="field">
+                <span>Brightness: {Math.round((s.readerBright ?? 1) * 100)}%</span>
+                <input type="range" min={0.3} max={1} step={0.05} value={s.readerBright ?? 1} onChange={(e) => updateSettings({ readerBright: Number(e.target.value) })} />
+              </label>
+              <label className="field">
+                <span>Contrast: {Math.round(s.readerContrast * 100)}%</span>
+                <input type="range" min={1} max={1.6} step={0.05} value={s.readerContrast} onChange={(e) => updateSettings({ readerContrast: Number(e.target.value) })} />
+              </label>
+              <label className="field">
+                <span>Night tint: {Math.round(s.readerNight * 100)}%</span>
+                <input type="range" min={0} max={1} step={0.05} value={s.readerNight} onChange={(e) => updateSettings({ readerNight: Number(e.target.value) })} />
+              </label>
+              <div className="field">
+                <span>Colours</span>
+                <Segmented size="sm" value={s.readerColor ?? 'normal'} onChange={(v) => updateSettings({ readerColor: v })} options={READER_COLORS} />
+              </div>
+              <div className="field">
+                <span>Background</span>
+                <Segmented
+                  size="sm"
+                  value={s.readerBg ?? 'black'}
+                  onChange={(v) => updateSettings({ readerBg: v })}
+                  options={[
+                    { value: 'black', label: 'Black' },
+                    { value: 'gray', label: 'Grey' },
+                    { value: 'white', label: 'White' },
+                  ]}
+                />
+              </div>
+            </>
           )}
-          <div className="field row">
-            <span>Page number while reading</span>
-            <Toggle checked={s.readerPageNum ?? true} onChange={(v) => updateSettings({ readerPageNum: v })} />
-          </div>
-          {!paged && (
-            <div className="field row">
-              <span>Go on to the next chapter by itself</span>
-              <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
-            </div>
+          {menuTab === 'controls' && (
+            <>
+              <div className="field">
+                <span>Going back from a chapter's first page</span>
+                <Segmented size="sm" value={s.readerBackTo ?? 'page'} onChange={(v) => updateSettings({ readerBackTo: v })} options={READER_BACK_TO} />
+              </div>
+              <div className="field">
+                <span>{window.lumina.volumeKeys ? 'The phone’s back button' : 'The mouse’s back button'}</span>
+                <Segmented size="sm" value={s.readerBackButton ?? 'close'} onChange={(v) => updateSettings({ readerBackButton: v })} options={READER_BACK_BUTTON} />
+              </div>
+              <div className="field">
+                <span>Tap zones</span>
+                <Segmented
+                  size="sm"
+                  value={s.readerTapZones ?? 'normal'}
+                  onChange={(v) => updateSettings({ readerTapZones: v })}
+                  options={[
+                    { value: 'normal', label: 'Normal' },
+                    { value: 'reversed', label: 'Reversed' },
+                    { value: 'off', label: 'Off' },
+                  ]}
+                />
+              </div>
+              {window.lumina.volumeKeys && (
+                <div className="field row">
+                  <span>Volume keys turn pages</span>
+                  <Toggle checked={!!s.readerVolumeKeys} onChange={(v) => updateSettings({ readerVolumeKeys: v })} />
+                </div>
+              )}
+              {!paged && (
+                <>
+                  <div className="field row">
+                    <span>Go on to the next chapter by itself</span>
+                    <Toggle checked={!!s.readerAutoNext} onChange={(v) => updateSettings({ readerAutoNext: v })} />
+                  </div>
+                  <label className="field">
+                    <span>Auto-scroll speed: {s.readerAutoSpeed ?? 120} px/s</span>
+                    <input type="range" min={20} max={600} step={10} value={s.readerAutoSpeed ?? 120} onChange={(e) => updateSettings({ readerAutoSpeed: Number(e.target.value) })} />
+                  </label>
+                </>
+              )}
+              <label className="field">
+                <span>Pages to load ahead: {s.readerPrefetch}</span>
+                <input type="range" min={1} max={12} value={s.readerPrefetch} onChange={(e) => updateSettings({ readerPrefetch: Number(e.target.value) })} />
+              </label>
+              <div className="reader-keys small muted desktop-only">
+                <b>Keys</b> {vertical ? '↑ ↓' : '← →'} or Space turn page · Home / End first and last page · N / P chapter · M reading mode · G all pages · + − 0 zoom
+                {paged ? ' · mouse wheel turns pages' : ' · A auto-scroll'} · F fullscreen
+              </div>
+            </>
           )}
-          <label className="field">
-            <span>Pages to preload: {s.readerPrefetch}</span>
-            <input type="range" min={1} max={8} value={s.readerPrefetch} onChange={(e) => updateSettings({ readerPrefetch: Number(e.target.value) })} />
-          </label>
-          <div className="reader-keys small muted">
-            <b>Keys</b> {vertical ? '↑ ↓' : '← →'} turn page · M reading mode · G all pages · + − 0 zoom · Ctrl + wheel zoom at cursor · double-click zoom · drag to pan
-            {paged ? ' · swipe to turn (touch)' : ' · A auto-scroll'} · N / P chapter · F fullscreen
-          </div>
         </div>
       )}
 
       {pages && (
         <div className="reader-bottom glass strong" onClick={(e) => e.stopPropagation()}>
-          <button className="icon-btn" disabled={!hasPrev} onClick={() => goChapter(-1)} title="Previous chapter (P)">
-            <IChevronL size={20} />
-          </button>
-          <span className="small page-count">{page + 1}</span>
-          <input
-            className={cx('page-slider', rtl && 'rtl')}
-            type="range"
-            min={0}
-            max={lastIdx}
-            value={page}
-            onChange={(e) => {
-              const i = Number(e.target.value);
-              setPage(i);
-              if (!paged) scroller.current?.querySelector(`[data-index="${i}"]`)?.scrollIntoView();
-            }}
-            aria-label="Page"
-          />
-          <span className="small page-count">{pages.length}</span>
-          <button className="icon-btn" disabled={!hasNext} onClick={() => goChapter(1)} title="Next chapter (N)">
-            <IChevronR size={20} />
-          </button>
+          <div className={cx('bar-nav', rtl && 'rtl')}>
+            <button className="icon-btn" disabled={!hasPrev} onClick={() => goChapter(-1)} title="Previous chapter (P)">
+              <IPrev size={18} />
+            </button>
+            <button className="icon-btn" disabled={!hasPrev && spreadIdx === 0 && page === 0} onClick={() => step(-1)} title="Back a page">
+              <IChevronL size={20} />
+            </button>
+            <span className="small page-count">{page + 1}</span>
+            <input
+              className={cx('page-slider', rtl && 'rtl')}
+              type="range"
+              min={0}
+              max={lastIdx}
+              value={page}
+              onChange={(e) => jumpTo(Number(e.target.value))}
+              aria-label="Page"
+            />
+            <span className="small page-count">{pages.length}</span>
+            <button className="icon-btn" disabled={!hasNext && atEnd} onClick={() => step(1)} title="Next page">
+              <IChevronR size={20} />
+            </button>
+            <button className="icon-btn" disabled={!hasNext} onClick={() => goChapter(1)} title="Next chapter (N)">
+              <INext size={18} />
+            </button>
+          </div>
           <span className="bar-sep" />
+          <div className="bar-tools">
           <button className={cx('mode-btn', modeMenu && 'active')} onClick={() => setModeMenu(!modeMenu)} title="Reading mode (M)">
             <IBook size={16} /> <span>{modeInfo.short}</span>
           </button>
@@ -1134,6 +1433,7 @@ export function Reader(props: ReaderProps) {
               <IScrollDown size={19} />
             </button>
           )}
+          </div>
         </div>
       )}
 

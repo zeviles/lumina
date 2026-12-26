@@ -1,3 +1,4 @@
+import { SourceImg } from './Cover';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Audio, ExtChapter, ExtEpisode } from '../types';
 import { type Media } from '../lib/anilist';
@@ -214,7 +215,7 @@ export function SeriesDialog({ media, open, kind, start = 'this', unseenOnly = f
                       }}
                     >
                       <span className="sd-box">{on && <ICheck size={13} />}</span>
-                      {x.cover ? <img src={x.cover} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span className="sd-noart" />}
+                      <SourceImg src={x.cover} wide={36} none={<span className="sd-noart" />} />
                       <span className="sd-body">
                         <b>{x.group === 'season' && items.length > 1 && !manga ? x.label : x.title}</b>
                         <span className="muted small">

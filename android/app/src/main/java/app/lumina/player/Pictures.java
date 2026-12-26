@@ -1,0 +1,429 @@
+package app.lumina.player;
+
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.webkit.CookieManager;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+import okhttp3.Call;
+import okhttp3.OkHttpClient;
+import okhttp3.Request;
+import okhttp3.Response;
+
+/**
+ * Pictures: covers and manga pages.
+ *   - One download per picture, shared by everyone who asks for it, and shown while it is still arriving.
+ *   - Kept in the app's cache folder: covers (big ones made smaller) and the last pages read, so both show at
+ *     once the next time, offline too. The WebView's own cache holds only about 20 MB for everything.
+ * The desktop does the same in electron/pictures.ts: keep the rules of both alike.
+ */
+final class Pictures {
+    /** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
+    private static final long LEFT_MS = 1500;
+    private static final int ITEM_MAX = 16 * 1024 * 1024;
+    /** Covers bigger than this are kept as a smaller copy. */
+    private static final int SHRINK_FROM = 90 * 1024;
+    private static final int COVER_WIDE = 480;
+
+    /** HTTP/2 where the site has it: many covers over one connection. */
+    private static final OkHttpClient client = new OkHttpClient.Builder()
+        .dns(app.lumina.apkhost.FallbackDns.INSTANCE)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .build();
+
+    private final Shelf covers;
+    private final Shelf pages;
+    private final Map<String, Flight> flights = new HashMap<>();
+    private final ExecutorService net = Executors.newCachedThreadPool();
+    private final ScheduledExecutorService later = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService shrink = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "lumina-covers");
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
+
+    Pictures(File cacheDir) {
+        covers = new Shelf(new File(cacheDir, "covers"), 150L * 1024 * 1024);
+        pages = new Shelf(new File(cacheDir, "pages"), 120L * 1024 * 1024);
+    }
+
+    void coverSpace(long mb) {
+        covers.max = Math.max(20, mb) * 1024 * 1024;
+        net.execute(covers::trim);
+    }
+
+    long used() {
+        return covers.used() + pages.used();
+    }
+
+    void clear() {
+        covers.clear();
+        pages.clear();
+    }
+
+    /** Answers one request of the page. `head` writes the response headers (status, type, length or -1). */
+    interface Head {
+        void write(int status, String type, long length) throws IOException;
+    }
+
+    void serve(boolean cover, String ck, String url, Map<String, String> headers, OutputStream out, Head head) throws IOException {
+        Shelf shelf = cover ? covers : pages;
+        String name = sha1(ck);
+        byte[] had = shelf.read(name);
+        if (had != null) {
+            String type = typeOf(had, had.length);
+            head.write(200, type.isEmpty() ? "image/jpeg" : type, had.length);
+            out.write(had);
+            return;
+        }
+        Flight f;
+        synchronized (flights) {
+            String key = (cover ? "c " : "p ") + ck;
+            f = flights.get(key);
+            if (f == null || f.failed()) {
+                f = new Flight(key, cover, name, url, headers);
+                flights.put(key, f);
+                net.execute(f);
+            }
+            f.join();
+        }
+        try {
+            f.send(out, head);
+        } finally {
+            f.leave();
+        }
+    }
+
+    /** One picture on its way: whoever asks for it meanwhile reads along. */
+    private final class Flight implements Runnable {
+        final String key, name, url;
+        final boolean cover;
+        final Map<String, String> headers;
+        private byte[] buf = new byte[32 * 1024];
+        private int len = 0, readers = 0, status = 0;
+        private long length = -1;
+        private String type = "", error = "";
+        private boolean done = false, failed = false;
+        private volatile Call call;
+
+        Flight(String key, boolean cover, String name, String url, Map<String, String> headers) {
+            this.key = key;
+            this.cover = cover;
+            this.name = name;
+            this.url = url;
+            this.headers = headers == null ? Collections.emptyMap() : headers;
+        }
+
+        synchronized boolean failed() { return failed; }
+        synchronized void join() { readers++; }
+
+        void leave() {
+            synchronized (this) {
+                if (--readers > 0 || done || failed) return;
+            }
+            later.schedule(() -> {
+                synchronized (this) {
+                    if (readers > 0 || done || failed) return;
+                }
+                Call c = call;
+                if (c != null) c.cancel();
+            }, LEFT_MS, TimeUnit.MILLISECONDS);
+        }
+
+        private Response ask(String referer) throws IOException {
+            Request.Builder b = new Request.Builder().url(url);
+            boolean ua = false, cookie = false;
+            for (Map.Entry<String, String> h : headers.entrySet()) {
+                String k = h.getKey();
+                if (k.equalsIgnoreCase("range") || k.equalsIgnoreCase("accept-encoding") || k.equalsIgnoreCase("host")) continue;
+                ua |= k.equalsIgnoreCase("user-agent");
+                cookie |= k.equalsIgnoreCase("cookie");
+                try {
+                    b.header(k, h.getValue());
+                } catch (IllegalArgumentException ignored) { /* not a header that can be sent */ }
+            }
+            // MangaDex turns browsers away from its covers; an app that says who it is gets them.
+            if (url.startsWith("https://uploads.mangadex.org/covers/")) b.header("User-Agent", "Lumina");
+            else if (!ua) b.header("User-Agent", MediaServer.userAgent);
+            if (!cookie) {
+                String own = null;
+                try {
+                    own = CookieManager.getInstance().getCookie(url);
+                } catch (Exception ignored) { /* no WebView right now */ }
+                if (own != null && !own.isEmpty()) b.header("Cookie", own);
+            }
+            if (referer != null) b.header("Referer", referer);
+            Call c = client.newCall(b.build());
+            call = c;
+            return c.execute();
+        }
+
+        private boolean has(String name) {
+            for (String k : headers.keySet()) if (k.equalsIgnoreCase(name)) return true;
+            return false;
+        }
+
+        @Override
+        public void run() {
+            Response r = null;
+            try {
+                for (int go = 0; ; go++) {
+                    try {
+                        r = ask(null);
+                    } catch (IOException e) {
+                        Call c = call;
+                        if (go >= 1 || (c != null && c.isCanceled())) throw e;
+                        Thread.sleep(400);
+                        continue;
+                    }
+                    int s = r.code();
+                    if (go < 1 && (s == 408 || s == 425 || s == 429 || s >= 500)) {
+                        r.close();
+                        Thread.sleep(500);
+                        continue;
+                    }
+                    break;
+                }
+                // Refused without the site's own page as referrer (hot-link protection): asked again with it.
+                String ct = r.header("Content-Type", "");
+                if (cover && !has("referer") && (!r.isSuccessful() || ct.startsWith("text/html"))) {
+                    r.close();
+                    r = ask(r.request().url().resolve("/").toString());
+                    ct = r.header("Content-Type", "");
+                }
+                synchronized (this) {
+                    status = r.code();
+                    type = ct;
+                    length = r.body().contentLength();
+                    notifyAll();
+                }
+                try (InputStream in = r.body().byteStream()) {
+                    byte[] part = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(part)) != -1) {
+                        synchronized (this) {
+                            if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
+                            System.arraycopy(part, 0, buf, len, n);
+                            len += n;
+                            notifyAll();
+                        }
+                    }
+                }
+                finish(length >= 0 && len < length);
+                if (status == 200 && !failed() && len <= ITEM_MAX) keep();
+            } catch (Exception e) {
+                error = String.valueOf(e.getMessage());
+                finish(true);
+            } finally {
+                if (r != null) r.close();
+                synchronized (flights) {
+                    if (flights.get(key) == this) flights.remove(key);
+                }
+            }
+        }
+
+        private synchronized void finish(boolean bad) {
+            if (bad) failed = true;
+            else done = true;
+            notifyAll();
+        }
+
+        private void keep() {
+            final byte[] body = Arrays.copyOf(buf, len);
+            final String t = typeOf(body, len);
+            if (t.isEmpty()) return;
+            if (!cover) pages.save(name, body);
+            else if (len <= SHRINK_FROM || t.contains("svg") || t.contains("gif")) covers.save(name, body);
+            else shrink.execute(() -> covers.save(name, smaller(body)));
+        }
+
+        void send(OutputStream out, Head head) throws IOException {
+            int at = 0;
+            synchronized (this) {
+                while (status == 0 && !failed) pause();
+                if (status == 0) {
+                    head.write(502, "text/plain", 0);
+                    return;
+                }
+            }
+            head.write(status, type.isEmpty() ? "image/jpeg" : type, length);
+            while (true) {
+                byte[] b;
+                int to;
+                boolean end;
+                synchronized (this) {
+                    while (at >= len && !done && !failed) pause();
+                    b = buf;
+                    to = len;
+                    end = done || failed;
+                    if (failed && at >= to) throw new IOException(error);
+                }
+                if (to > at) {
+                    out.write(b, at, to - at);
+                    out.flush();
+                    at = to;
+                } else if (end) return;
+            }
+        }
+
+        private void pause() throws IOException {
+            try {
+                wait(30_000);
+            } catch (InterruptedException e) {
+                throw new IOException("interrupted");
+            }
+        }
+    }
+
+    private static byte[] smaller(byte[] body) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(body, 0, body.length, o);
+            if (o.outWidth <= 0) return body;
+            o.inSampleSize = Math.max(1, Integer.highestOneBit(o.outWidth / COVER_WIDE));
+            o.inJustDecodeBounds = false;
+            Bitmap b = BitmapFactory.decodeByteArray(body, 0, body.length, o);
+            if (b == null) return body;
+            if (b.getWidth() > COVER_WIDE) {
+                Bitmap s = Bitmap.createScaledBitmap(b, COVER_WIDE, Math.max(1, Math.round(b.getHeight() * (COVER_WIDE / (float) b.getWidth()))), true);
+                if (s != b) b.recycle();
+                b = s;
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64 * 1024);
+            b.compress(Bitmap.CompressFormat.JPEG, 82, out);
+            b.recycle();
+            return out.size() > 0 && out.size() < body.length ? out.toByteArray() : body;
+        } catch (Throwable e) { // out of memory too: kept as it is
+            return body;
+        }
+    }
+
+    /** What a picture is, from its first bytes: many hosts label them wrong or not at all. "" = not a picture. */
+    static String typeOf(byte[] b, int len) {
+        if (len < 12) return "";
+        int a = b[0] & 0xff, c = b[1] & 0xff;
+        if (a == 0xff && c == 0xd8) return "image/jpeg";
+        if (a == 0x89 && c == 0x50) return "image/png";
+        if (a == 0x47 && c == 0x49) return "image/gif";
+        if (a == 0x42 && c == 0x4d) return "image/bmp";
+        String t = new String(b, 0, Math.min(256, len), StandardCharsets.ISO_8859_1);
+        if (t.startsWith("RIFF") && t.startsWith("WEBP", 8)) return "image/webp";
+        if (t.startsWith("ftyp", 4) && (t.startsWith("avif", 8) || t.startsWith("avis", 8) || t.startsWith("mif1", 8))) return "image/avif";
+        if (t.trim().startsWith("<svg") || (t.trim().startsWith("<?xml") && t.contains("<svg"))) return "image/svg+xml";
+        return "";
+    }
+
+    static String sha1(String s) {
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-1").digest(s.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte x : d) sb.append(String.format("%02x", x));
+            return sb.toString();
+        } catch (Exception e) {
+            return Integer.toHexString(s.hashCode());
+        }
+    }
+
+    /** A folder of pictures with a size limit: the ones not seen for longest go first. */
+    private static final class Shelf {
+        final File dir;
+        volatile long max;
+        private long used = 0;
+        /** Name → size, least recently used first. */
+        private final LinkedHashMap<String, Long> list = new LinkedHashMap<>(256, 0.75f, true);
+        private boolean loaded = false;
+
+        Shelf(File dir, long max) {
+            this.dir = dir;
+            this.max = max;
+        }
+
+        private synchronized void load() {
+            if (loaded) return;
+            loaded = true;
+            dir.mkdirs();
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            // Read once: asking for a file's time while sorting can change the answer halfway.
+            Map<File, Long> at = new HashMap<>();
+            for (File f : files) at.put(f, f.lastModified());
+            Arrays.sort(files, (x, y) -> Long.compare(at.get(x), at.get(y)));
+            for (File f : files) {
+                if (f.getName().endsWith(".tmp")) {
+                    f.delete();
+                    continue;
+                }
+                list.put(f.getName(), f.length());
+                used += f.length();
+            }
+        }
+
+        byte[] read(String name) {
+            load();
+            synchronized (this) {
+                if (list.get(name) == null) return null;
+            }
+            File f = new File(dir, name);
+            try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
+                byte[] b = new byte[(int) r.length()];
+                r.readFully(b);
+                if (b.length > 0) {
+                    if (System.currentTimeMillis() - f.lastModified() > 86400_000L) f.setLastModified(System.currentTimeMillis());
+                    return b;
+                }
+            } catch (IOException ignored) { /* Android cleared the cache folder */ }
+            drop(name);
+            return null;
+        }
+
+        void save(String name, byte[] body) {
+            load();
+            try {
+                dir.mkdirs();
+                File tmp = File.createTempFile(name, ".tmp", dir);
+                try (FileOutputStream o = new FileOutputStream(tmp)) {
+                    o.write(body);
+                }
+                if (!tmp.renameTo(new File(dir, name))) {
+                    tmp.delete();
+                    return;
+                }
+                synchronized (this) {
+                    Long had = list.put(name, (long) body.length);
+                    used += body.length - (had == null ? 0 : had);
+                }
+                trim();
+            } catch (IOException ignored) { /* no room: shown, not kept */ }
+        }
+
+        private synchronized void drop(String name) {
+            Long size = list.remove(name);
+            if (size != null) used -= size;
+            new File(dir, name).delete();
+        }
+
+        synchronized void trim() {
+            load();
+            if (used <= max) return;
+            for (String n : new ArrayList<>(list.keySet())) {
+                if (used <= max * 0.9) break;
+                drop(n);
+            }
+        }
+
+        synchronized long used() {
+            load();
+            return used;
+        }
+
+        synchronized void clear() {
+            load();
+            for (String n : new ArrayList<>(list.keySet())) drop(n);
+        }
+    }
+}

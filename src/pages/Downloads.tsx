@@ -1,3 +1,4 @@
+import { SourceImg } from '../components/Cover';
 import { useEffect, useMemo, useState } from 'react';
 import type { DownloadTask } from '../types';
 import { navigate, openPlayer, openReader } from '../nav';
@@ -48,13 +49,7 @@ type Dialog = { kind: 'schedule' | 'delete'; tasks: DownloadTask[]; title?: stri
 
 /** Cover art, or the title's first letter while offline without it. */
 function Art({ src, title }: { src?: string; title: string }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [src]);
-  return src && !failed ? (
-    <img src={src} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
-  ) : (
-    <span className="dlx-noart" aria-hidden="true">{title.trim().charAt(0).toUpperCase() || '?'}</span>
-  );
+  return <SourceImg src={src} none={<span className="dlx-noart" aria-hidden="true">{title.trim().charAt(0).toUpperCase() || '?'}</span>} />;
 }
 
 /** Finished marks and automatic deletions of every download, worked out together. */
@@ -548,7 +543,7 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
       {more && <SeriesDialog kind={manga ? 'manga' : 'anime'} media={more} start="seasons" onClose={() => setMore(null)} />}
       <section className="dlx-hero">
         <div className="dlx-hero-bg" aria-hidden="true">
-          {first.cover && <img src={first.cover} alt="" referrerPolicy="no-referrer" />}
+          <SourceImg src={first.cover} none={null} />
         </div>
         <div className="dlx-hero-art">
           <Art src={first.cover} title={first.title} />

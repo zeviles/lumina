@@ -4,7 +4,7 @@ import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capac
 import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
-import { foreignInstall, loneScript, readMark } from '../lib/foreign';
+import { foreignInstall, ownOrForeign, loneScript, readMark } from '../lib/foreign';
 import { EXT_METHODS, indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../lib/repoParse';
 import { base64Bytes } from '../lib/pbRepo';
 import { checkNotBlockPage, getWithFallback, githubMirrors, isReachError } from '../lib/netFallback';
@@ -14,7 +14,9 @@ import { getState } from '../state';
 interface NativePlugin {
   cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; later?: boolean; refused?: boolean; userAgent: string; cookie: string }>;
   cfMayShow(o: { watching?: boolean; host?: string }): Promise<void>;
-  startServer(): Promise<{ port: number }>;
+  startServer(): Promise<{ port: number; coverPort: number }>;
+  pictures(o: { act: 'usage' | 'clear' | 'limit'; mb?: number }): Promise<{ used: number }>;
+  setVolumeKeys(o: { on: boolean }): Promise<void>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
   anilistBrowserLogin(o: { clientId: string }): Promise<{ token: string }>;
@@ -40,6 +42,7 @@ interface NativePlugin {
   dlList(): Promise<{ tasks: string }>;
   dlSpace(): Promise<{ free: number; total: number }>;
   addListener(event: 'dlUpdate', cb: (e: { task: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'volumeKey', cb: (e: { dir: 1 | -1 }) => void): Promise<PluginListenerHandle>;
   addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
   updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
   updateInstall(o: { path: string }): Promise<void>;
@@ -479,12 +482,25 @@ function sure<T>(ask: () => Promise<T>): Promise<T> {
 }
 
 export async function installAndroidBridge() {
-  const { port } = await sure(() => Native.startServer());
+  const { port, coverPort } = await sure(() => Native.startServer());
   const base = `http://127.0.0.1:${port}`;
   document.documentElement.classList.add('touch-device');
 
+  let onVolume: ((dir: 1 | -1) => void) | null = null;
+  void Native.addListener('volumeKey', (e) => onVolume?.(e.dir));
+
   window.lumina = {
     platform: 'android',
+    coverBase: `http://127.0.0.1:${coverPort}/proxy/`,
+    storage: {
+      usage: async () => ({ covers: (await Native.pictures({ act: 'usage' })).used, web: 0 }),
+      clear: async () => void (await Native.pictures({ act: 'clear' })),
+      limit: (mb) => void Native.pictures({ act: 'limit', mb }).catch(() => {}),
+    },
+    volumeKeys: (cb) => {
+      onVolume = cb;
+      void Native.setVolumeKeys({ on: !!cb }).catch(() => {});
+    },
     proxyBase: `${base}/proxy/`,
     // MangaDex and Open Library (volume covers): natively, as the desktop does from its main process, since
     // MangaDex refuses requests from the app's web origin.
@@ -567,7 +583,10 @@ export async function installAndroidBridge() {
         };
         let code: string;
         if (meta.format) ({ meta, code } = await foreignInstall(meta, httpText, check));
-        else await check((code = await httpText(meta.script)));
+        else {
+          await check((code = await httpText(meta.script)));
+          ({ meta, code } = await ownOrForeign(meta, code));
+        }
         await Preferences.set({ key: `extcode:${meta.id}`, value: code });
         forgetExtCode(meta.id);
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });

@@ -1,7 +1,8 @@
+import { SourceImg } from './Cover';
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
-import { cacheKeys, peekSaved, playableUrl, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
+import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
 import { prepareEpisode } from '../lib/autoSource';
 import { downloadChapter, downloadEpisode, downloadProblem, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
@@ -568,34 +569,16 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
   );
 }
 
-/**
- * A volume cover, through the app's media proxy: MangaDex's image host turns away web views (a bot check),
- * and the proxy keeps images in memory, so covers seen once come back instantly.
- */
-const volCoverUrls = new Map<string, Promise<string>>();
-function VolCover({ url }: { url: string }) {
-  const [src, setSrc] = useState('');
-  useEffect(() => {
-    let alive = true;
-    let p = volCoverUrls.get(url);
-    if (!p) volCoverUrls.set(url, (p = playableUrl(url, { 'User-Agent': 'Lumina', Referer: 'https://mangadex.org/' }).catch(() => url)));
-    void p.then((u) => alive && setSrc(u));
-    return () => {
-      alive = false;
-    };
-  }, [url]);
-  return src ? <img src={src} alt="" loading="lazy" decoding="async" /> : null;
-}
+/** A volume cover. */
+const VolCover = ({ url }: { url: string }) => <SourceImg src={url} wide={120} none={null} />;
 
 /** An episode's screenshot; until one exists, the series art stands in (dimmed, with the number on top). */
 function EpThumb({ src, art, n }: { src?: string; art?: string; n: number }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [src]);
-  const url = src && !failed ? src : art;
-  if (!url) return <div className="ep-num">{n}</div>;
+  const stand = art ? <SourceImg src={art} wide={128} none={null} /> : null;
+  if (!src && !art) return <div className="ep-num">{n}</div>;
   return (
-    <div className={cx('ep-thumb', url !== src && 'fallback')}>
-      <img src={url} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => (url === src ? setFailed(true) : undefined)} />
+    <div className={cx('ep-thumb', !src && 'fallback')}>
+      {src ? <SourceImg src={src} wide={128} none={stand} /> : stand}
       <span className="ep-thumb-num">{n}</span>
     </div>
   );

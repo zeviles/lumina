@@ -2,6 +2,10 @@
 import type { ContentType, ExtMeta, RepoResult } from '../types';
 import { foreignCandidates, parseForeign, sisterIndex } from './foreign';
 import { isPbUrl, parsePbRepo } from './pbRepo';
+import { anyExtensions, readGithubTree, readJson, repoLinks } from './repoAny';
+import { scriptFormat } from './foreign';
+
+const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
 /**
  * Lumina repository index (index.json):
@@ -34,6 +38,12 @@ export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): Re
       indexUrl,
       repoUrl,
     );
+  }
+  // Entries with other field names than the ones known here.
+  const known = Array.isArray(data?.extensions) && data.extensions.some((x: any) => x?.id && x?.script);
+  if (!known && data && typeof data === 'object') {
+    const any = anyExtensions(data, indexUrl, repoUrl, str(data.name ?? data.title) || repoNameFromUrl(indexUrl, 'extensions'));
+    if (any) return { url: repoUrl, name: any[0].repoName!, website: str(data.website) || undefined, ...(any.every((e) => e.apk) ? { apk: any[0].apk } : {}), extensions: any };
   }
   if (!data || typeof data !== 'object' || !Array.isArray(data.extensions)) {
     // Any other JSON that links to APKs (future or unusual index formats).
@@ -324,6 +334,14 @@ export async function loadRepo(
   depth = 0,
 ): Promise<RepoResult> {
   let firstErr: unknown;
+  /** A list of repositories: all of them, as one. */
+  const many = async (links: string[], from: string): Promise<RepoResult | null> => {
+    if (!links.length || depth > 0) return null;
+    const got = await Promise.all(links.slice(0, 30).map((u) => loadRepo(indexCandidates(resolveRemoteRepoUrl(u)), get, repoUrl, getBytes, depth + 1).catch(() => null)));
+    const seen = new Set<string>();
+    const extensions = got.flatMap((r) => r?.extensions ?? []).filter((e) => !seen.has(e.id) && seen.add(e.id));
+    return extensions.length ? { url: repoUrl, name: repoNameFromUrl(from, 'list of repositories'), extensions } : null;
+  };
   const pb = (bytes: Uint8Array, idx: string) =>
     parsePbRepo(bytes, idx, repoUrl, {
       loadNested: (u) => loadRepo(indexCandidates(resolveRemoteRepoUrl(u)), get, u, getBytes, depth + 1),
@@ -345,8 +363,10 @@ export async function loadRepo(
       }
       let data: unknown;
       try {
-        data = JSON.parse(text);
+        data = readJson(text);
       } catch {
+        const list = await many(/<html|<!doctype/i.test(text) ? [] : repoLinks(text), idx);
+        if (list) return list;
         // Not JSON: a web page. Follow a link to an index, or list the APKs it links to.
         if (!/<html|<a\s|<!doctype/i.test(text)) {
           throw new Error('The repository link did not return JSON. Check the URL (it should point to an index.json or index.min.json).');
@@ -354,7 +374,7 @@ export async function loadRepo(
         const { apks, indexes } = linksInPage(text, idx);
         for (const ix of indexes.slice(0, 3)) {
           try {
-            const found = JSON.parse(await get(ix));
+            const found = readJson(await get(ix));
             return (await parseForeign(found, ix, repoUrl, get)) ?? parseRepoIndex(found, ix, repoUrl);
           } catch {
             /* try the next link */
@@ -366,11 +386,19 @@ export async function loadRepo(
       if (foreign) {
         // Mangayomi keeps anime and manga apart: both belong to the repository you added.
         const sister = foreign.extensions[0].format === 'mangayomi' ? sisterIndex(idx) : null;
-        const more = sister ? await get(sister).then((t) => parseForeign(JSON.parse(t), sister, repoUrl, get), () => null).catch(() => null) : null;
+        const more = sister ? await get(sister).then((t) => parseForeign(readJson(t), sister, repoUrl, get), () => null).catch(() => null) : null;
         if (more) foreign.extensions.push(...more.extensions.filter((e) => !foreign.extensions.some((x) => x.id === e.id)));
         return foreign;
       }
-      const r = parseRepoIndex(data, idx, repoUrl);
+      let r: RepoResult;
+      try {
+        r = parseRepoIndex(data, idx, repoUrl);
+        if (!r.extensions.length) throw new Error('This repository is empty right now.');
+      } catch (e) {
+        const list = await many(repoLinks(data), idx);
+        if (!list) throw e;
+        r = list;
+      }
       if (isPlaceholder(r) && idx !== candidates[candidates.length - 1]) throw new Error('This repository moved to a newer index format.');
       return r;
     } catch (e) {
@@ -378,10 +406,67 @@ export async function loadRepo(
       if (!firstErr || (KNOWN.test(String(e)) && !KNOWN.test(String(firstErr)))) firstErr = e;
     }
   }
+  if (depth === 0) {
+    const found = await searchGithub(candidates, get, repoUrl, getBytes).catch((e) => {
+      if (KNOWN.test(String(e)) && !KNOWN.test(String(firstErr))) firstErr = e;
+      return null;
+    });
+    if (found) return found;
+  }
   throw firstErr;
 }
 
-const KNOWN = /This is an? |Stremio add-on|has to be set up first/;
+/** A GitHub project with no index where one is expected: looks through its files for one, or for extensions themselves. */
+async function searchGithub(tried: string[], get: (url: string) => Promise<string>, repoUrl: string, getBytes?: (url: string) => Promise<Uint8Array>): Promise<RepoResult | null> {
+  const m = /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(?:refs\/heads\/)?([^/]+)\/(.*)$/.exec(tried[0] ?? '');
+  if (!m) return null;
+  const [, owner, repo, ref, path] = m;
+  const base = `https://raw.githubusercontent.com/${owner}/${repo}/${ref}`;
+  const tree = readJson(
+    await get(`https://api.github.com/repos/${owner}/${repo}/git/trees/${ref}?recursive=1`).catch((e) => {
+      throw /HTTP 404/.test(String(e)) ? new Error(`Nothing found at github.com/${owner}/${repo}: the project was deleted, renamed or made private.`) : e;
+    }),
+  );
+  let why: unknown;
+  const told = (e: unknown) => (KNOWN.test(String(e)) && (why ??= e), null);
+  const t = readGithubTree(tree, base, path.includes('/') ? path.replace(/[^/]*$/, '') : '');
+  for (const u of t.indexes) {
+    if (tried.includes(u)) continue;
+    const r = await loadRepo([u], get, repoUrl, getBytes, 1).catch(told);
+    if (r?.extensions.length) return r;
+  }
+  if (t.apks.length) return apkLinksRepo(t.apks, base + '/', repoUrl);
+  // One small file for each module, and no list of them.
+  for (let i = 0; i < Math.min(t.json.length, 6); i += 2) {
+    const r = await parseForeign(t.json.slice(i), base + '/', repoUrl, get).catch(told);
+    if (r?.extensions.length) return r;
+  }
+  // Only the scripts: each says what it is.
+  const extensions: ExtMeta[] = [];
+  const name = repoNameFromUrl(base, 'scripts');
+  const todo = [...t.scripts];
+  const next = async (): Promise<void> => {
+    const u = todo.shift();
+    if (!u) return;
+    try {
+      const code = await get(u);
+      const file = decodeURIComponent(u.split('/').pop()!).replace(/\.(js|ts)$/i, '');
+      const own = /module\.exports|exports\./.test(code) && /\b(getPopular|search)\b/.test(code) && /\b(getStreams|getPages)\b/.test(code);
+      const known = own ? null : scriptFormat(code);
+      const id = `gh.${owner}.${file}`.toLowerCase().replace(/[^\w.-]+/g, '-');
+      if ((own || known) && !extensions.some((e) => e.id === id))
+        extensions.push({ id, name: known?.meta.name || file, version: known?.meta.version ?? '1.0.0', lang: known?.meta.lang ?? 'all', type: known?.meta.type ?? (/\bgetPages\b/.test(code) ? (/\bgetStreams\b/.test(code) ? 'multi' : 'manga') : 'anime'), nsfw: !!known?.meta.nsfw, icon: known?.meta.icon, description: known?.meta.description, script: u, repo: repoUrl, repoName: name });
+    } catch {
+      /* not one */
+    }
+    return next();
+  };
+  await Promise.all(Array.from({ length: 6 }, next));
+  if (!extensions.length) throw why ?? new Error(`Nothing found at github.com/${owner}/${repo} that Lumina can install. The project may only hold source code; its extensions are often in another repository, or need to be built first.`);
+  return { url: repoUrl, name, extensions: extensions.sort((a, b) => a.name.localeCompare(b.name)) };
+}
+
+const KNOWN = /This is an? |Stremio add-on|has to be set up first|Nothing found at github/;
 
 /** A path that names a repository file itself (an index or a .pb), not a folder. */
 const isRepoFile = (path: string) => /\.json$/i.test(path) || isPbUrl(path);

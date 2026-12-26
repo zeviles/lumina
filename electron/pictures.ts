@@ -1,0 +1,266 @@
+// Pictures: covers and manga pages.
+//  • One download per picture, shared by everyone who asks for it, and shown while it is still arriving.
+//  • Covers are kept on disk, big ones made smaller, so they show at once the next time (offline too).
+// Android does the same in Pictures.java: keep the rules of both alike.
+import { nativeImage } from 'electron';
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+type Get = (url: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>;
+type Head = { status: number; type: string; length: number };
+
+/** Nothing at all arriving for this long: the connection hangs. */
+const SILENT_MS = 20_000;
+/** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
+const LEFT_MS = 1500;
+/** Pages kept in memory, so turning back and opening the next chapter are instant. */
+const PAGES_MAX = 128 * 1024 * 1024;
+const ITEM_MAX = 16 * 1024 * 1024;
+/** Covers bigger than this are kept as a smaller copy. */
+const SHRINK_FROM = 90 * 1024;
+const COVER_WIDE = 480;
+
+const CORS = { 'access-control-allow-origin': '*', 'access-control-expose-headers': '*' };
+
+/** What a picture is, from its first bytes: many hosts label them wrong or not at all. '' = not a picture. */
+export function pictureType(b: Uint8Array): string {
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50) return 'image/png';
+  if (b[0] === 0x47 && b[1] === 0x49) return 'image/gif';
+  if (b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp';
+  const text = Buffer.from(b.subarray(0, 256)).toString('latin1');
+  if (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP') return 'image/webp';
+  if (text.slice(4, 8) === 'ftyp' && /avi[fs]|mif1/.test(text.slice(8, 32))) return 'image/avif';
+  if (text.startsWith('\xff\x0a') || text.slice(4, 8) === 'JXL ') return 'image/jxl';
+  if (/^\s*(<\?xml[^>]*>\s*)?<svg/i.test(text)) return 'image/svg+xml';
+  return '';
+}
+
+/** One picture on its way: whoever asks for it meanwhile reads along. */
+class Flight {
+  chunks: Uint8Array[] = [];
+  size = 0;
+  state: 'loading' | 'done' | 'failed' = 'loading';
+  readers = 0;
+  head: Promise<Head>;
+  private wake = new Set<() => void>();
+  private ctl = new AbortController();
+  private left?: NodeJS.Timeout;
+
+  constructor(url: string, headers: Record<string, string>, get: Get, end: (f: Flight, head: Head | null) => void) {
+    let silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
+    const stop = (state: 'done' | 'failed', head: Head | null) => {
+      clearTimeout(silent);
+      this.state = state;
+      end(this, head);
+      for (const w of this.wake) w();
+    };
+    this.head = get(url, headers, this.ctl.signal).then(
+      (r) => {
+        const head: Head = {
+          status: r.status,
+          type: r.headers.get('content-type') || '',
+          // Packed on the way: the length is the packed one, and what arrives here is not.
+          length: r.headers.get('content-encoding') ? 0 : Number(r.headers.get('content-length') || 0),
+        };
+        void (async () => {
+          const reader = r.body?.getReader();
+          while (reader) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            clearTimeout(silent);
+            silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
+            this.chunks.push(value);
+            this.size += value.length;
+            for (const w of this.wake) w();
+          }
+          // Cut off halfway: not a whole picture.
+          stop(head.length && this.size < head.length ? 'failed' : 'done', head);
+        })().catch(() => stop('failed', head));
+        return head;
+      },
+      (e) => {
+        stop('failed', null);
+        throw e;
+      },
+    );
+    this.head.catch(() => {});
+  }
+
+  body(signal?: AbortSignal): ReadableStream<Uint8Array> {
+    let i = 0;
+    let open = true;
+    this.readers++;
+    clearTimeout(this.left);
+    const leave = () => {
+      if (!open) return;
+      open = false;
+      if (--this.readers === 0 && this.state === 'loading') this.left = setTimeout(() => this.ctl.abort(), LEFT_MS);
+    };
+    signal?.addEventListener('abort', leave, { once: true });
+    return new ReadableStream<Uint8Array>({
+      pull: async (c) => {
+        while (i >= this.chunks.length && this.state === 'loading') {
+          await new Promise<void>((res) => {
+            const w = () => (this.wake.delete(w), res());
+            this.wake.add(w);
+          });
+        }
+        if (i < this.chunks.length) return c.enqueue(this.chunks[i++]);
+        leave();
+        if (this.state === 'failed') c.error(new Error('The picture stopped halfway'));
+        else c.close();
+      },
+      cancel: leave,
+    });
+  }
+}
+
+export function pictures(dir: string, coverLimit: () => number, getPage: Get, getCover: Get) {
+  const flights = new Map<string, Flight>();
+
+  // ── Pages: in memory ──
+  const pages = new Map<string, { type: string; body: Buffer }>();
+  let pageBytes = 0;
+  const keepPage = (k: string, v: { type: string; body: Buffer }) => {
+    pageBytes += v.body.length - (pages.get(k)?.body.length ?? 0);
+    pages.delete(k);
+    pages.set(k, v);
+    for (const [ok, ov] of pages) {
+      if (pageBytes <= PAGES_MAX) break;
+      pages.delete(ok);
+      pageBytes -= ov.body.length;
+    }
+  };
+
+  // ── Covers: on disk ──
+  const kept = new Map<string, { size: number; at: number }>();
+  let keptBytes = 0;
+  const ready = (async () => {
+    await fsp.mkdir(dir, { recursive: true });
+    const names = await fsp.readdir(dir);
+    const stats = await Promise.all(names.map(async (n) => ({ n, st: await fsp.stat(path.join(dir, n)).catch(() => null) })));
+    for (const { n, st } of stats.sort((a, b) => (a.st?.mtimeMs ?? 0) - (b.st?.mtimeMs ?? 0))) {
+      if (!st || n.endsWith('.tmp')) {
+        void fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+        continue;
+      }
+      kept.set(n, { size: st.size, at: st.mtimeMs });
+      keptBytes += st.size;
+    }
+  })().catch(() => {});
+  const fileOf = (ck: string) => crypto.createHash('sha1').update(ck).digest('hex');
+  const drop = (n: string) => {
+    keptBytes -= kept.get(n)?.size ?? 0;
+    kept.delete(n);
+    return fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+  };
+  const trim = () => {
+    const max = coverLimit();
+    if (keptBytes <= max) return;
+    for (const n of [...kept.keys()]) {
+      if (keptBytes <= max * 0.9) break;
+      void drop(n);
+    }
+  };
+  const save = async (n: string, body: Buffer) => {
+    const tmp = path.join(dir, `${n}.tmp`);
+    await fsp.writeFile(tmp, body);
+    await fsp.rename(tmp, path.join(dir, n));
+    keptBytes += body.length - (kept.get(n)?.size ?? 0);
+    kept.delete(n);
+    kept.set(n, { size: body.length, at: Date.now() });
+    trim();
+  };
+  const readCover = async (n: string): Promise<Buffer | null> => {
+    await ready;
+    const e = kept.get(n);
+    if (!e) return null;
+    const body = await fsp.readFile(path.join(dir, n)).catch(() => null);
+    if (!body?.length) return void drop(n), null;
+    // Last used: the ones not seen for longest go first. Written to disk once a day at most.
+    kept.delete(n);
+    kept.set(n, e);
+    if (Date.now() - e.at > 86400_000) {
+      e.at = Date.now();
+      void fsp.utimes(path.join(dir, n), new Date(), new Date()).catch(() => {});
+    }
+    return body;
+  };
+  // Making a cover smaller takes some 20 ms on the main thread: one at a time, with room in between.
+  let shrinking = Promise.resolve();
+  const keepCover = (n: string, body: Buffer, type: string) => {
+    if (body.length <= SHRINK_FROM || !/jpeg|png/.test(type)) return void save(n, body).catch(() => {});
+    shrinking = shrinking.then(async () => {
+      await new Promise((r) => setTimeout(r, 120));
+      let small = body;
+      try {
+        const img = nativeImage.createFromBuffer(body);
+        const { width } = img.getSize();
+        if (width) {
+          const out = (width > COVER_WIDE ? img.resize({ width: COVER_WIDE, quality: 'good' }) : img).toJPEG(82);
+          if (out.length && out.length < body.length) small = out;
+        }
+      } catch {
+        /* kept as it is */
+      }
+      await save(n, small).catch(() => {});
+    });
+  };
+
+  const answer = (body: Buffer, type: string) =>
+    new Response(new Uint8Array(body), { status: 200, headers: { ...CORS, 'content-type': type, 'content-length': String(body.length), 'cache-control': 'max-age=86400' } });
+
+  /** The picture from the network, shared with whoever is already fetching it. */
+  async function load(get: Get, ck: string, url: string, headers: Record<string, string>, signal: AbortSignal | undefined, done: (body: Buffer, type: string) => void): Promise<Response> {
+    let f = flights.get(ck);
+    if (!f || f.state === 'failed') {
+      f = new Flight(url, headers, get, (me, head) => {
+        if (flights.get(ck) === me) flights.delete(ck);
+        if (me.state !== 'done' || head?.status !== 200 || me.size > ITEM_MAX) return;
+        const body = Buffer.concat(me.chunks);
+        const type = pictureType(body);
+        if (type) done(body, type);
+      });
+      flights.set(ck, f);
+    }
+    const flight = f;
+    const body = flight.body(signal);
+    const head = await flight.head;
+    return new Response(body, {
+      status: head.status,
+      headers: { ...CORS, 'content-type': head.type || 'image/jpeg', ...(head.length ? { 'content-length': String(head.length) } : {}), 'cache-control': head.status === 200 ? 'max-age=86400' : 'no-store' },
+    });
+  }
+
+  return {
+    /** A manga page. */
+    async page(ck: string, url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+      const hit = pages.get(ck);
+      if (hit) {
+        pages.delete(ck);
+        pages.set(ck, hit);
+        return answer(hit.body, hit.type);
+      }
+      return load(getPage, ck, url, headers, signal, (body, type) => keepPage(ck, { body, type }));
+    },
+    /** A cover: from this device if it was here before. */
+    async cover(ck: string, url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+      const n = fileOf(ck);
+      const had = await readCover(n);
+      if (had) return answer(had, pictureType(had) || 'image/jpeg');
+      return load(getCover, `cover ${ck}`, url, headers, signal, (body, type) => keepCover(n, body, type));
+    },
+    async usage() {
+      await ready;
+      return keptBytes;
+    },
+    async clear() {
+      await ready;
+      pages.clear();
+      pageBytes = 0;
+      await Promise.all([...kept.keys()].map(drop));
+    },
+  };
+}

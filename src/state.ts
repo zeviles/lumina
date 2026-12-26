@@ -10,6 +10,21 @@ export const aniClientId = () => (state?.settings.anilistClientId || '').trim() 
 export type MangaLang = 'original' | 'english';
 export type ReaderMode = 'webtoon' | 'ltr' | 'rtl' | 'vertical' | 'double';
 /** Reading modes in the order the reader offers (and M cycles through) them. */
+/** Back from the first page of a chapter (reader menu and Settings). */
+export const READER_BACK_TO: { value: Settings['readerBackTo']; label: string }[] = [
+  { value: 'page', label: 'One page' },
+  { value: 'start', label: 'Chapter' },
+  { value: 'stay', label: 'Stay' },
+];
+export const READER_BACK_BUTTON: { value: Settings['readerBackButton']; label: string }[] = [
+  { value: 'close', label: 'Closes the reader' },
+  { value: 'page', label: 'Goes back a page' },
+];
+export const READER_COLORS: { value: Settings['readerColor']; label: string }[] = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'gray', label: 'Grey' },
+  { value: 'invert', label: 'Inverted' },
+];
 export const READER_MODES: { value: ReaderMode; label: string; short: string; hint: string }[] = [
   { value: 'webtoon', label: 'Webtoon', short: 'Webtoon', hint: 'One long strip you scroll' },
   { value: 'ltr', label: 'Left to right', short: 'L → R', hint: 'Pages turn right, like comics' },
@@ -19,9 +34,16 @@ export const READER_MODES: { value: ReaderMode; label: string; short: string; hi
 ];
 export type ReaderTapZones = 'normal' | 'reversed' | 'off';
 export type ReaderBg = 'black' | 'gray' | 'white';
+/** Going back from a chapter's first page: the last page of the one before, its start, or nothing. */
+export type ReaderBackTo = 'page' | 'start' | 'stay';
+export type ReaderColor = 'normal' | 'gray' | 'invert';
+/** 'fast' shows small covers and little more, 'sharp' the best ones, 'auto' goes by the connection. */
+export type CoverQuality = 'auto' | 'fast' | 'sharp';
 /** A series' own reading preferences: they win over the defaults. */
 export interface SeriesReaderPref {
   mode?: ReaderMode;
+  /** Two pages: pairs start one page earlier (1-2, 3-4 instead of 1, 2-3, 4-5). */
+  shift?: boolean;
 }
 /** How a page is sized in the paged layouts, before zoom. */
 export type ReaderFit = 'screen' | 'width' | 'height';
@@ -74,6 +96,9 @@ export interface Settings {
   blockedTags: string[];
   /** Sources whose watching / reading is kept out of History (private). */
   historyHiddenExts: string[];
+  coverQuality: CoverQuality;
+  /** MB kept for covers on this device. */
+  coverSpace: number;
   /** Blur 18+ covers until hovered (when 18+ is shown). */
   blurAdult: boolean;
   /** Set once blurAdult was turned off by the 0.7.0 migration (18+ covers show when 18+ is on). */
@@ -151,6 +176,14 @@ export interface Settings {
   /** Open chapters whose pages are long strips in Webtoon mode (when the series has no mode of its own). */
   readerAutoDetect: boolean;
   readerTapZones: ReaderTapZones;
+  readerBackTo: ReaderBackTo;
+  /** The phone's (or mouse's) back button while reading: closes the reader, or goes back a page. */
+  readerBackButton: 'close' | 'page';
+  /** Android: the volume keys turn pages. */
+  readerVolumeKeys: boolean;
+  /** 0.3 – 1. */
+  readerBright: number;
+  readerColor: ReaderColor;
   readerBg: ReaderBg;
   /** Keep a small page number on screen while the controls are hidden. */
   readerPageNum: boolean;
@@ -205,6 +238,8 @@ export const defaultSettings: Settings = {
   kind: 'anime',
   blockedTags: [],
   historyHiddenExts: [],
+  coverQuality: 'auto',
+  coverSpace: 150,
   blurAdult: false,
   blurAdultV2: true,
   sourceAdultFilter: 'all',
@@ -233,6 +268,11 @@ export const defaultSettings: Settings = {
   readerAutoSpeed: 120,
   readerAutoDetect: true,
   readerTapZones: 'normal',
+  readerBackTo: 'page',
+  readerBackButton: 'close',
+  readerVolumeKeys: false,
+  readerBright: 1,
+  readerColor: 'normal',
   readerBg: 'black',
   readerPageNum: true,
   readerAutoNext: true,
@@ -504,7 +544,7 @@ export const getState = () => state;
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
  * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

@@ -1,6 +1,6 @@
 # Lumina — notes for Claude
 
-Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.15 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
+Lumina is an anime player and manga reader for Windows (Electron) and Android (Capacitor). Current version is in `package.json` (1.0.16 at the time of writing). These notes travel with the repo so any Claude session on any machine starts with the same context.
 
 ## Repo
 - `origin` is `https://github.com/zeviles/lumina` (public, default branch `main`).
@@ -56,6 +56,7 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - The Java bridge has its own `FallbackDns.kt` (same as Android's): Java doesn't use Chromium's DNS settings.
 
 ## Extensions made for other apps (since 1.0.6)
+- `src/lib/repoAny.ts` is the last resort for unknown repositories: loose JSON, other field names, lists of repositories, a look through a GitHub project. Known formats always go first.
 - `src/lib/foreign.ts` recognises repositories, modules and lone scripts for Sora/Luna, Mangayomi/AnymeX (JavaScript only), Miru, Seanime and Stremio; `loadRepo` asks it first. Kinds that can never run here (CloudStream, Aidoku, Paperback, all-Dart Mangayomi) get a message that says so instead of "not a repository".
 - `src/extRuntime/` makes them answer like Lumina extensions. It is bundled on its own into `bundle.txt` (`npm run build:runtime`, part of `build` and `dev`; git-ignored) and loaded as text inside the extension sandbox of each platform (`extHost.ts`, `RUNNER` in `android.ts`), never in the app itself.
 - An installed one is its untouched script after a first line `/*lumina-format {…}*/` (`withMark` / `readMark`). `ExtMeta.format` and `info` must travel with it (repositories, sync in `cloudSync.ts`).
@@ -84,7 +85,8 @@ Only when the owner says to release. One release covers Windows and Android; a r
 ## Series, covers and search
 - **Seasons and watch order** (`story.ts`, loaded by `seasons.ts`): built from AniList's relations, never from "Season 2" in a name. Anything that shows a series uses `storyOf` / `nextInStory`.
 - **AniList allows about 30 requests a minute**: lists use `CARD_FIELDS`, saved answers show first and are refreshed after.
-- **Covers** go small to large (`images.ts`, `Cover.tsx`) and retry when the connection is back.
+- **Covers** go small to large (`images.ts`, `Cover.tsx`): only near the screen (`whenNear`), first the small one, sharper ones after every first one is there, and on a slow line (`slowLine`, measured) only up to medium. Always use `Cover` / `SourceImg` for pictures of titles, never a plain `<img>`. Everything else a page of covers loads (banners, MangaDex lookups) waits for `quiet()`: those lookups used to make manga covers slow.
+- **Picture store** (`electron/pictures.ts`, `Pictures.java`): proxy addresses with `pic=cover` are kept on disk (shrunk to 480 px wide, up to `settings.coverSpace` MB), `pic=page` for a short while. One download per picture, shared by everyone who asks and shown while it arrives. On Android covers have a port of their own (`coverBase`), so they never wait behind pages.
 - **Which title on a source is this one** (`titleMatch.ts`, pure): one place for all comparing. Words count in any order; season, part, film number and year must agree, however they are written; a title that fits another entry of the same series better (`rivals`) is refused. Measured on about 6,100 real site titles: up from 83 to 92 % found for anime and 92 to 96 % for manga, with fewer wrong picks. Measure again before changing a rule: most rules that find more also pick wrong seasons.
 - **A special can be a season** (`carriesOn` in `story.ts`): "The Final Season Part 3" after "… Part 2" is the next part, whatever AniList calls its format. Its names must say so; other specials and OVAs stay in the watch order only.
 - **Which episodes of an entry** (`episodeFit.ts`, pure): sites join parts, number on from season 1 (60 – 87) or list every season as one. `fitToPart` cuts the entry to the open title; `holds` refuses one of the wrong length (a live-action film) or with only later seasons. Everything that plays or links an entry must go through both. "The Final Chapters Special 2" and "Kanketsu-hen Kouhen" are a `half` of the ending, not a part of the season.
@@ -113,6 +115,16 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Audio lock**: `src/lib/audio.ts` labels streams. When Dub is selected nothing may fall back to Sub on its own (or the other way round); the player says there is no Dub and offers the switch.
 - Extensions marked 18+ by their repository can be ordinary sites (AnimeKai): don't treat `nsfw` as "adult only".
 - Cloudflare checks happen only inside Lumina (hidden window, then a panel the user ticks). Never open another browser and never automate the tick. The panel only shows for a minute after Retry on that source (`allowChecks` in `extensions.ts`, `cfMayShow` in `main.ts`, `mayShow` in `CfSolver.kt`). Since 1.0.4 it never opens by itself while watching: leftover auto-search requests popped it over the episode and ticks rarely passed. Such a site is skipped and another source plays. Retry opens the panel only for the site named in the error. Some sites (measured on nhentai.com, with no click at all) give a pass and refuse it on the next page, for ever: after two refused passes the check closes and the site counts as blocking Lumina for 30 minutes (`cfRefusedAt`, `refusedAt`). Don't try to get round that by faking another browser. Keep Electron current: an outdated engine is the likely reason ticks were refused in 0.9.9 (Electron 33).
+
+## Manga reader (`src/reader/Reader.tsx`)
+
+- **Loading order** (`pageLoader.ts`): the page on screen has the line to itself, then the next ones (1–4 at a time by speed). Don't add other preloading that competes with it.
+- **Back from the first page** opens the chapter before with `at: 'end'` (its last page, at the bottom); `settings.readerBackTo` changes that. Every way back goes through `step(-1)` / `pastStart`. The phone's or mouse's back button asks the reader first (`setReaderBack` in `nav.ts`).
+- Webtoon pages keep their room (`aspect-ratio`, the series' usual shape) before they load. Auto-next only starts after you moved in this chapter yourself, or going back would bounce forward.
+
+## Settings page (`src/pages/Settings.tsx`)
+
+- Seven categories (`TABS`); `navigate({ name: 'settings', tab })` opens one. Everyday settings are visible, the rest goes in `<More>`. Descriptions are one short line. Search renders every category with `More` open.
 
 ## Built-in sources (`sample-repo/`)
 - Shipped inside the app (`builtin:sample-repo`), so a fix reaches people with the next app release, through the normal extension update. Raise the version and the `sha256` in `index.json` with every change.

@@ -3,6 +3,7 @@ package app.lumina.player;
 import android.content.Intent;
 
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.webkit.WebView;
 import com.getcapacitor.BridgeActivity;
 
@@ -22,6 +23,24 @@ public class MainActivity extends BridgeActivity {
     static volatile boolean inFront = false;
     /** A page a notification asked to open ("updates"), until the app takes it. */
     static volatile String pendingOpen = null;
+
+    interface VolumeKeys {
+        void press(boolean down);
+    }
+    /** Set while the reader turns pages with the volume keys. */
+    static volatile VolumeKeys volumeKeys = null;
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        VolumeKeys keys = volumeKeys;
+        int code = e.getKeyCode();
+        if (keys != null && (code == KeyEvent.KEYCODE_VOLUME_DOWN || code == KeyEvent.KEYCODE_VOLUME_UP)) {
+            // One page per press, however long it's held.
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) keys.press(code == KeyEvent.KEYCODE_VOLUME_DOWN);
+            return true;
+        }
+        return super.dispatchKeyEvent(e);
+    }
 
     private static void takeOpen(Intent i) {
         if (i != null && i.hasExtra("lumina.open")) {

@@ -1,7 +1,7 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
@@ -25,6 +25,9 @@
   "build": {
     "appId": "app.lumina.player",
     "productName": "Lumina",
+    "electronLanguages": [
+      "en-US"
+    ],
     "files": [
       "dist/**",
       "dist-electron/**",

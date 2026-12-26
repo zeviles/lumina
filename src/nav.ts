@@ -16,7 +16,8 @@ export type Route =
   | { name: 'extensions' }
   /** Every download, or the ones of one title (group = downloadGroup()). */
   | { name: 'downloads'; group?: string }
-  | { name: 'settings' };
+  | { name: 'settings'; tab?: SettingsTab };
+export type SettingsTab = 'account' | 'look' | 'watch' | 'read' | 'content' | 'storage' | 'about';
 
 export type PlayerProps =
   | {
@@ -44,8 +45,11 @@ export type ReaderProps =
       itemId?: string;
       chapters: ExtChapter[];
       index: number;
+      at?: ReaderStart;
     }
-  | { kind: 'offline'; task: DownloadTask; queue: DownloadTask[] };
+  | { kind: 'offline'; task: DownloadTask; queue: DownloadTask[]; at?: ReaderStart };
+/** Where a chapter opens: its last page (gone back into it) or its first. Not given: where you stopped. */
+export type ReaderStart = 'end' | 'start';
 
 let stack: Route[] = [{ name: 'home' }];
 let player: PlayerProps | null = null;
@@ -95,6 +99,9 @@ export function openReader(p: ReaderProps) {
   reader = p;
   emit();
 }
+/** What the back button does in the open reader. True: it was used there (a menu closed, a page turned back). */
+let readerBack: (() => boolean) | null = null;
+export const setReaderBack = (fn: (() => boolean) | null) => void (readerBack = fn);
 export function closeReader() {
   reader = null;
   emit();
@@ -115,7 +122,7 @@ export function handleBack(): boolean {
     return true;
   }
   if (reader) {
-    closeReader();
+    if (!readerBack?.()) closeReader();
     return true;
   }
   if (stack.length > 1) {

@@ -1,3 +1,4 @@
+import { SourceImg } from '../components/Cover';
 // Updates (new episodes / chapters on your sources) and History (recently watched / read).
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
 import { navigate } from '../nav';
@@ -54,7 +55,7 @@ export function Updates() {
             const src = Object.values(local).find((e) => e.key === u.key);
             return (
               <button key={`${u.mediaId}:${u.extId}`} className="activity glass" onClick={() => openTitle(u.mediaId, src?.extId, src?.itemId, u.title, u.cover)}>
-                {u.cover ? <img src={u.cover} alt="" /> : <div className="img-ph" />}
+                <SourceImg src={u.cover} wide={46} />
                 <div>
                   <b>{u.title}</b>
                   <div className="small">
@@ -168,7 +169,7 @@ export function History() {
           <div className="activity-list">
             {items.map((h) => (
               <div key={h.key} className="activity glass" onClick={() => openTitle(h.mediaId, h.extId, h.itemId, h.title, h.cover)}>
-                {h.cover ? <img src={h.cover} alt="" /> : <div className="img-ph" />}
+                <SourceImg src={h.cover} wide={46} />
                 <div>
                   <b>{h.title}</b>
                   <div className="small">

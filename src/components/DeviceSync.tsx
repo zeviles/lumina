@@ -167,9 +167,8 @@ export function DeviceSync() {
         <Toggle checked={d.on} onChange={setDeviceSyncOn} />
       </div>
       <p className="muted small">
-        Type one code, once, and your PC, laptop, tablet and phone keep the same library, history and place in every
-        episode and chapter. Only one needs to be on: each leaves its latest copy on the sync relays, encrypted so only
-        your devices can read it, and the others pick it up when they come back. No account.
+        One code links your PC, tablet and phone: the same library, history and place in every episode and chapter. No
+        account, and encrypted so only your devices can read it.
       </p>
 
       {d.on && (

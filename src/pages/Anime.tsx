@@ -1,3 +1,4 @@
+import { SourceImg } from '../components/Cover';
 import { SourcePicker } from '../components/SourcePicker';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -113,7 +114,7 @@ export function AnimePage({ id }: { id: number }) {
     return (
       <ErrorBox
         error="This title is hidden by your content filters (18+ or blocked tags). Change them in Settings to view it."
-        onRetry={() => navigate({ name: 'settings' })}
+        onRetry={() => navigate({ name: 'settings', tab: 'account' })}
       />
     );
 
@@ -136,7 +137,7 @@ export function AnimePage({ id }: { id: number }) {
   return (
     <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? undefined }}>
       <div className="anime-banner">
-        <img className="blur" src={media.coverImage.large ?? media.coverImage.extraLarge ?? ''} alt="" />
+        <SourceImg className="blur" src={media.coverImage.large ?? media.coverImage.extraLarge} none={null} />
         {media.bannerImage && <img className="banner-img" key={media.bannerImage} src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
         <div className="hero-fade" />
       </div>
@@ -1118,7 +1119,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         <div className="match-suggest">
           {suggest.map((r) => (
             <button key={r.id} className="match-item glass" onClick={() => saveMapping(r, 'you')} title="Use this one">
-              {r.cover ? <img src={r.cover} alt="" referrerPolicy="no-referrer" /> : <div className="match-ph" />}
+              <SourceImg src={r.cover} wide={44} none={<div className="match-ph" />} />
               <span>
                 {r.title}
                 {r.year ? <span className="muted"> · {r.year}</span> : null}
@@ -1220,7 +1221,7 @@ function Matcher({
       <div className="match-results">
         {results?.map((r) => (
           <button key={r.id} className="match-item glass" onClick={() => onPick(r)}>
-            {r.cover ? <img src={r.cover} alt="" /> : <div className="match-ph" />}
+            <SourceImg src={r.cover} wide={44} none={<div className="match-ph" />} />
             <span>
               {r.title}
               {r.year ? <span className="muted"> · {r.year}</span> : null}

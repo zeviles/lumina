@@ -83,7 +83,13 @@ export function installWebMock() {
         if (method === 'getDetails') return delay({ id: args[0], title: `Title ${args[0]}`, description: 'A demo title.', genres: ['Action'] });
         if (method === 'getChapters') return delay(Array.from({ length: 232 }, (_, i) => ({ id: `c${i + 1}`, number: i + 1, date: Date.UTC(2018, 11, 3) + i * 7 * 86400_000, group: i > 182 ? undefined : 'Official' })));
         if (method === 'getEpisodes') return delay(Array.from({ length: 12 }, (_, i) => ({ id: `e${i + 1}`, number: i + 1 })));
-        if (method === 'getPages') return delay(Array.from({ length: 10 }, (_, i) => ({ url: `https://picsum.photos/seed/p${i}/800/1200` })));
+        // The page says which one it is: going back and forth can be checked.
+        if (method === 'getPages')
+          return delay(
+            Array.from({ length: 10 }, (_, i) => ({
+              url: `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200"><rect width="800" height="1200" fill="hsl(${i * 36} 30% 85%)"/><text x="400" y="600" font-size="90" text-anchor="middle">${args[0]} page ${i + 1}</text></svg>`)}`,
+            })),
+          );
         if (method === 'getStreams') return delay([{ url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8', type: 'hls', quality: '720p' }]);
         return null;
       },
@@ -110,6 +116,8 @@ export function installWebMock() {
       openFolder: async () => {},
       onUpdate: (cb: (t: DownloadTask) => void) => (ups.add(cb), () => ups.delete(cb)),
     },
+    storage: { usage: async () => ({ covers: 42e6, web: 61e6 }), clear: async () => {}, limit: () => {} },
+    ...(platform === 'android' ? { volumeKeys: () => {} } : {}),
     openExternal: async (u: string) => void window.open(u),
     // ?oldapp shows the "move from your old Lumina" steps.
     oldApp: { version: async () => (location.search.includes('oldapp') ? '1.0.2' : ''), open: async () => {}, uninstall: async () => {} },

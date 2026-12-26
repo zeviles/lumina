@@ -5,9 +5,8 @@ import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
-import { Cover } from './Cover';
+import { Cover, SourceImg } from './Cover';
 import { useTrailers } from '../lib/trailers';
-import { playableUrl } from '../lib/extensions';
 import type { ExtSearchItem } from '../types';
 
 const HOVER_DELAY = 260;
@@ -97,7 +96,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       }}
     >
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        <Cover media={media} wide={SMALL_SCREEN ? 112 : 175} loading="lazy" decoding="async" draggable={false} />
+        <Cover media={media} wide={SMALL_SCREEN ? 112 : 175} />
         <div className="card-shine" />
         {media.averageScore ? (
           <span className="chip score">
@@ -175,7 +174,7 @@ function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRe
       onClick={(e) => e.stopPropagation()}
     >
       <div className="hp-media">
-        <img src={media.coverImage.large ?? media.coverImage.extraLarge ?? ''} alt="" />
+        <SourceImg src={media.coverImage.large ?? media.coverImage.extraLarge} wide={W} />
         {media.bannerImage && <img className="hp-banner" src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
         {trailersOn && yt && (
           <iframe
@@ -231,39 +230,6 @@ function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRe
         )}
       </div>
     </div>
-  );
-}
-
-/** A cover from a source; goes through the proxy when the source needs headers (e.g. auth). */
-export function SourceImg({ src, headers, className, alt = '' }: { src?: string; headers?: Record<string, string>; className?: string; alt?: string }) {
-  const [url, setUrl] = useState<string | undefined>(headers && Object.keys(headers).length ? undefined : src);
-  useEffect(() => {
-    if (!src) return setUrl(undefined);
-    if (!headers || !Object.keys(headers).length) return setUrl(src);
-    let alive = true;
-    void playableUrl(src, headers).then((u) => alive && setUrl(u));
-    return () => {
-      alive = false;
-    };
-  }, [src, JSON.stringify(headers ?? {})]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [viaProxy, setViaProxy] = useState(false);
-  useEffect(() => setViaProxy(false), [src]);
-  const onError = () => {
-    // Hot-link protected covers (common on 18+ sites) load through the local proxy with the site as referrer.
-    if (!src || viaProxy || !/^https?:/.test(src)) return;
-    setViaProxy(true);
-    let origin = '';
-    try {
-      origin = new URL(src).origin + '/';
-    } catch {
-      return;
-    }
-    void playableUrl(src, { Referer: origin, ...(headers ?? {}) }).then(setUrl, () => {});
-  };
-  return url ? (
-    <img className={className} src={url} alt={alt} loading="lazy" decoding="async" referrerPolicy="no-referrer" draggable={false} onError={onError} />
-  ) : (
-    <div className={`${className ?? ''} img-ph`} />
   );
 }
 

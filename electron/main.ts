@@ -14,15 +14,16 @@ import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, R
 import { withSoundTracks } from '../src/lib/soundTracks';
 import { isPlaylist, readSubPlaylist } from '../src/lib/subPlaylist';
 import { indexCandidates, loadRepo, rawFileUrl, resolveRemoteRepoUrl } from '../src/lib/repoParse';
-import { foreignInstall, loneScript, scriptFormat } from '../src/lib/foreign';
+import { foreignInstall, ownOrForeign, loneScript, scriptFormat } from '../src/lib/foreign';
 import { isPbUrl } from '../src/lib/pbRepo';
 import { checkNotBlockPage, getWithFallback, isGithubFile } from '../src/lib/netFallback';
 import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, subToVtt } from './hls';
+import { pictures } from './pictures';
 import { readZipEntry, writeZip } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
-// Room for covers and icons, so ones seen before show without the internet (Chromium's own limit is much lower).
-app.commandLine.appendSwitch('disk-cache-size', String(1024 * 1024 * 1024));
+// Covers have a store of their own (pictures.ts): this is for icons, banners and pages. It was 1 GB until 1.0.15.
+app.commandLine.appendSwitch('disk-cache-size', String(256 * 1024 * 1024));
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'lumina-media',
@@ -1179,25 +1180,27 @@ function passHeaders(from: Headers): Headers {
   return h;
 }
 
-// Manga pages: kept in memory (LRU, ~160 MB) so turning back, prefetch and re-opening a chapter are instant.
-type CachedImage = { type: string; body: Buffer };
-const imageCache = new Map<string, CachedImage>();
-const imageInflight = new Map<string, Promise<CachedImage>>();
-const IMAGE_CACHE_MAX = 160 * 1024 * 1024;
-const IMAGE_CACHE_ITEM = 12 * 1024 * 1024;
-let imageCacheBytes = 0;
-function putImage(k: string, v: CachedImage) {
-  const old = imageCache.get(k);
-  if (old) imageCacheBytes -= old.body.length;
-  imageCache.delete(k);
-  imageCache.set(k, v);
-  imageCacheBytes += v.body.length;
-  for (const [ok, ov] of imageCache) {
-    if (imageCacheBytes <= IMAGE_CACHE_MAX) break;
-    imageCache.delete(ok);
-    imageCacheBytes -= ov.body.length;
-  }
-}
+// Covers and manga pages (see pictures.ts).
+/** MB for covers, unless Settings → Storage says otherwise. */
+const COVER_SPACE = 150;
+let picStore: ReturnType<typeof pictures> | null = null;
+const pics = () =>
+  (picStore ??= pictures(
+    path.join(userDir(), 'covers'),
+    () => Math.max(20, Number(store.settings?.coverSpace) || COVER_SPACE) * 1024 * 1024,
+    (url, headers, signal) => fetchRetry(url, headers, signal, 2),
+    async (url, headers, signal) => {
+      // MangaDex turns browsers away from its covers; an app that says who it is gets them.
+      const own = /^https:\/\/uploads\.mangadex\.org\/covers\//.test(url) ? { 'User-Agent': `Lumina/${app.getVersion()}` } : headers;
+      const get = (h: Record<string, string>) => mediaFetch(url, h, { signal, bypassCustomProtocolHandlers: true });
+      const r = await get(own);
+      // Refused without the site's own page as referrer (hot-link protection): asked again with it.
+      const fine = r.ok && !/text\/html/i.test(r.headers.get('content-type') ?? '');
+      if (fine || Object.keys(own).some((k) => k.toLowerCase() === 'referer')) return r;
+      void r.body?.cancel().catch(() => {});
+      return get({ ...own, Referer: new URL(url).origin + '/' });
+    },
+  ));
 function imageHeaders(type: string, length: number) {
   const h = new Headers({ 'content-type': type, 'content-length': String(length), 'cache-control': 'max-age=3600' });
   h.set('access-control-allow-origin', '*');
@@ -1566,20 +1569,10 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     const range = req.headers.get('range');
     if (range) headers['Range'] = range;
     const ck = `${key} ${target}`;
-    if (!range) {
-      const hit = imageCache.get(ck);
-      if (hit) {
-        imageCache.delete(ck);
-        imageCache.set(ck, hit);
-        return new Response(new Uint8Array(hit.body), { status: 200, headers: imageHeaders(hit.type, hit.body.length) });
-      }
-      // Prefetch and display of the same page share one download.
-      const inflight = imageInflight.get(ck);
-      if (inflight) {
-        const got = await inflight.catch(() => null);
-        if (got) return new Response(new Uint8Array(got.body), { status: 200, headers: imageHeaders(got.type, got.body.length) });
-      }
-    }
+    // A manga page or a cover: shared, kept, and shown while it arrives.
+    const pic = u.searchParams.get('pic');
+    if (pic === 'page') return pics().page(ck, target, headers, req.signal);
+    if (pic === 'cover') return pics().cover(ck, target, headers, req.signal);
     // The player expects a jump here soon: fetch this segment now, answer at once.
     if (u.searchParams.get('warm') === '1') {
       warmSeg(ck);
@@ -1615,21 +1608,6 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     const r = await fetchRetry(target, headers, ctl.signal);
     const out = passHeaders(r.headers);
     const ct = r.headers.get('content-type') || '';
-    const len = Number(r.headers.get('content-length') || 0);
-    if (!range && r.ok && /^image\//i.test(ct) && len <= IMAGE_CACHE_ITEM) {
-      const p = r.arrayBuffer().then((ab) => {
-        const body = Buffer.from(ab);
-        if (body.length <= IMAGE_CACHE_ITEM) putImage(ck, { type: ct, body });
-        return { type: ct, body };
-      });
-      imageInflight.set(ck, p);
-      try {
-        const got = await p;
-        return new Response(new Uint8Array(got.body), { status: 200, headers: imageHeaders(got.type, got.body.length) });
-      } finally {
-        imageInflight.delete(ck);
-      }
-    }
     let playlist = /mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target);
     let body = r.body;
     // Some servers call a playlist plain text or a download ("720p.txt"): its first bytes say what it is.
@@ -2451,7 +2429,10 @@ function registerIpc() {
     };
     let code: string;
     if (meta.format) ({ meta, code } = await foreignInstall(meta, readText, check));
-    else await check((code = await readText(meta.script)));
+    else {
+      await check((code = await readText(meta.script)));
+      ({ meta, code } = await ownOrForeign(meta, code));
+    }
     await fsp.mkdir(extDir(), { recursive: true });
     await fsp.writeFile(path.join(extDir(), `${meta.id}.js`), code);
     store.installed = { ...(store.installed ?? {}), [meta.id]: { ...meta, installedAt: Date.now() } };
@@ -2710,6 +2691,14 @@ function registerIpc() {
     if (!out.length) throw new Error('No finished chapters to save.');
     await writeZip(r.filePath, out);
     return r.filePath;
+  });
+  // What Lumina keeps to be fast (Settings → Storage), and throwing it away.
+  ipcMain.handle('storage:usage', async () => {
+    const [covers, a, b] = await Promise.all([pics().usage(), session.defaultSession.getCacheSize(), cfSession().getCacheSize()]);
+    return { covers, web: a + b };
+  });
+  ipcMain.handle('storage:clear', async () => {
+    await Promise.all([pics().clear(), session.defaultSession.clearCache(), cfSession().clearCache()]);
   });
   ipcMain.handle('dl:openFolder', async () => {
     await fsp.mkdir(dlDir(), { recursive: true });

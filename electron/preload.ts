@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('lumina', {
     pickFile: () => invoke('ext:pickFile'),
     call: (id: string, method: string, args: unknown[], ctx: unknown) => invoke('ext:call', id, method, args, ctx),
   },
+  storage: { usage: () => invoke('storage:usage'), clear: () => invoke('storage:clear') },
   net: { register: (headers: Record<string, string>) => invoke('net:register', headers) },
   dl: {
     start: (req: unknown) => invoke('dl:start', req),

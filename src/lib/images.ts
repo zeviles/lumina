@@ -1,10 +1,39 @@
-// Pictures on any connection: covers come in the size that's needed, small ones first on a slow line, and one that
-// fails to load is tried again (a few times, and as soon as the connection is back) instead of staying empty.
+// Pictures on any connection: covers come from Lumina's own store when they were here before (electron/pictures.ts,
+// Pictures.java), else in the size that's needed, what is on screen first and small ones first on a slow line. One
+// that fails to load is tried again (a few times, and as soon as the connection is back) instead of staying empty.
+import { getState } from '../state';
 
+// ── How fast is this line? ──
+// The browser's own guess is often missing or wrong, so covers that came from the network are timed as well. Kept
+// between starts: the first screen after opening Lumina already loads the right way.
+const LINE = 'lumina.coverMs.v1';
+let coverMs = Number(localStorage.getItem(LINE)) || 0;
+let lineSaved = 0;
+function noteLoad(ms: number, small: boolean) {
+  if (ms < 60) return; // from the store or memory: says nothing about the line
+  if (small) ms *= 2.5; // a small one is a quarter of the size
+  coverMs = coverMs ? coverMs * 0.85 + ms * 0.15 : ms;
+  if (Date.now() - lineSaved < 5000) return;
+  lineSaved = Date.now();
+  try {
+    localStorage.setItem(LINE, String(Math.round(coverMs)));
+  } catch {
+    /* only a hint */
+  }
+}
 /** A connection on which a big cover would take noticeable time (mobile data saving included). */
 export function slowLine(): boolean {
   const c = (navigator as { connection?: { effectiveType?: string; downlink?: number; saveData?: boolean } }).connection;
-  return !!c && (!!c.saveData || (!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2));
+  return coverMs > 900 || (!!c && (!!c.saveData || (!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2)));
+}
+
+/** Nothing loaded over it yet: treated as slow until the first covers say otherwise. */
+const unknownLine = () => !coverMs;
+
+/** A cover through Lumina's picture store. `key`: its request headers (headerKey in extensions.ts), '0' for none. */
+export function coverUrl(url: string, key = '0'): string {
+  if (!/^https?:\/\//.test(url) || /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url)) return url;
+  return `${window.lumina.coverBase ?? window.lumina.proxyBase}?k=${key}&pic=cover&u=${encodeURIComponent(url)}`;
 }
 
 // AniList keeps every cover in three sizes under the same name: small (100 px, 8 KB), medium (230 px, 35 KB)
@@ -16,16 +45,144 @@ const MANGADEX = /(uploads\.mangadex\.org\/covers\/.+)\.(256|512)\.jpg$/;
 export function coverSteps(url: string, wide: number): string[] {
   if (!url) return [];
   const need = wide * Math.min(3, window.devicePixelRatio || 1);
-  const slow = slowLine();
+  const want = getState()?.settings.coverQuality ?? 'auto';
+  const light = want === 'fast' || (want === 'auto' && (slowLine() || unknownLine()));
   if (ANILIST.test(url)) {
     const at = (s: string) => url.replace(ANILIST, `$1${s}/`);
-    const out = slow ? [at('small'), at('medium')] : [at('medium')];
+    if (need <= 110) return [at('small')];
+    const out = light ? [at('small'), at('medium')] : [at('medium')];
     // A bit of enlarging doesn't show; sharper only when it would, and when it costs no waiting.
-    if (need > (slow ? 600 : 340)) out.push(at('large'));
+    if (want !== 'fast' && need > (want === 'sharp' ? 240 : light ? 600 : 340)) out.push(at('large'));
     return out;
   }
-  if (MANGADEX.test(url)) return need > 400 && !slow ? [url.replace(MANGADEX, '$1.256.jpg'), url] : [url.replace(MANGADEX, '$1.256.jpg')];
+  if (MANGADEX.test(url)) return need > (want === 'sharp' ? 256 : 400) && !light ? [url.replace(MANGADEX, '$1.256.jpg'), url] : [url.replace(MANGADEX, '$1.256.jpg')];
   return [url];
+}
+
+// ── What's on screen first ──
+/** Covers that were shown since Lumina started: there at once, no waiting for its turn. */
+const shown = new Set<string>();
+export const wasShown = (url: string) => shown.has(url);
+const observers = new Map<string, IntersectionObserver>();
+const calls = new WeakMap<Element, () => void>();
+function observer(margin: string): IntersectionObserver {
+  let io = observers.get(margin);
+  if (!io) {
+    io = new IntersectionObserver(
+      (list) => {
+        for (const e of list) if (e.isIntersecting) calls.get(e.target)?.();
+      },
+      // scrollMargin: the same for rows that scroll sideways.
+      { rootMargin: margin, scrollMargin: margin } as IntersectionObserverInit,
+    );
+    observers.set(margin, io);
+  }
+  return io;
+}
+/**
+ * Calls `go` once `el` is on screen or close to it. On a slow line the ones close to it wait until everything on
+ * screen is there.
+ */
+export function whenNear(el: Element, go: () => void): () => void {
+  if (typeof IntersectionObserver === 'undefined') return go(), () => {};
+  // On screen already: no waiting for the observer's first report.
+  const r = el.getBoundingClientRect();
+  if (r.width && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return go(), () => {};
+  const watching: IntersectionObserver[] = [];
+  let over = false;
+  const stop = () => {
+    over = true;
+    for (const io of watching) io.unobserve(el);
+    calls.delete(el);
+  };
+  const watch = (margin: string) => {
+    if (over) return;
+    const io = observer(margin);
+    watching.push(io);
+    io.observe(el);
+  };
+  calls.set(el, () => (stop(), go()));
+  if (slowLine() || unknownLine()) {
+    watch('0px');
+    void quiet(true).then(() => watch('300px'));
+  } else watch('900px');
+  return stop;
+}
+
+/** First pictures still on their way. Sharper copies wait for these. */
+const first = new Set<object>();
+const sharper: (() => void)[] = [];
+let sharpening = 0;
+const quietly: (() => void)[] = [];
+/**
+ * Resolves once the covers on screen are there: for everything that would only slow them down (banners, looking up
+ * other editions). At once on a fast line unless `always`.
+ */
+export function quiet(always = false): Promise<void> {
+  if (!always && !slowLine() && !unknownLine()) return Promise.resolve();
+  // A page that just opened hasn't asked for its covers yet.
+  return new Promise((res) => setTimeout(() => (quietly.push(res), pump()), 500));
+}
+function pump() {
+  if (first.size === 0) for (const go of quietly.splice(0)) go();
+  const lanes = slowLine() ? 2 : 6;
+  while (sharper.length && sharpening < lanes && (first.size === 0 || !slowLine())) sharper.shift()!();
+}
+/** Times a first picture and holds the sharper ones back until it's there. Call the result when it loaded or failed. */
+export function firstLoad(url: string): (ok: boolean) => void {
+  const me = {};
+  const t0 = performance.now();
+  first.add(me);
+  // One that never answers doesn't hold up the rest.
+  const giveUp = setTimeout(() => (first.delete(me), pump()), 8000);
+  let over = false;
+  return (ok) => {
+    if (over) return;
+    over = true;
+    clearTimeout(giveUp);
+    first.delete(me);
+    if (ok) {
+      shown.add(url);
+      noteLoad(performance.now() - t0, /\/cover\/small\//.test(url));
+    }
+    pump();
+  };
+}
+/** Fetches a sharper copy behind the one on screen. Resolves once it can be swapped in. */
+export function sharpen(url: string): { ready: Promise<boolean>; stop: () => void } {
+  let stop = () => {};
+  const ready = new Promise<boolean>((res) => {
+    const job = () => {
+      sharpening++;
+      const pic = new Image();
+      const end = (ok: boolean) => {
+        pic.onload = pic.onerror = null;
+        sharpening--;
+        if (ok) shown.add(url);
+        res(ok);
+        pump();
+      };
+      pic.decoding = 'async';
+      pic.dataset.noretry = '';
+      (pic as { fetchPriority?: string }).fetchPriority = 'low';
+      pic.onload = () => end(true);
+      pic.onerror = () => end(false);
+      pic.src = coverUrl(url);
+      stop = () => {
+        if (!pic.onload) return;
+        end(false);
+        pic.src = '';
+      };
+    };
+    sharper.push(job);
+    stop = () => {
+      const i = sharper.indexOf(job);
+      if (i >= 0) sharper.splice(i, 1);
+      res(false);
+    };
+    pump();
+  });
+  return { ready, stop: () => stop() };
 }
 
 // ── Trying again ──
@@ -47,7 +204,7 @@ export function startImageRetry() {
     'error',
     (e) => {
       const img = e.target;
-      if (!(img instanceof HTMLImageElement) || !/^https?:/.test(img.src) || 'noretry' in img.dataset) return;
+      if (!(img instanceof HTMLImageElement) || !/^(https?|lumina-media):/.test(img.src) || 'noretry' in img.dataset) return;
       const src = img.src;
       const t = tries.get(img);
       const n = t?.src === src ? t.n : 0;

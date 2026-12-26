@@ -627,9 +627,8 @@ export function usableExtensions(installed: Record<string, ExtMeta>, showAdult: 
 
 /** URL the player / reader can load: goes through the local proxy, which adds headers and CORS. */
 const headerKeys = new Map<string, Promise<string>>();
-export async function playableUrl(url: string, headers?: Record<string, string>) {
-  if (!/^https?:\/\//.test(url)) return url;
-  // One IPC round trip per distinct header set, not per page image.
+/** What the picture and stream proxy calls a set of request headers. One round trip per distinct set, not per page. */
+export function headerKey(headers?: Record<string, string>): Promise<string> {
   const hk = JSON.stringify(headers ?? {});
   let kp = headerKeys.get(hk);
   if (!kp) {
@@ -637,8 +636,18 @@ export async function playableUrl(url: string, headers?: Record<string, string>)
     headerKeys.set(hk, kp);
     kp.catch(() => headerKeys.delete(hk));
   }
-  const key = await kp;
+  return kp;
+}
+export async function playableUrl(url: string, headers?: Record<string, string>) {
+  if (!/^https?:\/\//.test(url)) return url;
+  const key = await headerKey(headers);
   return `${window.lumina.proxyBase}?k=${key}&u=${encodeURIComponent(url)}`;
+}
+
+/** A manga page: shown while it arrives, and kept for turning back (electron/pictures.ts, Pictures.java). */
+export async function pageUrl(url: string, headers?: Record<string, string>) {
+  const u = await playableUrl(url, headers);
+  return u === url ? u : `${u}&pic=page`;
 }
 
 /** What the player opens for a stream. A DASH one becomes HLS here, kept for as long as its links usually last. */

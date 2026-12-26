@@ -1,3 +1,4 @@
+import { SourceImg } from '../components/Cover';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from '../lib/toast';
 import { fetchLibrary, loginAniList, statusLabel, titleOf, visible, type LibraryEntry, type ListStatus } from '../lib/anilist';
@@ -278,7 +279,7 @@ function LocalCard({ e }: { e: LocalEntry }) {
   return (
     <div className="card" onClick={open}>
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        {e.cover ? <img src={e.cover} alt="" loading="lazy" draggable={false} /> : <div className="img-ph" />}
+        <SourceImg src={e.cover} />
         <div className="card-shine" />
         {e.nsfw && <span className="chip adult">18+</span>}
         {e.mediaId < 0 && <span className="chip badge">Source</span>}

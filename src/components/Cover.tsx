@@ -1,45 +1,137 @@
-import { useEffect, useMemo, useState, type ImgHTMLAttributes } from 'react';
+import { useEffect, useMemo, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
 import type { Media } from '../lib/anilist';
-import { coverSteps } from '../lib/images';
+import { coverSteps, coverUrl, firstLoad, sharpen, wasShown, whenNear } from '../lib/images';
 import { useCover } from '../lib/mangaCovers';
+import { headerKey } from '../lib/extensions';
+
+type Img = Omit<ImgHTMLAttributes<HTMLImageElement>, 'src' | 'loading'>;
+
+/** One pixel of nothing: keeps an <img> in place (and quiet) until it's its turn. */
+const EMPTY = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+
+/** Loads `steps` one after the other into one picture: the first when it's near the screen, sharper ones behind it. */
+function Steps({ steps, headers = '0', onGone, ...img }: { steps: string[]; headers?: string; onGone?: () => void } & Img) {
+  // The sharpest one that was on screen before shows at once.
+  const best = () => {
+    for (let i = steps.length - 1; i >= 0; i--) if (wasShown(steps[i])) return i;
+    return -1;
+  };
+  const el = useRef<HTMLImageElement>(null);
+  const [st, setSt] = useState(() => ({ steps, i: best(), direct: false }));
+  // Another title in the same place: starts over (while rendering, so the old picture never flashes).
+  let cur = st;
+  if (st.steps !== steps) setSt((cur = { steps, i: best(), direct: false }));
+  const { i, direct } = cur;
+  const src = steps[i];
+  const loaded = useRef('');
+  const timer = useRef<{ src: string; done: (ok: boolean) => void } | null>(null);
+
+  useEffect(() => {
+    if (i >= 0 || !steps.length || !el.current) return;
+    return whenNear(el.current, () => setSt((x) => (x.steps === steps && x.i < 0 ? { ...x, i: 0 } : x)));
+  }, [i, steps]);
+  useEffect(() => {
+    if (!src || wasShown(src)) return;
+    const done = firstLoad(src);
+    timer.current = { src, done };
+    return () => done(false);
+  }, [src]);
+  // Sharper: fetched behind the picture and only swapped in once it's complete.
+  const [ready, setReady] = useState('');
+  useEffect(() => {
+    const next = steps[i + 1];
+    if (i < 0 || !next || ready !== src) return;
+    const job = sharpen(next);
+    let alive = true;
+    void job.ready.then((ok) => alive && ok && setSt((x) => (x.steps === steps ? { ...x, i: i + 1 } : x)));
+    return () => {
+      alive = false;
+      job.stop();
+    };
+  }, [ready, src, i, steps]);
+
+  return (
+    <img
+      alt=""
+      decoding="async"
+      draggable={false}
+      referrerPolicy="no-referrer"
+      {...img}
+      ref={el}
+      src={src ? (direct ? src : coverUrl(src, headers)) : EMPTY}
+      data-wait={src ? undefined : ''}
+      onLoad={(e) => {
+        if (!src) return;
+        loaded.current = src;
+        if (timer.current?.src === src) timer.current.done(true);
+        setReady(src);
+        img.onLoad?.(e);
+      }}
+      onError={(e) => {
+        if (!src || loaded.current === src) return;
+        timer.current?.done(false);
+        if (navigator.onLine === false) return; // tried again when the connection is back
+        // This size is missing: the next one may be there. Then the site's own link, without the store.
+        if (i < steps.length - 1) setSt((x) => ({ ...x, i: i + 1 }));
+        else if (!direct) setSt((x) => ({ ...x, direct: true }));
+        else onGone?.();
+        img.onError?.(e);
+      }}
+    />
+  );
+}
 
 /**
  * A title's cover: the English edition's for manga while the language switch is on English. Shows a small version
  * first and sharpens it when the space (`wide`, in CSS pixels) and the connection ask for it.
  */
-export function Cover({ media, wide = 170, onLoad, onError, ...img }: { media: Media; wide?: number } & ImgHTMLAttributes<HTMLImageElement>) {
-  const url = useCover(media);
-  const steps = useMemo(() => coverSteps(url, wide), [url, wide]);
-  const [at, setAt] = useState({ steps, i: 0 });
-  const i = at.steps === steps ? at.i : 0;
-  const [next, setNext] = useState<string | null>(null);
-  // The sharper one is fetched behind the picture and only swapped in once it's complete.
+export function Cover({ media, wide = 170, ...img }: { media: Media; wide?: number } & Img) {
+  const [seen, setSeen] = useState(0);
+  const want = useCover(media, seen === media.id);
+  // The English cover, found later: it takes over once it's here, the one on screen stays until then.
+  const [now, setNow] = useState({ id: media.id, url: want });
+  let url = now.url;
+  if (now.id !== media.id || (now.url !== want && seen !== media.id)) setNow({ id: media.id, url: (url = want) });
   useEffect(() => {
-    if (!next) return;
+    if (want === url) return;
+    const first = coverSteps(want, wide)[0];
+    if (!first) return;
+    const job = sharpen(first);
     let alive = true;
-    const pic = new Image();
-    pic.decoding = 'async';
-    pic.onload = () => alive && setAt({ steps, i: steps.indexOf(next) });
-    pic.src = next;
+    void job.ready.then((ok) => alive && ok && setNow({ id: media.id, url: want }));
     return () => {
       alive = false;
-      pic.onload = null;
+      job.stop();
     };
-  }, [next, steps]);
-  return (
-    <img
-      alt=""
-      {...img}
-      src={steps[i] || undefined}
-      onLoad={(e) => {
-        if (i < steps.length - 1) setNext(steps[i + 1]);
-        onLoad?.(e);
-      }}
-      onError={(e) => {
-        // This size is missing: the next one may be there.
-        if (i < steps.length - 1 && navigator.onLine !== false) setAt({ steps, i: i + 1 });
-        onError?.(e);
-      }}
-    />
-  );
+  }, [want, url, wide, media.id]);
+  const steps = useMemo(() => coverSteps(url, wide), [url, wide]);
+  return <Steps steps={steps} {...img} onLoad={(e) => (setSeen(media.id), img.onLoad?.(e))} />;
+}
+
+/** Any other cover: by its link, with the headers its source asks for. `none` shows when there isn't one. */
+export function SourceImg({ src, headers, className, wide = 170, none, ...img }: { src?: string | null; headers?: Record<string, string>; className?: string; wide?: number; none?: ReactNode } & Img) {
+  const hk = headers && Object.keys(headers).length ? JSON.stringify(headers) : '';
+  const [key, setKey] = useState(hk ? '' : '0');
+  const [gone, setGone] = useState('');
+  const missed = useRef(0);
+  useEffect(() => {
+    missed.current = 0;
+    if (!gone) return;
+    const again = () => setGone('');
+    window.addEventListener('online', again);
+    return () => window.removeEventListener('online', again);
+  }, [gone, src]);
+  useEffect(() => {
+    if (!hk) return setKey('0');
+    let alive = true;
+    setKey('');
+    void headerKey(JSON.parse(hk)).then((k) => alive && setKey(k), () => alive && setKey('0'));
+    return () => {
+      alive = false;
+    };
+  }, [hk]);
+  const steps = useMemo(() => coverSteps(src ?? '', wide), [src, wide]);
+  if (!src || gone === src) return none !== undefined ? <>{none}</> : <div className={`${className ?? ''} img-ph`} />;
+  if (!key) return <div className={`${className ?? ''} img-ph`} />;
+  return <Steps steps={steps} headers={key} className={className} onGone={() => ++missed.current >= 3 && setGone(src)} {...img} />;
 }

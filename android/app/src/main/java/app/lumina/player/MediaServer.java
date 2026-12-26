@@ -12,6 +12,7 @@ import java.util.concurrent.*;
  * Tiny HTTP server on 127.0.0.1 that the WebView player talks to.
  *   /proxy/?k=KEY&u=URL  fetches URL with the extension's headers (e.g. Referer), adds CORS,
  *                        and rewrites HLS playlists so every segment also goes through the proxy.
+ *                        With &pic=cover or &pic=page it is a picture: shared and kept (see Pictures.java).
  *   /dl/ID/FILE          serves downloaded files with Range support (offline playback).
  */
 final class MediaServer {
@@ -20,10 +21,14 @@ final class MediaServer {
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Map<String, Map<String, String>> headerSets = new ConcurrentHashMap<>();
     private final SegAhead ahead = new SegAhead(headerSets);
+    final Pictures pictures;
     int port;
+    /** Covers have a port of their own: a page loads at most 6 things at once per address. */
+    int coverPort;
 
-    MediaServer(File dlRoot) {
+    MediaServer(File dlRoot, File cacheDir) {
         this.dlRoot = dlRoot;
+        pictures = new Pictures(cacheDir);
         headerSets.put("0", new HashMap<>());
     }
 
@@ -31,17 +36,24 @@ final class MediaServer {
         if (server != null && !server.isClosed()) return port;
         server = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
         port = server.getLocalPort();
+        listen(server);
+        ServerSocket second = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+        coverPort = second.getLocalPort();
+        listen(second);
+        return port;
+    }
+
+    private void listen(ServerSocket on) {
         Thread t = new Thread(() -> {
-            while (!server.isClosed()) {
+            while (!on.isClosed()) {
                 try {
-                    Socket s = server.accept();
+                    Socket s = on.accept();
                     pool.execute(() -> handle(s));
                 } catch (IOException ignored) { }
             }
         }, "lumina-media-server");
         t.setDaemon(true);
         t.start();
-        return port;
     }
 
     String register(Map<String, String> headers) {
@@ -175,6 +187,17 @@ final class MediaServer {
             return;
         }
         Map<String, String> headers = headerSets.get(key == null ? "0" : key);
+        String pic = uri.getQueryParameter("pic");
+        if (pic != null && !head) {
+            pictures.serve(pic.equals("cover"), (key == null ? "0" : key) + " " + target, target, headers, out, (status, type, length) -> {
+                Map<String, String> h = cors();
+                h.put("Content-Type", type);
+                if (length >= 0) h.put("Content-Length", String.valueOf(length));
+                h.put("Cache-Control", status == 200 ? "max-age=3600" : "no-store");
+                writeHead(out, status, h);
+            });
+            return;
+        }
         boolean whole = !head && req.get("range") == null;
         String ck = (key == null ? "0" : key) + " " + target;
         if (whole) {

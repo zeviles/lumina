@@ -725,7 +725,7 @@ function SyncBar() {
     return (
       <div className="sync-bar glass">
         <span>Log in to AniList and your extensions follow you to your phone, PC and tablet.</span>
-        <button className="btn sm glass" onClick={() => navigate({ name: 'settings' })}>
+        <button className="btn sm glass" onClick={() => navigate({ name: 'settings', tab: 'content' })}>
           Log in
         </button>
       </div>

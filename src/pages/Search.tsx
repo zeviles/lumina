@@ -1,3 +1,4 @@
+import { SourceImg } from '../components/Cover';
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
 import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
@@ -488,7 +489,7 @@ function ListRow({ m }: { m: Media }) {
   const entry = m.mediaListEntry;
   return (
     <button className="disc-row" onClick={() => navigate({ name: 'anime', id: m.id })}>
-      <Cover media={m} wide={60} loading="lazy" decoding="async" />
+      <Cover media={m} wide={60} />
       <div className="dr-main">
         <div className="dr-title">{titleOf(m)}</div>
         <div className="dr-facts muted small">{facts.join(' · ')}</div>
@@ -589,7 +590,7 @@ function MoreTitles({ items }: { items: CatalogTitle[] }) {
         {items.map((t) => (
           <button key={t.key} className="card catalog-card" onClick={() => navigate({ name: 'source', extId: '*', q: t.title })} title={`Find “${t.title}” on your sources`}>
             <div className="card-img">
-              {t.cover ? <img src={t.cover} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <div className="catalog-empty">{t.title.slice(0, 1)}</div>}
+              <SourceImg src={t.cover} none={<div className="catalog-empty">{t.title.slice(0, 1)}</div>} />
               {t.type && <span className="chip badge">{t.type}</span>}
             </div>
             <div className="card-title">{t.title}</div>

@@ -3,6 +3,7 @@ import { useSyncExternalStore } from 'react';
 import { getState, setState } from '../state';
 import type { ExtMeta, RepoResult } from '../types';
 import { compareVersions } from './extensions';
+import { idbGet, idbSet } from './idb';
 
 let data: RepoResult[] | null = null;
 let loading = false;
@@ -30,10 +31,24 @@ export async function refreshRepos(force = false): Promise<RepoResult[] | null> 
   }
 }
 
+/** The lists as they were last time: shown at once, and still there while a repository's site is down. */
+const KEPT = 'repoData';
+let keptRead: Promise<void> | null = null;
+const readKept = () =>
+  (keptRead ??= idbGet<{ data: RepoResult[] }>(KEPT).then((k) => {
+    if (data || !Array.isArray(k?.data)) return;
+    const urls = getState().repos;
+    const had = k.data.filter((r) => urls.includes(r.url));
+    if (!had.length) return;
+    data = had;
+    emit();
+  }));
+
 async function load(key: string) {
   loading = true;
   emit();
   try {
+    await readKept();
     const fresh = await window.lumina.repos.fetch(getState().repos);
     // A repository that can't be read right now keeps the list it had, next to its error.
     data = fresh.map((r) => {
@@ -41,6 +56,7 @@ async function load(key: string) {
       return had?.extensions.length ? { ...had, error: r.error } : r;
     });
     lastKey = key;
+    void idbSet(KEPT, { at: Date.now(), data: data.filter((r) => r.extensions.length).map(({ error: _, ...r }) => r) });
     void syncAdultMarks(data);
   } finally {
     loading = false;

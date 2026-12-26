@@ -4,6 +4,7 @@
 import { useEffect, useState } from 'react';
 import { isManga, type Media } from './anilist';
 import { useAppState } from '../state';
+import { quiet } from './images';
 
 const API = 'https://api.mangadex.org';
 const KEY = 'lumina.enCovers.v4';
@@ -98,7 +99,7 @@ const mdInflight = new Map<number, Promise<string>>();
 async function findMdId(m: Media): Promise<string> {
   const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
   for (const t of titles) {
-    const d = await getJson(`${API}/manga?limit=10&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&title=${encodeURIComponent(t)}`);
+    const d = await getJson(`${API}/manga?limit=5&contentRating[]=safe&contentRating[]=suggestive&contentRating[]=erotica&title=${encodeURIComponent(t)}`);
     const id = d.data?.find((x: any) => String(x.attributes?.links?.al ?? '') === String(m.id))?.id;
     if (id) return id;
   }
@@ -133,6 +134,8 @@ export function mangadexId(m: Media): Promise<string> {
 }
 
 async function lookup(m: Media): Promise<string> {
+  // An answer is as big as a cover: the covers on screen go first.
+  await quiet(true);
   const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
   const mdId = await mangadexId(m).catch(() => '');
   await slot();
@@ -175,10 +178,14 @@ export function englishCover(m: Media): Promise<string> {
   return p;
 }
 
-/** The cover to show for a title: the English edition's cover for manga when the language switch is on English. */
-export function useCover(m: Media): string {
+/**
+ * The cover to show for a title: the English edition's cover for manga when the language switch is on English.
+ * `look`: false until it's worth looking that one up (its own cover is on screen).
+ */
+export function useCover(m: Media, look = true): string {
   const original = m.coverImage.extraLarge ?? m.coverImage.large ?? '';
   const wantEn = useAppState((s) => s.settings.mangaLang) === 'english' && isManga(m);
+  const saver = useAppState((s) => s.settings.coverQuality) === 'fast';
   const [en, setEn] = useState<string | undefined>(() => (wantEn ? cachedEnglishCover(m.id) : undefined));
   useEffect(() => {
     if (!wantEn) return;
@@ -186,7 +193,7 @@ export function useCover(m: Media): string {
     const set = (u: string) => alive && setEn(u);
     const hit = cachedEnglishCover(m.id);
     if (hit !== undefined) setEn(hit);
-    else englishCover(m).then(set);
+    else if (look && !saver) englishCover(m).then(set);
     let l = listeners.get(m.id);
     if (!l) listeners.set(m.id, (l = new Set()));
     l.add(set);
@@ -194,6 +201,6 @@ export function useCover(m: Media): string {
       alive = false;
       l!.delete(set);
     };
-  }, [m.id, wantEn]);
+  }, [m.id, wantEn, look, saver]);
   return wantEn && en ? en : original;
 }
