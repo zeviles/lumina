@@ -497,14 +497,23 @@ export const sourceEpisodes = (id: string, itemId: string, audio?: Audio): Promi
   return filled('anime', id, itemId, a, (e, i) => ownEpisodes(e, i, a));
 };
 export const sourceChapters = (id: string, itemId: string): Promise<ExtChapter[]> => filled('manga', id, itemId, undefined, ownChapters);
-// Page lists are cached so the next chapter can be fetched while you read the current one.
+// Page lists are cached so the next chapter can be fetched while you read the current one, and kept on the device for some
+// hours: opening a chapter again starts at once. Links that ran out by then are asked for again (`renew` in Reader.tsx).
 const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
+const PAGES_MEM_MS = 15 * 60_000;
+const PAGES_KEEP_MS = 8 * 3600_000;
+const pagesKey = (id: string, chapterId: string) => `pages:1:${id}\u0000${chapterId}`;
 export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
   [id, chapterId] = unmix(id, chapterId);
   const key = `${id}\u0000${chapterId}`;
   const hit = pageCache.get(key);
-  if (hit && Date.now() - hit.at < 15 * 60_000) return hit.p;
-  const p = callExt<ExtPageImage[]>(id, 'getPages', [chapterId]);
+  if (hit && Date.now() - hit.at < PAGES_MEM_MS) return hit.p;
+  const p = idbGet<{ at: number; list: ExtPageImage[] }>(pagesKey(id, chapterId)).then(async (old) => {
+    if (old?.list?.length && Date.now() - old.at < PAGES_KEEP_MS) return old.list;
+    const list = await callExt<ExtPageImage[]>(id, 'getPages', [chapterId]);
+    if (list?.length) void idbSet(pagesKey(id, chapterId), { at: Date.now(), list });
+    return list;
+  });
   pageCache.set(key, { at: Date.now(), p });
   p.catch(() => pageCache.delete(key));
   if (pageCache.size > 40) pageCache.delete(pageCache.keys().next().value!);
@@ -512,7 +521,11 @@ export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage
 }
 
 /** A chapter's page links stopped working: ask for new ones next time. */
-export const forgetPages = (id: string, chapterId: string) => void pageCache.delete(unmix(id, chapterId).join('\u0000'));
+export function forgetPages(id: string, chapterId: string) {
+  [id, chapterId] = unmix(id, chapterId);
+  pageCache.delete(`${id}\u0000${chapterId}`);
+  return idbSet(pagesKey(id, chapterId), { at: 0, list: [] });
+}
 
 /** Which optional methods an installed extension implements (cached). */
 const methodCache = new Map<string, Promise<string[]>>();
@@ -723,6 +736,14 @@ export function usableExtensions(installed: Record<string, ExtMeta>, showAdult: 
     .filter((e) => !kind || kind === 'multi' || supports(e, kind))
     .sort((a, b) => Number(a.nsfw) - Number(b.nsfw) || a.name.localeCompare(b.name));
 }
+
+/**
+ * Sites with nothing but adult titles, going by their name. (Repositories mark ordinary sites 18+ too when they carry
+ * some: AnimeKai, say.) For an ordinary title they are never picked by themselves: what they list under its name is
+ * something else, and one that answered first used to win.
+ */
+export const adultOnly = (e: Pick<ExtMeta, 'nsfw' | 'name' | 'id'>) =>
+  !!e.nsfw && /hentai|porn|xxx|sex|xvideo|doujin|rule ?34|\bjav|nsfw|18\+|uncensored|erotic|8 ?muses|\badult/i.test(`${e.name} ${e.id}`);
 
 /** URL the player / reader can load: goes through the local proxy, which adds headers and CORS. */
 const headerKeys = new Map<string, Promise<string>>();

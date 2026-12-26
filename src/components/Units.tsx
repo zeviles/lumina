@@ -4,7 +4,10 @@ import { SourceImg } from './Cover';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { openPlayer, openReader } from '../nav';
 import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
-import { prepareEpisode } from '../lib/autoSource';
+import { checkedStreams, prepareEpisode } from '../lib/autoSource';
+import { roomy } from '../lib/images';
+import { warmVideo } from '../lib/warmVideo';
+import { warmChapter } from '../lib/pageLoader';
 import { downloadChapter, downloadEpisode, downloadProblem, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
@@ -148,9 +151,14 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   useEffect(() => {
     if (!episodes?.length) return;
     const next = episodes.find((e) => e.number > t.progress) ?? episodes[0];
-    // Its links, and (not on mobile data) which of its servers plays best right now.
-    const thrifty = (navigator as any).connection?.saveData || (navigator as any).connection?.type === 'cellular';
-    const timer = setTimeout(() => void (thrifty ? sourceStreams(t.extId, next.id, audio) : prepareEpisode(t.extId, next, audio)).catch(() => {}), 100);
+    // Its links, and (not on mobile data) which of its servers plays best right now, and the first piece of it.
+    const timer = setTimeout(() => {
+      if (!roomy()) return void sourceStreams(t.extId, next.id, audio).catch(() => {});
+      const spot = watch[`${t.mediaId}:${next.number}`];
+      void prepareEpisode(t.extId, next, audio)
+        .then(() => warmVideo(checkedStreams(t.extId, next.id, audio)?.[0], spot && spot.t > 5 && spot.t < spot.d - 60 ? spot.t : 0))
+        .catch(() => {});
+    }, 100);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [episodes, t.extId, audio]);
@@ -334,6 +342,22 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     };
   }, [t.extId, t.itemId, reload, mixed, setChapters]);
 
+  // The chapter you'll most likely open is got ready as soon as the list is here: its pages then show at once. Others when
+  // you point at them.
+  const warmTimer = useRef<number | undefined>(undefined);
+  const warm = (ch: ExtChapter | undefined, delay = 0, count?: number) => {
+    clearTimeout(warmTimer.current);
+    if (!ch || findDownload(t.mediaId, 'manga', ch.number)) return;
+    const pos = readPos[`${t.mediaId}:c${ch.number}`];
+    warmTimer.current = window.setTimeout(() => void warmChapter(t.extId, ch.id, pos && pos.page < pos.total - 1 ? pos.page : 0, count), delay);
+  };
+  const upNext = chapters?.find((c) => c.number > t.progress);
+  useEffect(() => {
+    warm(upNext, 50);
+    return () => clearTimeout(warmTimer.current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [upNext?.id, t.extId]);
+
   const read = (index: number) => {
     if (!chapters) return;
     openReader({
@@ -431,7 +455,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     const group = groupCount > 1 ? realGroup(ch.group) : '';
     const sub = [named(ch) ? ch.title : null, ch.via ? `From ${installed[ch.via]?.name ?? ch.via}` : null, group, started ? `Page ${pos.page + 1} of ${pos.total}` : null].filter(Boolean).join(' · ');
     return (
-      <div key={ch.id} className={cx('ch', read && 'watched', i === nextIdx && 'next')} onClick={() => read_(i)} title={ch.title || `Chapter ${ch.number}`}>
+      <div key={ch.id} className={cx('ch', read && 'watched', i === nextIdx && 'next')} onClick={() => read_(i)} onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ch, 150, 1)} onPointerDown={() => warm(ch, 0, 1)} title={ch.title || `Chapter ${ch.number}`}>
         <div className="ch-body">
           <span className="ch-num">
             {ch.volume && !volumeMode ? `Vol. ${ch.volume} · ` : ''}Ch. {ch.number}

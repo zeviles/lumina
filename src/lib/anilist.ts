@@ -880,8 +880,6 @@ async function sendProgress(mediaId: number, number: number, total?: number | nu
   window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId, entry: saved } }));
   return saved;
 }
-/** @deprecated kept for older callers */
-export const syncEpisodeWatched = syncProgress;
 
 export const GENRES = [
   'Action', 'Adventure', 'Comedy', 'Drama', 'Ecchi', 'Fantasy', 'Horror', 'Mahou Shoujo', 'Mecha', 'Music',

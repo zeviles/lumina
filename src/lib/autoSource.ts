@@ -1,7 +1,7 @@
 // The best source for an episode: every installed source is asked at the same time, each one's video is opened
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
-import { callIsMetadataOnly, compareStreams, findMapping, firstStreams, fitsWithoutYear, healthOf, inspectStream, isSliced, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
+import { adultOnly, callIsMetadataOnly, compareStreams, findMapping, firstStreams, fitsWithoutYear, healthOf, inspectStream, isSliced, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
 import { isDubTitle, qualityNum, splitAudio } from './audio';
 import { slowLine, thinLine } from './images';
 import { checkLinks } from './savedLinks';
@@ -57,9 +57,6 @@ export interface SourceSearch {
 export function videoSources(media: Pick<Media, 'isAdult'> | null): { first: ExtMeta[]; rest: ExtMeta[] } {
   const st = getState();
   const all = usableExtensions(st.installed, st.settings.showAdult, 'anime').filter((e) => !callIsMetadataOnly(e.id));
-  // Repositories mark ordinary sites 18+ too when they carry some adult titles (AnimeKai, say): only the ones
-  // that are all adult, going by their name, wait until the others have been asked.
-  const adultOnly = (e: ExtMeta) => e.nsfw && /hentai|porn|xxx|sex|xvideo|doujin|rule ?34|\bjav|nsfw|18\+|uncensored|erotic/i.test(`${e.name} ${e.id}`);
   const likely = (e: ExtMeta) => fitsLang(e.lang) < 2 && (media?.isAdult || !adultOnly(e)) && healthOf(e.id) !== 'down' && !sourceDown(e.id);
   return { first: all.filter(likely), rest: all.filter((e) => !likely(e)) };
 }

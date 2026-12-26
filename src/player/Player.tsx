@@ -11,6 +11,7 @@ import { savedMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
 import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource, linkSource, prepareEpisode, rememberPick, setManualSource, tryOn, videoSources, type FoundSource } from '../lib/autoSource';
 import { splitAudio } from '../lib/audio';
+import { knownSpeed, startLevel } from '../lib/warmVideo';
 import { useActiveArt } from '../lib/backdrop';
 import { nextInStory, storyOf, type Season, type Story } from '../lib/seasons';
 import { dismissToast, toast } from '../lib/toast';
@@ -20,7 +21,6 @@ import { SubLines } from './SubLines';
 import Signs from './Signs';
 import { checkClock, listenAhead, listenToHls, listenToVideo } from '../lib/subSound';
 import { Ears, namesIn, saidShare } from '../voice/listen';
-import { checkModel, getModel, MODEL_MB, useModel } from '../voice/model';
 import { SubSync, type Line, type Shift } from '../lib/subSync';
 import { langCode, nameTracks } from '../lib/subtitles';
 import { baseLang, inEnglish, myLang } from '../lib/lang';
@@ -240,10 +240,9 @@ export function Player(props: PlayerProps) {
   /** An English dub is playing: subtitles translated from the Japanese don't say what these voices say. */
   const dubbed = task ? task.audio === 'dub' : getState().settings.audio === 'dub' && streams?.[streamIdx]?.audio !== 'sub' && inEnglish(getState().installed[srcId]?.lang);
   const dubSubs = useAppState((s) => s.settings.dubSubs);
-  const model = useModel();
   /** The listening gave up on this video (its sound can't be read, or this device is too slow). */
   const [deaf, setDeaf] = useState('');
-  const voices = dubbed && dubSubs === 'voices' && model.state === 'ready' && !deaf;
+  const voices = dubbed && dubSubs === 'voices' && !deaf;
   const allSubs = [...subs, ...streamSubs, ...(dubbed ? [SPOKEN] : [])];
   /** You picked a track (or Off) for this episode: no automatic choice replaces it. */
   const subChosen = useRef(false);
@@ -323,9 +322,7 @@ export function Player(props: PlayerProps) {
   const [brightness, setBrightness] = useState(1);
   const [gesture, setGesture] = useState<{ kind: 'vol' | 'bright'; value: number } | null>(null);
   const subScale = useAppState((s) => s.settings.subScale);
-  const autoSkip = useAppState((s) => s.settings.autoSkipIntro);
   const scrubOn = useAppState((s) => s.settings.scrubPreview);
-  const skippedRef = useRef(new Set<number>());
   const prefetched = useRef(false);
   const linked = useRef(false);
   /** Asked the source again after every stream failed (a kept list whose links expired): once per episode. */
@@ -347,22 +344,21 @@ export function Player(props: PlayerProps) {
   const warm85 = useRef(0);
   const warmed = useRef(new Set<string>());
   /**
-   * Starts loading the video at `t` before you jump there (desktop: the proxy keeps it ready), so a skip or a
-   * click on the seek bar starts at once instead of buffering. Only what isn't buffered already.
+   * Starts loading the video at `t` before you jump there (the proxy keeps it ready), so a skip or a click on the
+   * seek bar starts at once instead of buffering. Only what isn't buffered already.
    */
   const warmAt = useCallback((t: number) => {
     const v = videoRef.current;
     const h = hlsRef.current;
-    if (!v || !h || window.lumina.platform === 'android') return;
+    if (!v || !h) return;
     for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t && v.buffered.end(i) >= t + 4) return;
     const frags = h.levels[h.currentLevel >= 0 ? h.currentLevel : h.nextLoadLevel]?.details?.fragments ?? [];
-    const at = frags.findIndex((f) => f.start <= t && t < f.start + f.duration);
-    for (const f of [frags[at], frags[at + 1]]) {
-      if (!f?.url || !f.url.startsWith(window.lumina.proxyBase) || warmed.current.has(f.url)) continue;
-      warmed.current.add(f.url);
-      if (warmed.current.size > 40) warmed.current.delete(warmed.current.values().next().value!);
-      void fetch(f.url + '&warm=1').catch(() => {});
-    }
+    const f = frags.find((x) => x.start <= t && t < x.start + x.duration);
+    if (!f?.url || !f.url.startsWith(window.lumina.proxyBase) || warmed.current.has(f.url)) return;
+    warmed.current.add(f.url);
+    if (warmed.current.size > 40) warmed.current.delete(warmed.current.values().next().value!);
+    // The ones after it follow by themselves once the player asks for this one.
+    void fetch(f.url + '&warm=1').catch(() => {});
   }, []);
   const drag = useRef<{ x: number; y: number; base: number; kind: 'vol' | 'bright' | null; moved: boolean } | null>(null);
   const [fullscreen, setFullscreen] = useState(() => window.lumina.platform === 'android');
@@ -569,7 +565,6 @@ export function Player(props: PlayerProps) {
     syncedRef.current = false;
     prefetched.current = false;
     linked.current = false;
-    skippedRef.current = new Set();
     if (!swapRef.current) {
       // A new episode. (A Sub/Dub swap keeps them, and fetches again if the new stream is another length.)
       setSkips([]);
@@ -872,8 +867,7 @@ export function Player(props: PlayerProps) {
       .filter((r) => (r.type === 'op' || r.type === 'ed' || r.type === 'recap') && r.end - r.start >= 5 && r.start >= 0);
     if (list.length) {
       sourceSkips.current = true;
-      skippedRef.current = new Set();
-      setSkips(list.sort((a, b) => a.start - b.start));
+        setSkips(list.sort((a, b) => a.start - b.start));
     } else if (sourceSkips.current) {
       // Swapped to a stream without its own times: ask AniSkip for this one.
       sourceSkips.current = false;
@@ -962,11 +956,6 @@ export function Player(props: PlayerProps) {
             },
           })
         : null);
-      // Its download broke off last time: on with it.
-      if (ears)
-        void checkModel().then((m) => {
-          if (m.state === 'none' && m.got > 0 && getState().settings.dubSubs === 'voices') void getModel();
-        });
       const listen = () => (getState().settings.subAutoSync ? syncWanted.current : false);
       // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
       subsReady.then(
@@ -995,7 +984,7 @@ export function Player(props: PlayerProps) {
         // Start at a quality this connection can carry: the speed measured last time (or what the system
         // reports), so a slow connection doesn't open on 1080p and stall straight away.
         const conn = (navigator as any).connection;
-        const remembered = Number(localStorage.getItem('lumina.bw')) || 0;
+        const remembered = knownSpeed();
         const reported = conn?.downlink > 0 ? conn.downlink * 1_000_000 * 0.8 : 0;
         const estimate = Math.max(300_000, Math.min(remembered || reported || 1_500_000, 50_000_000));
         const slowNet = estimate < 2_500_000 || conn?.saveData || /(^|-)2g|3g/.test(conn?.effectiveType ?? '');
@@ -1013,7 +1002,8 @@ export function Player(props: PlayerProps) {
           maxMaxBufferLength: phone ? 180 : 300,
           maxBufferSize: (phone ? 100 : 250) * 1000 * 1000,
           // What was watched is dropped, so hours of episodes don't fill the memory.
-          backBufferLength: phone ? 20 : 45,
+          // Enough of it stays for changing your mind after skipping the intro (85 s).
+          backBufferLength: phone ? 30 : 100,
           maxBufferHole: 0.5,
           // Jump small gaps instead of stalling on them.
           nudgeMaxRetry: 8,
@@ -1043,9 +1033,7 @@ export function Player(props: PlayerProps) {
         if (remembered)
           hls.once(Hls.Events.MANIFEST_PARSED, (_e, d) => {
             if (!hls || d.levels.length < 2) return;
-            let first = 0;
-            d.levels.forEach((l, i) => l.bitrate <= estimate * 0.35 && (first = i));
-            hls.startLevel = first;
+            hls.startLevel = startLevel(d.levels.map((l) => l.bitrate), estimate);
           });
         let netRetries = 0;
         let mediaRetries = 0;
@@ -1234,19 +1222,14 @@ export function Player(props: PlayerProps) {
     const names = namesIn(subs.filter((s) => s.lang?.startsWith('en')).flatMap((s) => s.cues ?? []));
     if (names.length) earsRef.current?.setNames(names);
   }, [subs, sourceKey]);
-  /** Spoken words from now on, for every dub: the model is fetched first if it isn't here. */
+  /** Spoken words from now on, for every dub. */
   const matchVoices = () => {
     localStorage.setItem(pickKey(true), ''); // no other choice for dubs any more
     subChosen.current = false;
     checked.current = false;
     setDeaf('');
     updateSettings({ dubSubs: 'voices' });
-    if (model.state === 'ready') return setActiveSub(allSubs.length - 1);
-    toast(`Getting the speech model (${MODEL_MB} MB, only once). It switches over by itself.`, 'info');
-    void getModel().then((m) => {
-      if (m.state === 'ready') toast('Spoken words are on for every dub.', 'success');
-      else if (m.error) toast(`The speech model didn’t arrive: ${m.error}. What’s here is kept.`, 'error');
-    });
+    setActiveSub(allSubs.length - 1);
   };
 
   // Subtitles are drawn by Lumina itself: they can move above the control bar and take a delay.
@@ -1674,15 +1657,6 @@ export function Player(props: PlayerProps) {
       savePosition();
     }
     const s = getState();
-    // Intro / outro skipping
-    const sk = skips.findIndex((r) => v.currentTime >= r.start && v.currentTime < r.end - 1);
-    const guest = getParty().status === 'live' && getParty().role === 'guest';
-    // In a party only the host skips (it reaches everyone); a guest skipping on their own made everyone jump.
-    if (sk >= 0 && s.settings.autoSkipIntro && !guest && !skippedRef.current.has(sk)) {
-      skippedRef.current.add(sk);
-      v.currentTime = skips[sk].end;
-      toast(skips[sk].type === 'op' ? 'Skipped intro' : skips[sk].type === 'recap' ? 'Skipped recap' : 'Skipped outro');
-    }
     // A skip coming up (intro, recap), or the "+85 s" button early on: have the video at its end loading already.
     // Only with plenty in hand: right after the start it took the line from the video itself.
     const spare = bufferAhead(v) > 30;
@@ -1887,10 +1861,28 @@ export function Player(props: PlayerProps) {
     else v.pause();
     setFlash({ play: !v.paused, at: Date.now() });
   };
+  /**
+   * A jump to where nothing is loaded waits for one whole piece. In the best quality that can take seconds, so the first
+   * one comes in a quality that's here in a moment (if its playlist is known already), and the next is as good as before.
+   */
+  const landQuick = (t: number) => {
+    const v = videoRef.current;
+    const h = hlsRef.current;
+    if (!v || !h || !h.autoLevelEnabled || h.levels.length < 2 || !(h.bandwidthEstimate > 0)) return;
+    for (let i = 0; i < v.buffered.length; i++) if (v.buffered.start(i) <= t && v.buffered.end(i) > t + 0.5) return;
+    const now = h.nextAutoLevel;
+    const piece = h.levels[now]?.details?.fragments.find((x) => x.start <= t && t < x.start + x.duration);
+    if (!piece || warmed.current.has(piece.url)) return;
+    const secs = (l: number) => (h.levels[l].bitrate * piece.duration) / h.bandwidthEstimate;
+    let to = now;
+    for (let l = now; l >= 0 && secs(to) > 0.6; l--) if (h.levels[l].details) to = l;
+    if (to < now) h.nextAutoLevel = to;
+  };
   const seek = (t: number) => {
     const v = videoRef.current;
     if (!v || !(v.duration > 0)) return;
     const to = Math.max(0, Math.min(v.duration - 0.25, t));
+    landQuick(to);
     v.currentTime = to;
     // Move the bar now: waiting for 'timeupdate' made the handle jump back while the video seeked.
     setTime(to);
@@ -2144,12 +2136,9 @@ export function Player(props: PlayerProps) {
     const t = setTimeout(() => setGesture(null), drag.current ? 1500 : 700);
     return () => clearTimeout(t);
   }, [gesture]);
-  // The button shows for the whole intro / outro. With auto-skip on it still shows where auto-skip won't act:
-  // for a party guest (only the host skips), and when you went back into one that was already skipped.
-  const activeIdx = skips.findIndex((r) => time >= r.start && time < r.end - 1);
-  const activeSkip = activeIdx >= 0 ? skips[activeIdx] : undefined;
-  const partyNow = getParty();
-  const showSkip = !!activeSkip && (!autoSkip || (partyNow.status === 'live' && partyNow.role === 'guest') || skippedRef.current.has(activeIdx));
+  // Intros and outros always play; the button jumps past one.
+  const activeSkip = skips.find((r) => time >= r.start && time < r.end - 1);
+
   useEffect(() => {
     if (!flash) return;
     const t = setTimeout(() => setFlash(null), 650);
@@ -2406,18 +2395,6 @@ export function Player(props: PlayerProps) {
       {activeSub >= 0 && shown.signs && <div className={cx('signs-small', showControls && 'lift')}>{shown.signs}</div>}
       {activeSub >= 0 && <SubLines text={shown.top} top lift={showControls || !playing} />}
       {activeSub >= 0 && <SubLines text={shown.text} lift={showControls || !playing} />}
-      {dubbed && dubSubs === undefined && duration > 0 && !loading && activeSub >= 0 && activeSub < allSubs.length - 1 && !isCaptions(allSubs[activeSub]) && (
-        <div className="voice-offer glass strong" role="dialog" aria-label="Subtitles for the dub">
-          <b>Subtitles that match the voices?</b>
-          <p>
-            These are usually translated from the Japanese, so the Dub says other words. Lumina can write down what is really said, on this device. Now and then it mishears a word. One download of {MODEL_MB} MB.
-          </p>
-          <div className="row-actions">
-            <button className="btn sm primary" onClick={matchVoices}>Match the voices</button>
-            <button className="btn sm glass" onClick={() => updateSettings({ dubSubs: 'source' })}>Keep these</button>
-          </div>
-        </div>
-      )}
       {gesture && (
         <div className="gesture-hud glass strong">
           {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}
@@ -2430,7 +2407,7 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
-      {showSkip && activeSkip && (
+      {activeSkip && (
         <button key={`${activeSkip.type}${activeSkip.start}`} className="skip-chip btn primary" onClick={() => seek(activeSkip.end)}>
           <ISkip size={16} /> {activeSkip.type === 'op' ? 'Skip intro' : activeSkip.type === 'recap' ? 'Skip recap' : 'Skip outro'}
         </button>
@@ -2500,7 +2477,7 @@ export function Player(props: PlayerProps) {
             const f = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
             setHover({ x: e.clientX - r.left, t: f * duration });
             clearTimeout(hoverWarm.current);
-            hoverWarm.current = window.setTimeout(() => warmAt(f * duration), 250);
+            hoverWarm.current = window.setTimeout(() => warmAt(f * duration), 140);
           }}
           onPointerLeave={() => !scrubbing.current && setHover(null)}
         >
@@ -2520,6 +2497,9 @@ export function Player(props: PlayerProps) {
             onPointerDown={(e) => {
               scrubbing.current = true;
               poke();
+              // Where you press is usually where you land: a head start until you let go.
+              const r = e.currentTarget.getBoundingClientRect();
+              if (duration) warmAt(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * duration);
               // Keep getting the move/up events even when the pointer leaves the thin bar.
               try {
                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -2585,12 +2565,10 @@ export function Player(props: PlayerProps) {
                       if (s.voice) return matchVoices();
                       subChosen.current = true;
                       setActiveSub(i);
-                      if (dubbed && dubSubs === undefined) updateSettings({ dubSubs: 'source' });
                       localStorage.setItem(pickKey(dubbed), JSON.stringify({ lang: s.lang ?? '', label: s.label }));
                     }}
                   >
                     {s.label}
-                    {s.voice && model.state !== 'ready' && (model.state === 'loading' ? ` · ${Math.floor((model.got / 1e6 / MODEL_MB) * 100)}%` : ` · ${MODEL_MB} MB`)}
                     {s.ownId && (
                       <span
                         role="button"

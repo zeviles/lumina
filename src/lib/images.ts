@@ -27,6 +27,12 @@ export function slowLine(): boolean {
   return coverMs > 900 || (!!c && (!!c.saveData || (!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2)));
 }
 
+/** Not on mobile data or data saving: things you'll probably open next may be fetched ahead. */
+export function roomy(): boolean {
+  const c = (navigator as { connection?: { saveData?: boolean; type?: string } }).connection;
+  return navigator.onLine !== false && !c?.saveData && c?.type !== 'cellular';
+}
+
 /** Fine for one video, not for several at once (the browser's figure, in Mbit/s, stops at 10). */
 export function thinLine(): boolean {
   const d = (navigator as { connection?: { downlink?: number } }).connection?.downlink;

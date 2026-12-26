@@ -11,8 +11,6 @@ import { toast } from './toast';
 
 const DAY = 86400_000;
 
-export const useDownloadRules = () => useAppState((s) => s.downloadRules);
-
 function patchRules(ids: string[], change: (r: DownloadRule) => DownloadRule) {
   const next = { ...getState().downloadRules };
   for (const id of ids) {

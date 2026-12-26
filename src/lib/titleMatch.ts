@@ -459,6 +459,10 @@ export function numberClash(m: Named, title: string): boolean {
 const tidy = (t: string) => t.replace(/[‘’´`]/g, "'").replace(/[“”"]/g, '').replace(/×/g, 'x').replace(/[:!?~〜★☆♥♡]/g, ' ').replace(/\s+/g, ' ').trim();
 const latin = (t: string) => /[a-z]/i.test(t) && !/[\u0400-\u{10ffff}]/u.test(t.replace(/[\u2010-\u2030★☆♥♡×]/g, ''));
 
+/** A name without the edition other catalogues add to it: "(Fan Colored)", "- Digital Colored Comics". */
+const plainEdition = (t: string) =>
+  t.replace(/\s*[([][^()[\]]*\b(?:official|fan|digital|full|colou?r(?:ed)?|volumes?)\b[^()[\]]*[)\]]\s*$/i, '').replace(/\s*[-–:]\s*(?:official|fan|digital|full)\s+colou?r(?:ed)?\b.*$/i, '').trim() || t;
+
 /**
  * Search words for a show in two rounds. The first: its names, as a person would type them. The second, when that found
  * nothing sure: other catalogues' names for it, then less and less of the name (its first words, its rarest word),
@@ -481,8 +485,10 @@ export function searchRounds(m: Named, more: string[] = []): [string[], string[]
   for (const t of other.slice(0, 2)) add(first, t);
   if (m.type === 'MANGA') add(first, native);
   const second: string[] = [];
-  for (const t of more.filter(latin).slice(0, 4)) add(second, t);
-  for (const t of [english, romaji, ...more.filter(latin).slice(0, 1)]) {
+  // "… (Official Colored)" finds nothing its plain name doesn't.
+  const others = more.filter(latin).map(plainEdition).filter((t) => !seen.has(tidy(t).toLowerCase()));
+  for (const t of others.slice(0, 4)) add(second, t);
+  for (const t of [english, romaji, ...others.slice(0, 1)]) {
     if (!t) continue;
     const words = tidy(mainTitle(t)).split(' ').filter((w) => !/^(?:the|season|part|\d+(?:st|nd|rd|th))$/i.test(w));
     const big = words.filter((w) => !SMALL.has(w.toLowerCase()));

@@ -61,7 +61,6 @@ export const IGlobe = base(<><circle cx="12" cy="12" r="8.5" /><path d="M3.5 12h
 export const ILock = base(<><rect x="5" y="10.5" width="14" height="10" rx="2" /><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3" /></>);
 export const IMenu = base(<path d="M4 7h16M4 12h16M4 17h16" />);
 export const ITag = base(<><path d="M3.5 12.5V4h8.5l8.5 8.5-8.5 8.5z" /><circle cx="8" cy="8.5" r="1.3" /></>);
-export const IPlusCircle = base(<><circle cx="12" cy="12" r="8.5" /><path d="M12 8.5v7M8.5 12h7" /></>);
 export const ILink = base(<><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1" /><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1" /></>);
 export const IFrame = base(<><rect x="3" y="5" width="18" height="14" rx="2" /><path d="M7 9v6M17 9v6" /></>);
 export const IEye = base(<><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" /><circle cx="12" cy="12" r="2.8" /></>);

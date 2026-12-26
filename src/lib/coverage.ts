@@ -4,7 +4,7 @@
 import { savedMedia, type Media } from './anilist';
 import { isDubTitle, splitAudio } from './audio';
 import { isManualSource, videoSources } from './autoSource';
-import { findMapping, langRank, ownChapters, ownEpisodes, rankMatches, searchFor, sourceDown, sourcePages, sourceStreams, usableExtensions, withoutChecks } from './extensions';
+import { adultOnly, findMapping, langRank, ownChapters, ownEpisodes, rankMatches, searchFor, sourceDown, sourcePages, sourceStreams, usableExtensions, withoutChecks } from './extensions';
 import { slowLine } from './images';
 import { setMix } from './mix';
 import { addTrial, askRepos, bestEntry, dropTrial, findInRepos, findSeasonSlice, firstHit, keepTrial, matchOn, unitsHeld } from './sourceFinder';
@@ -58,7 +58,7 @@ export function sourcesFor(media: Media, kind: Kind): ExtMeta[] {
     const { first, rest } = videoSources(media);
     return first.length ? first : rest;
   }
-  const all = usableExtensions(s.installed, s.settings.showAdult, 'manga').filter((e) => !sourceDown(e.id));
+  const all = usableExtensions(s.installed, s.settings.showAdult, 'manga').filter((e) => !sourceDown(e.id) && (media.isAdult || !adultOnly(e)));
   const rank = (e: ExtMeta) => langRank(e, s.settings.mangaLang, media.countryOfOrigin);
   const good = all.filter((e) => rank(e) < 2);
   return (good.length ? good : all).sort((a, b) => rank(a) - rank(b));
@@ -148,7 +148,9 @@ function repoDue(key: string, note = false): boolean {
 }
 /** Extensions Auto may add for one title. */
 const MAX_NEW = 3;
-const REPO_TRIES = 10;
+/** Extensions tried before stopping: by themselves (a day later it goes on with the rest), and when you ask. */
+const REPO_TRIES = 40;
+const REPO_TRIES_ASKED = 400;
 
 export interface SurveyOptions {
   alive: () => boolean;
@@ -200,6 +202,19 @@ async function look(media: Media, kind: Kind, o: SurveyOptions): Promise<Report 
   });
   if (!alive()) return null;
   count();
+
+  // Something is missing, and some gave no answer: those once more, one by one. One of them may have it.
+  if (r.missing.length && r.silent.length) {
+    const again = sources.filter((e) => r.silent.includes(e.name) && !sourceDown(e.id));
+    await each(again, slow ? 1 : 3, async (ext) => {
+      if (!alive() || !(await within(ask(media, kind, ext), 30_000).catch(() => false))) return;
+      r.silent = r.silent.filter((n) => n !== ext.name);
+      count();
+      say();
+    });
+    if (!alive()) return null;
+    count();
+  }
 
   // ── Filling in ──
   const missing = r.missing;
@@ -267,7 +282,10 @@ async function look(media: Media, kind: Kind, o: SurveyOptions): Promise<Report 
   if (left.length && (o.repos === 'now' || (o.repos === 'auto' && auto && repoDue(key)))) {
     r.busy = 'repos';
     const got: Holder[] = [];
-    await askRepos(media, kind, alive, o.repos === 'now' ? 40 : slow ? REPO_TRIES / 2 : REPO_TRIES, (ext, held) => {
+    // Until what has been found holds everything that's missing. For an anime a few of them: one may turn out to have
+    // the other audio only.
+    const enough = () => got.length >= (kind === 'anime' ? 3 : 1) && !got.reduce((l, h) => minus(l, gainOf(h.held)), left).length;
+    await askRepos(media, kind, () => alive() && !enough(), o.repos === 'now' ? REPO_TRIES_ASKED : slow || window.lumina.platform === 'android' ? 12 : REPO_TRIES, (ext, held) => {
       got.push({ ext, held: { at: Date.now(), ...held }, installed: false });
       r.holders = [...r.holders, got[got.length - 1]];
       say();

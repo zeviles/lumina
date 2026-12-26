@@ -1,9 +1,10 @@
 // Runs the speech model away from the picture, on one processor core, so the video stays smooth.
 import * as ort from 'onnxruntime-web/wasm';
+import { unpackModel } from './unpack';
 import { melOf, type WordCost, wordCosts, type Word, wordsOf } from './ear';
 
 export type ToWorker =
-  | { type: 'load'; engine: ArrayBuffer; model: Uint8Array; pieces: string[]; common: string[] }
+  | { type: 'load'; engine: ArrayBuffer; model: ArrayBuffer; pieces: string[]; common: string[] }
   | { type: 'names'; names: string[] }
   | { type: 'hear'; id: number; sound: Float32Array; from: number };
 export type FromWorker = { type: 'ready' } | { type: 'failed'; why: string } | { type: 'heard'; id: number; words: Word[]; ms: number };
@@ -21,7 +22,7 @@ async function handle(m: ToWorker) {
     ort.env.logLevel = 'error';
     ({ pieces, common } = m);
     cost = wordCosts(common);
-    session = await ort.InferenceSession.create(m.model, { executionProviders: ['wasm'] });
+    session = await ort.InferenceSession.create(unpackModel(new Uint8Array(m.model)), { executionProviders: ['wasm'] });
     say({ type: 'ready' });
   } else if (m.type === 'names') cost = wordCosts(common, m.names);
   else {

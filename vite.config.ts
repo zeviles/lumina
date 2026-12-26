@@ -9,6 +9,13 @@ const updateFeed = process.env.LUMINA_UPDATE_FEED ?? pkg.lumina?.updateFeed ?? '
 export default defineConfig({
   plugins: [
     react(),
+    // The speech engine ships packed (public/voice/ort.wasm.bin): not its 15 MB original as well.
+    {
+      name: 'lumina-one-engine',
+      generateBundle(_, bundle) {
+        for (const f of Object.keys(bundle)) if (/ort-wasm.*\.wasm$/.test(f)) delete bundle[f];
+      },
+    },
     // Dev only (the ?mock web preview): /proxy/?u=<url> just redirects, standing in for the app's proxy.
     {
       name: 'lumina-dev-proxy',

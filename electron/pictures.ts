@@ -1,6 +1,7 @@
 // Pictures: covers and manga pages.
 //  • One download per picture, shared by everyone who asks for it, and shown while it is still arriving.
 //  • Covers are kept on disk, big ones made smaller, so they show at once the next time (offline too).
+//  • The last pages read are in memory, and on disk as well for opening a chapter again after a restart.
 // Android does the same in Pictures.java: keep the rules of both alike.
 import { nativeImage } from 'electron';
 import crypto from 'node:crypto';
@@ -16,6 +17,8 @@ const SILENT_MS = 20_000;
 const LEFT_MS = 1500;
 /** Pages kept in memory, so turning back and opening the next chapter are instant. */
 const PAGES_MAX = 128 * 1024 * 1024;
+/** And on disk. */
+const PAGES_DISK = 120 * 1024 * 1024;
 const ITEM_MAX = 16 * 1024 * 1024;
 /** Covers bigger than this are kept as a smaller copy. */
 const SHRINK_FROM = 90 * 1024;
@@ -117,6 +120,76 @@ class Flight {
   }
 }
 
+const fileOf = (ck: string) => crypto.createHash('sha1').update(ck).digest('hex');
+
+/** Pictures kept in a folder, the ones not seen for longest thrown out first. */
+function shelf(dir: string, limit: () => number) {
+  const kept = new Map<string, { size: number; at: number }>();
+  let keptBytes = 0;
+  const ready = (async () => {
+    await fsp.mkdir(dir, { recursive: true });
+    const names = await fsp.readdir(dir);
+    const stats = await Promise.all(names.map(async (n) => ({ n, st: await fsp.stat(path.join(dir, n)).catch(() => null) })));
+    for (const { n, st } of stats.sort((a, b) => (a.st?.mtimeMs ?? 0) - (b.st?.mtimeMs ?? 0))) {
+      if (!st || n.endsWith('.tmp')) {
+        void fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+        continue;
+      }
+      kept.set(n, { size: st.size, at: st.mtimeMs });
+      keptBytes += st.size;
+    }
+  })().catch(() => {});
+  const drop = (n: string) => {
+    keptBytes -= kept.get(n)?.size ?? 0;
+    kept.delete(n);
+    return fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
+  };
+  const trim = () => {
+    const max = limit();
+    if (keptBytes <= max) return;
+    for (const n of [...kept.keys()]) {
+      if (keptBytes <= max * 0.9) break;
+      void drop(n);
+    }
+  };
+  const save = async (n: string, body: Buffer) => {
+    const tmp = path.join(dir, `${n}.tmp`);
+    await fsp.writeFile(tmp, body);
+    await fsp.rename(tmp, path.join(dir, n));
+    keptBytes += body.length - (kept.get(n)?.size ?? 0);
+    kept.delete(n);
+    kept.set(n, { size: body.length, at: Date.now() });
+    trim();
+  };
+  const read = async (n: string): Promise<Buffer | null> => {
+    await ready;
+    const e = kept.get(n);
+    if (!e) return null;
+    const body = await fsp.readFile(path.join(dir, n)).catch(() => null);
+    if (!body?.length) return void drop(n), null;
+    // Last used: the ones not seen for longest go first. Written to disk once a day at most.
+    kept.delete(n);
+    kept.set(n, e);
+    if (Date.now() - e.at > 86400_000) {
+      e.at = Date.now();
+      void fsp.utimes(path.join(dir, n), new Date(), new Date()).catch(() => {});
+    }
+    return body;
+  };
+  return {
+    save,
+    read,
+    async used() {
+      await ready;
+      return keptBytes;
+    },
+    async clear() {
+      await ready;
+      await Promise.all([...kept.keys()].map(drop));
+    },
+  };
+}
+
 export function pictures(dir: string, coverLimit: () => number, getPage: Get, getCover: Get) {
   const flights = new Map<string, Flight>();
 
@@ -134,64 +207,13 @@ export function pictures(dir: string, coverLimit: () => number, getPage: Get, ge
     }
   };
 
-  // ── Covers: on disk ──
-  const kept = new Map<string, { size: number; at: number }>();
-  let keptBytes = 0;
-  const ready = (async () => {
-    await fsp.mkdir(dir, { recursive: true });
-    const names = await fsp.readdir(dir);
-    const stats = await Promise.all(names.map(async (n) => ({ n, st: await fsp.stat(path.join(dir, n)).catch(() => null) })));
-    for (const { n, st } of stats.sort((a, b) => (a.st?.mtimeMs ?? 0) - (b.st?.mtimeMs ?? 0))) {
-      if (!st || n.endsWith('.tmp')) {
-        void fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
-        continue;
-      }
-      kept.set(n, { size: st.size, at: st.mtimeMs });
-      keptBytes += st.size;
-    }
-  })().catch(() => {});
-  const fileOf = (ck: string) => crypto.createHash('sha1').update(ck).digest('hex');
-  const drop = (n: string) => {
-    keptBytes -= kept.get(n)?.size ?? 0;
-    kept.delete(n);
-    return fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
-  };
-  const trim = () => {
-    const max = coverLimit();
-    if (keptBytes <= max) return;
-    for (const n of [...kept.keys()]) {
-      if (keptBytes <= max * 0.9) break;
-      void drop(n);
-    }
-  };
-  const save = async (n: string, body: Buffer) => {
-    const tmp = path.join(dir, `${n}.tmp`);
-    await fsp.writeFile(tmp, body);
-    await fsp.rename(tmp, path.join(dir, n));
-    keptBytes += body.length - (kept.get(n)?.size ?? 0);
-    kept.delete(n);
-    kept.set(n, { size: body.length, at: Date.now() });
-    trim();
-  };
-  const readCover = async (n: string): Promise<Buffer | null> => {
-    await ready;
-    const e = kept.get(n);
-    if (!e) return null;
-    const body = await fsp.readFile(path.join(dir, n)).catch(() => null);
-    if (!body?.length) return void drop(n), null;
-    // Last used: the ones not seen for longest go first. Written to disk once a day at most.
-    kept.delete(n);
-    kept.set(n, e);
-    if (Date.now() - e.at > 86400_000) {
-      e.at = Date.now();
-      void fsp.utimes(path.join(dir, n), new Date(), new Date()).catch(() => {});
-    }
-    return body;
-  };
+  // ── On disk ──
+  const covers = shelf(dir, coverLimit);
+  const pageShelf = shelf(`${dir}-pages`, () => PAGES_DISK);
   // Making a cover smaller takes some 20 ms on the main thread: one at a time, with room in between.
   let shrinking = Promise.resolve();
   const keepCover = (n: string, body: Buffer, type: string) => {
-    if (body.length <= SHRINK_FROM || !/jpeg|png/.test(type)) return void save(n, body).catch(() => {});
+    if (body.length <= SHRINK_FROM || !/jpeg|png/.test(type)) return void covers.save(n, body).catch(() => {});
     shrinking = shrinking.then(async () => {
       await new Promise((r) => setTimeout(r, 120));
       let small = body;
@@ -205,7 +227,7 @@ export function pictures(dir: string, coverLimit: () => number, getPage: Get, ge
       } catch {
         /* kept as it is */
       }
-      await save(n, small).catch(() => {});
+      await covers.save(n, small).catch(() => {});
     });
   };
 
@@ -243,24 +265,32 @@ export function pictures(dir: string, coverLimit: () => number, getPage: Get, ge
         pages.set(ck, hit);
         return answer(hit.body, hit.type);
       }
-      return load(getPage, ck, url, headers, signal, (body, type) => keepPage(ck, { body, type }));
+      const n = fileOf(ck);
+      const had = flights.has(ck) ? null : await pageShelf.read(n);
+      if (had) {
+        const type = pictureType(had) || 'image/jpeg';
+        keepPage(ck, { body: had, type });
+        return answer(had, type);
+      }
+      return load(getPage, ck, url, headers, signal, (body, type) => {
+        keepPage(ck, { body, type });
+        void pageShelf.save(n, body).catch(() => {});
+      });
     },
     /** A cover: from this device if it was here before. */
     async cover(ck: string, url: string, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
       const n = fileOf(ck);
-      const had = await readCover(n);
+      const had = await covers.read(n);
       if (had) return answer(had, pictureType(had) || 'image/jpeg');
       return load(getCover, `cover ${ck}`, url, headers, signal, (body, type) => keepCover(n, body, type));
     },
     async usage() {
-      await ready;
-      return keptBytes;
+      return (await covers.used()) + (await pageShelf.used());
     },
     async clear() {
-      await ready;
       pages.clear();
       pageBytes = 0;
-      await Promise.all([...kept.keys()].map(drop));
+      await Promise.all([covers.clear(), pageShelf.clear()]);
     },
   };
 }

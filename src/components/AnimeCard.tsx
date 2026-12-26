@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cleanDescription, formatLabel, fullMedia, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
+import { aboutToOpen } from '../lib/ahead';
 import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
@@ -40,6 +41,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [touchPreview, setTouchPreview] = useState(false);
   const timer = useRef<number | undefined>(undefined);
+  const soon = useRef<number | undefined>(undefined);
   const pressTimer = useRef<number | undefined>(undefined);
   const longPressed = useRef(false);
   useAppState((s) => s.settings.titleLang); // re-render on title language change
@@ -47,20 +49,23 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
 
   const enter = () => {
     if (trailersOn()) warmYouTube();
+    clearTimeout(soon.current);
+    soon.current = window.setTimeout(() => aboutToOpen(media), 150);
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());
     }, HOVER_DELAY);
   };
   const leave = () => {
+    clearTimeout(soon.current);
     clearTimeout(timer.current);
     setRect(null);
   };
-  useEffect(() => () => (clearTimeout(timer.current), clearTimeout(pressTimer.current)), []);
+  useEffect(() => () => (clearTimeout(soon.current), clearTimeout(timer.current), clearTimeout(pressTimer.current)), []);
 
   // Touch: long-press shows the preview, a normal tap opens the anime.
   const pressStart = (e: React.PointerEvent) => {
-    if (e.pointerType === 'mouse') return;
+    if (e.pointerType === 'mouse') return void aboutToOpen(media);
     longPressed.current = false;
     clearTimeout(pressTimer.current);
     pressTimer.current = window.setTimeout(() => {

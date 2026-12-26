@@ -23,12 +23,13 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { NEEDS_CHECK, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, adultOnly, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { toast } from '../lib/toast';
 import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, rightEntry, type RepoFind } from '../lib/sourceFinder';
+import { sourcesFor } from '../lib/coverage';
 import { useActiveArt } from '../lib/backdrop';
-import { checkLinks, checkNow, doubtful, dropLink } from '../lib/savedLinks';
+import { checkLinks, checkNow, doubtful, dropLink, wrongKind } from '../lib/savedLinks';
 import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
@@ -674,18 +675,18 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     const list = usableExtensions(installed, showAdult, kind).filter((e) => kind === 'manga' || !callIsMetadataOnly(e.id)); // a catalog has nothing to play
     // Anime: those in your language first, else as they are.
     if (kind !== 'manga') return list.map((e, i) => ({ e, i, r: fitsLang(e.lang) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.e);
-    // Manga: sources in the chosen language (English or the original) come first.
+    // Manga: sources in the chosen language (English or the original) come first, those for adults only last.
     return list
-      .map((e, i) => ({ e, i, r: langRank(e, mangaLang, media.countryOfOrigin) }))
+      .map((e, i) => ({ e, i, r: langRank(e, mangaLang, media.countryOfOrigin) + (!media.isAdult && adultOnly(e) ? 10 : 0) }))
       .sort((a, b) => a.r - b.r || a.i - b.i)
       .map((x) => x.e);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [installed, showAdult, kind, mangaLang, contentLang, media.countryOfOrigin]);
+  }, [installed, showAdult, kind, mangaLang, contentLang, media.countryOfOrigin, media.isAdult]);
 
   const pickSource = () => {
     const pref = getState().preferredSource[media.id];
     const best = sources.find((s) => healthOf(s.id) !== 'down') ?? sources[0];
-    const p = sources.find((s) => s.id === pref);
+    const p = wrongKind(media, pref) ? undefined : sources.find((s) => s.id === pref);
     // Your choice for this title (for manga: only while it fits the language switch), else the first source that isn't failing.
     if (p && (kind !== 'manga' || !best || langRank(p, mangaLang, media.countryOfOrigin) <= langRank(best, mangaLang, media.countryOfOrigin))) return p.id;
     return best?.id ?? '';
@@ -856,6 +857,8 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   };
   /** Titles already looked for on the other sources (once each, so a source you pick yourself stays picked). */
   const tried = useRef(new Set<number>());
+  /** Manga no installed source had when they raced: looked for the thorough way. */
+  const raced = useRef(new Set<number>());
   const [autoError, setAutoError] = useState('');
   const [autoRetry, setAutoRetry] = useState(0);
   const [suggest, setSuggest] = useState<ExtSearchItem[]>([]);
@@ -877,6 +880,28 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     setAutoState('searching');
     setAutoError('');
     setSuggest([]);
+    // Reading, and you haven't picked a source for this title: they all race, and the first with its chapters is it.
+    const s0 = getState();
+    const race =
+      kind === 'manga' && !tried.current.has(media.id) && !raced.current.has(media.id) && !s0.preferredSource[media.id] && !sources.some((o) => findMapping(s0.mappings, media.id, o.id, s0.settings.audio, 'manga'))
+        ? findOnInstalled(media, sourcesFor(media, 'manga'), '').catch(() => null)
+        : null;
+    if (race) {
+      void race.then((f) => {
+        if (!alive) return;
+        raced.current.add(media.id);
+        if (!f) return setAutoRetry((n) => n + 1); // the thorough way, below
+        tried.current.add(media.id);
+        const s = getState();
+        setState('mappings', { ...s.mappings, [mappingKey(media.id, f.ext.id, s.settings.audio, 'manga')]: { extId: f.ext.id, itemId: f.hit.id, title: f.hit.title } });
+        setState('preferredSource', { ...s.preferredSource, [media.id]: f.ext.id });
+        setAutoState('idle');
+        setExtId(f.ext.id);
+      });
+      return () => {
+        alive = false;
+      };
+    }
     // The other installed sources are searched alongside, so falling back to one costs no extra wait.
     const elsewhere = tried.current.has(media.id) ? Promise.resolve(null) : findOnInstalled(media, sources, extId);
     // A season or part this source keeps inside an earlier entry: looked for at the same time, not after.

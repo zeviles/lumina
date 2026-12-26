@@ -6,3 +6,6 @@ release/
 build/jre/
 src/extRuntime/bundle.txt
 public/voice/ort.wasm.bin
+
+build/voice/
+public/voice/model.bin

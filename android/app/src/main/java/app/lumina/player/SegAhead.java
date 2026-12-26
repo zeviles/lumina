@@ -14,6 +14,7 @@ import java.util.concurrent.*;
  */
 final class SegAhead {
     private static final int AHEAD = 2;
+    private static final int PINNED = 2;
     private static final long MAX_BYTES = 40L * 1024 * 1024;
     private static final int MAX_ITEM = 16 * 1024 * 1024;
     private static final long TTL_MS = 3 * 60_000;
@@ -32,6 +33,8 @@ final class SegAhead {
         private long bytesBefore;
         private int company = 1;
         private boolean asked;
+        /** Fetched for a start or a jump that is expected: stays until used, or until two newer ones take its place. */
+        private boolean pinned;
         private volatile boolean dropped;
         private volatile HttpURLConnection conn;
 
@@ -104,12 +107,22 @@ final class SegAhead {
         s.asked = System.currentTimeMillis();
         Set<String> want = new HashSet<>(window(p.list, p.i, 0));
         for (Seg x : new ArrayList<>(got.values()))
-            if (!x.asked && (x.place.list == p.list ? !want.contains(x.ck) : s.asked - x.at > TTL_MS)) drop(x);
+            if (!x.asked && !(x.pinned && s.asked - x.at < TTL_MS) && (x.place.list == p.list ? !want.contains(x.ck) : s.asked - x.at > TTL_MS)) drop(x);
         Seg e = got.get(ck);
         if (e == null || e.dropped) e = start(ck, p);
         e.asked = true;
         if (e.state == DONE) pump(p.list);
         return e;
+    }
+
+    /** The player will probably want this piece soon (the start of an episode, the end of the intro). */
+    synchronized void warm(String ck) {
+        Place p = places.get(ck);
+        if (p == null || got.containsKey(ck) || speedOf(ck).plain) return;
+        List<Seg> old = new ArrayList<>();
+        for (Seg x : got.values()) if (x.pinned && !x.asked) old.add(x);
+        for (int i = 0; i <= old.size() - PINNED; i++) drop(old.get(i));
+        start(ck, p).pinned = true;
     }
 
     /** Sends what has arrived of a piece, then the rest as it comes. */

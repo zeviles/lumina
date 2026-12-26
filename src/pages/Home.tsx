@@ -66,9 +66,9 @@ export function Home() {
     };
   }, [kind, current, history]);
 
-  const nextUp = kind === 'anime' ? cont.slice(0, 2).map((c) => `${c.media.id}:${c.progress}`).join() : '';
+  const nextUp = cont.slice(0, 2).map((c) => `${c.media.id}:${c.progress}`).join();
   const audio = useAppState((s) => s.settings.audio);
-  useEffect(() => (nextUp ? getReady(cont) : undefined), [nextUp, audio]);
+  useEffect(() => (nextUp ? getReady(cont, kind) : undefined), [nextUp, audio, kind]);
 
   // Recommended for you: rebuilt in the background whenever your history or list changes.
   useEffect(() => {

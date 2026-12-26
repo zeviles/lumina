@@ -3,10 +3,11 @@ import { useEffect, useRef, useState } from 'react';
 import type { Media } from '../lib/anilist';
 import { addSource, type Holder, type Report, survey } from '../lib/coverage';
 import { langName } from '../lib/lang';
+import { officialPlaces, type Place } from '../lib/official';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { countIn, type Kind, lacking, sayStretches, type Stretch } from '../lib/whereis';
-import { usePlayer, useReader } from '../nav';
+import { openBrowser, usePlayer, useReader } from '../nav';
 import { useAppState } from '../state';
 import { Modal, Spinner } from './ui';
 
@@ -53,6 +54,19 @@ export function Coverage({ media, kind, extId, itemId, onUse }: Props) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [what, away]);
+  // Nobody has it: the places that may show it officially.
+  const lacks = !!r && !r.busy && r.missing.length > 0;
+  const [places, setPlaces] = useState<Place[]>([]);
+  useEffect(() => {
+    setPlaces([]);
+    if (!lacks) return;
+    let alive = true;
+    officialPlaces(media).then((p) => alive && setPlaces(p), () => {});
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [media.id, lacks]);
   if (!r || media.status === 'NOT_YET_RELEASED') return null;
 
   const units = kind === 'manga' ? 'Chapters' : 'Episodes';
@@ -123,6 +137,11 @@ export function Coverage({ media, kind, extId, itemId, onUse }: Props) {
         {!r.busy && !manual && r.missing.length > 0 && (
           <button className="btn sm glass" onClick={() => ((now.current = true), setRound((n) => n + 1))}>Look in repositories</button>
         )}
+        {places.map((p) => (
+          <button key={p.url} className="btn sm glass" title={`The official ${p.site} page, inside Lumina`} onClick={() => openBrowser({ url: p.url, title: p.site })}>
+            Open {p.site}
+          </button>
+        ))}
       </div>
       {open && <Holders r={r} current={extId} onClose={() => setOpen(false)} onUse={(h) => (setOpen(false), onUse(h))} />}
     </div>

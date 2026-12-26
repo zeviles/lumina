@@ -1,7 +1,8 @@
 // Finding a title on some source, fast: every installed source at once, then (with your OK) the extensions in
 // your repositories that you haven't installed yet.
 import { fetchMedia, type Media } from './anilist';
-import { autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, ownChapters as sourceChapters, ownEpisodes as sourceEpisodes, supports, titleScore } from './extensions';
+import { adultOnly, autoMatch, baseItemId, findMapping, healthOf, isSliced, joinItemId, joinedIds, searchFor, searchQueries, searchSource, rankMatches, sliceItemId, sliceRange, ownChapters as sourceChapters, ownEpisodes as sourceEpisodes, supports, titleScore } from './extensions';
+import { directPages } from './otherNames';
 import { cutFor, startsLater, wrongLength } from './episodeFit';
 import { namesAnother } from './savedLinks';
 import { peekNodes, seasonsOf } from './seasons';
@@ -95,21 +96,63 @@ export async function hasUnits(extId: string, itemId: string, kind: 'anime' | 'm
   return !!list?.length;
 }
 
-/** Every other installed source, all searched at once: the first that has the title, with something in it. */
-export async function findOnInstalled(media: Media, sources: ExtMeta[], skip: string) {
+/** Longest wait for a fuller source, once one with only a few chapters was found. */
+const FULLER_MS = 2500;
+/** Different chapters in a list (several groups can have the same one). */
+const chapterCount = (l: { number: number }[]) => new Set(l.map((c) => Math.floor(c.number))).size;
+
+/** The title by its known addresses on a source: no search at all. Some have a coloured edition next to the plain one. */
+async function byAddress(o: ExtMeta, media: Media): Promise<ExtSearchItem[]> {
+  const pages = await directPages(o, media).catch(() => []);
+  return rankMatches(pages as ExtSearchItem[], media).filter((x) => x.fit >= 0.85).slice(0, 3).map((x) => x.item);
+}
+
+/**
+ * Every other installed source, all searched at once: the first that has the title, with something in it. A manga source
+ * with only a few of the chapters waits a moment for one that has more.
+ */
+export async function findOnInstalled(media: Media, sources: ExtMeta[], skip: string): Promise<{ ext: ExtMeta; hit: ExtSearchItem } | null> {
   const kind = media.type === 'MANGA' ? 'manga' : 'anime';
   const known = await whereIs(media.id, kind);
   // Where it was found before first, where it wasn't last.
   const order = (o: ExtMeta) => (known[o.id]?.nums?.length ? 0 : known[o.id]?.none && fresh(known[o.id], false) ? 2 : 1);
-  const others = sources.filter((o) => o.id !== skip && healthOf(o.id) !== 'down').sort((a, b) => order(a) - order(b));
-  return firstHit(
-    others.map((o) => async () => {
-      const hit = await matchOn(o.id, media);
-      // An entry with nothing in it (a dead page, an upcoming listing) would leave you with an empty list.
-      return hit && (await hasUnits(o.id, hit.id, kind)) ? { ext: o, hit } : null;
-    }),
-    slowLine() ? 4 : 10,
-  );
+  const others = sources.filter((o) => o.id !== skip && healthOf(o.id) !== 'down' && (media.isAdult || !adultOnly(o))).sort((a, b) => order(a) - order(b));
+  const lanes = slowLine() ? 4 : 10;
+  if (kind === 'anime')
+    return firstHit(
+      others.map((o) => async () => {
+        const hit = await matchOn(o.id, media);
+        // An entry with nothing in it (a dead page, an upcoming listing) would leave you with an empty list.
+        return hit && (await hasUnits(o.id, hit.id, kind)) ? { ext: o, hit } : null;
+      }),
+      lanes,
+    );
+  const enough = media.chapters ? media.chapters * 0.6 : 15;
+  type Found = { ext: ExtMeta; hit: ExtSearchItem; n: number };
+  let most = null as Found | null;
+  let hurry = () => {};
+  const waited = new Promise<null>((r) => (hurry = () => setTimeout(r, FULLER_MS, null)));
+  const look = async (o: ExtMeta, hit: ExtSearchItem | null): Promise<Found | null> => {
+    const n = hit ? chapterCount((await sourceChapters(o.id, hit.id).catch(() => null)) ?? []) : 0;
+    if (!hit || !n) return null;
+    if (n >= enough) return { ext: o, hit, n };
+    if (!most) hurry();
+    if (!most || n > most.n) most = { ext: o, hit, n };
+    return null;
+  };
+  const full = await Promise.race([
+    firstHit(
+      others.map((o) => async () => {
+        // Its address is known: nothing to search, unless that turns out empty.
+        const at = known[o.id]?.nums?.length ? [] : await byAddress(o, media);
+        const direct = at.length ? await firstHit(at.map((h) => () => look(o, h)), at.length) : null;
+        return direct ?? look(o, await matchOn(o.id, media));
+      }),
+      lanes,
+    ),
+    waited,
+  ]);
+  return full ?? most;
 }
 
 // ───────────── Later seasons and parts listed under an earlier entry ─────────────

@@ -3,7 +3,6 @@
 // (minutes ahead of the picture), so a line is there before it is spoken. Everything happens on the device.
 import { idbGet, idbSet } from '../lib/idb';
 import { linesOf, quietAt, RATE, type SpokenLine, type Word } from './ear';
-import { readModel, removeModel } from './model';
 import type { FromWorker, ToWorker } from './worker';
 import VoiceWorker from './worker?worker&inline';
 
@@ -28,6 +27,10 @@ const file = async (name: string) => {
   return r;
 };
 
+const packed = (name: string) => file(name).then((r) => new Response(r.body!.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+/** Until 1.0.18 the model was downloaded, and kept here: 132 MB that nothing reads any more. */
+if (typeof indexedDB !== 'undefined') setTimeout(() => indexedDB.deleteDatabase('lumina-voice'), 5000);
+
 // ───── The worker: started once, kept for the next episode, gone two minutes after the last ─────
 let turns = 0;
 let shared: Promise<Worker> | null = null;
@@ -35,19 +38,16 @@ let idle: ReturnType<typeof setTimeout> | undefined;
 let running: Worker | null = null;
 async function start(): Promise<Worker> {
   const [engine, pieces, common, model] = await Promise.all([
-    file('ort.wasm.bin').then((r) => new Response(r.body!.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()),
+    packed('ort.wasm.bin'),
     file('pieces.txt').then((r) => r.text()),
     file('words.txt').then((r) => r.text()),
-    readModel().catch(async (e) => {
-      await removeModel();
-      throw e;
-    }),
+    packed('model.bin'),
   ]);
   const w = (running = new VoiceWorker());
   await new Promise<void>((res, rej) => {
     w.onerror = (e) => rej(new Error(e.message || 'it could not start'));
     w.onmessage = (e: MessageEvent<FromWorker>) => (e.data.type === 'ready' ? res() : e.data.type === 'failed' && rej(new Error(e.data.why)));
-    w.postMessage({ type: 'load', engine, model, pieces: pieces.split(/\r?\n/), common: common.split(/\r?\n/) } satisfies ToWorker, [engine, model.buffer]);
+    w.postMessage({ type: 'load', engine, model, pieces: pieces.split(/\r?\n/), common: common.split(/\r?\n/) } satisfies ToWorker, [engine, model]);
   });
   return w;
 }

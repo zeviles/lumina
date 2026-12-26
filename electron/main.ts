@@ -1615,6 +1615,17 @@ function cancellable(body: ReadableStream<Uint8Array>, ctl: AbortController): Re
   );
 }
 
+/** Playlists fetched before play was pressed (`keep=1`, src/lib/warmVideo.ts), for the player that opens a moment later. */
+const keptLists = new Map<string, { at: number; text: string }>();
+const LIST_KEEP_MS = 3 * 60_000;
+function keepList(ck: string, text: string) {
+  // Only what doesn't change: a whole episode, or the list of its qualities.
+  if (!/#EXT-X-ENDLIST|#EXT-X-STREAM-INF/.test(text)) return;
+  keptLists.delete(ck);
+  keptLists.set(ck, { at: Date.now(), text });
+  if (keptLists.size > 16) keptLists.delete(keptLists.keys().next().value!);
+}
+
 async function handleMediaProtocol(req: Request): Promise<Response> {
   const u = new URL(req.url);
   if (u.host === 'proxy') {
@@ -1638,6 +1649,9 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
       warmSeg(ck);
       return new Response(null, { status: 204, headers: { 'access-control-allow-origin': '*' } });
     }
+    const early = u.searchParams.get('keep') === '1';
+    const list = early || range ? undefined : keptLists.get(ck);
+    if (list && Date.now() - list.at < LIST_KEEP_MS) return new Response(list.text, { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl', 'access-control-allow-origin': '*' } });
     // A piece of a known playlist: the read-ahead has it, is fetching it, or starts now.
     if (!range && segOrder.has(ck)) {
       segAsked(ck);
@@ -1684,7 +1698,9 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
       noteSegments(text, r.url || target, key, target);
       out.set('content-type', 'application/vnd.apple.mpegurl');
       out.delete('content-length');
-      return new Response(rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key)), { status: r.status, headers: out });
+      const ours = rewritePlaylist(text, r.url || target, (abs) => proxyUrl(abs, key));
+      if (early && r.ok) keepList(ck, ours);
+      return new Response(ours, { status: r.status, headers: out });
     }
     return new Response(body ? cancellable(body, ctl) : null, { status: r.status, headers: out });
   }

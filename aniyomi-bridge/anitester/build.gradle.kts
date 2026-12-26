@@ -85,7 +85,10 @@ tasks {
                 // Useless and heavy files from playwright-bundle
                 "driver/*/node*",
                 "driver/linux*/",
+                "driver/mac/",
                 "driver/mac-arm64/",
+                // Native parts for systems Lumina's bridge doesn't run on
+                "com/sun/jna/aix*/", "com/sun/jna/*bsd*/", "com/sun/jna/sunos*/", "com/sun/jna/dragonfly*/", "com/sun/jna/darwin*/",
                 "driver/win32_x64/",
             )
         }

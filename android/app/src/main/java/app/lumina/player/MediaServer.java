@@ -174,6 +174,24 @@ final class MediaServer {
         return bo.toString("UTF-8");
     }
 
+    /** Playlists fetched before play was pressed (keep=1, src/lib/warmVideo.ts), for the player that opens a moment later. */
+    private static final long LIST_KEEP_MS = 3 * 60_000;
+    private static final class KeptList { final long at = System.currentTimeMillis(); final byte[] body; KeptList(byte[] body) { this.body = body; } }
+    private final LinkedHashMap<String, KeptList> keptLists = new LinkedHashMap<>();
+    private void keepList(String ck, byte[] body) {
+        synchronized (keptLists) {
+            keptLists.remove(ck);
+            keptLists.put(ck, new KeptList(body));
+            if (keptLists.size() > 16) keptLists.remove(keptLists.keySet().iterator().next());
+        }
+    }
+    private byte[] keptList(String ck) {
+        synchronized (keptLists) {
+            KeptList k = keptLists.get(ck);
+            return k != null && System.currentTimeMillis() - k.at < LIST_KEEP_MS ? k.body : null;
+        }
+    }
+
     private void proxy(Uri uri, Map<String, String> req, OutputStream out, boolean head) throws Exception {
         if ("1".equals(uri.getQueryParameter("stop"))) {
             ahead.stop();
@@ -200,6 +218,24 @@ final class MediaServer {
         }
         boolean whole = !head && req.get("range") == null;
         String ck = (key == null ? "0" : key) + " " + target;
+        // The player expects to start or land here soon: fetch this piece now, answer at once.
+        if ("1".equals(uri.getQueryParameter("warm"))) {
+            ahead.warm(ck);
+            writeText(out, 200, "", "text/plain");
+            return;
+        }
+        boolean early = "1".equals(uri.getQueryParameter("keep"));
+        if (whole && !early) {
+            byte[] kept = keptList(ck);
+            if (kept != null) {
+                Map<String, String> h = cors();
+                h.put("Content-Type", "application/vnd.apple.mpegurl");
+                h.put("Content-Length", String.valueOf(kept.length));
+                writeHead(out, 200, h);
+                out.write(kept);
+                return;
+            }
+        }
         if (whole) {
             SegAhead.Seg seg = ahead.ask(ck);
             if (seg != null && seg.begun()) {
@@ -240,6 +276,7 @@ final class MediaServer {
             ahead.note(text, c.getURL().toString(), k);
             String rewritten = Hls.rewrite(text, c.getURL().toString(), (abs, kind) -> proxyUrl(abs, k));
             byte[] b = rewritten.getBytes(StandardCharsets.UTF_8);
+            if (early && whole && (text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-STREAM-INF"))) keepList(ck, b);
             h.put("Content-Type", "application/vnd.apple.mpegurl");
             h.put("Content-Length", String.valueOf(b.length));
             writeHead(out, code, h);

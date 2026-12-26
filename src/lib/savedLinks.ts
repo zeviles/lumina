@@ -2,8 +2,8 @@
 // Final Chapters. Older versions made such mistakes, and a link used to be trusted for ever. A link you picked yourself
 // (`by: 'you'`) is never touched.
 import type { Media } from './anilist';
-import { forgetPick, lastPick } from './autoSource';
-import { isSliced, joinedIds } from './extensions';
+import { forgetPick, isManualSource, lastPick } from './autoSource';
+import { adultOnly, isSliced, joinedIds } from './extensions';
 import { knownAbout } from './otherNames';
 import { peekNodes, peekStory, storyOf } from './seasons';
 import { fitOf, numberClash, otherEntry } from './titleMatch';
@@ -60,8 +60,24 @@ export const sweepLinks = () => void sweep();
 /** A link whose title doesn't look like this one: not shown before the series is known and it has been checked. */
 export const doubtful = (media: Media) => Object.entries(getState().mappings).some(([k, m]) => k.startsWith(`${media.id}:`) && m.by !== 'you' && plain(m) && fitOf(knownAbout(media).names, m.title, null) < 0.85);
 
+/** An ordinary title on a site with nothing but adult ones, linked by itself (until 1.0.18 the first answer won): never right. */
+export function wrongKind(media: Media, extId: string | undefined) {
+  const e = extId ? getState().installed[extId] : undefined;
+  return !!e && !media.isAdult && adultOnly(e) && !isManualSource(media.id);
+}
+
 /** At once, with what is known: before anything is shown. */
-export const checkNow = (id: number, media?: Media) => sweep(id, media);
+export function checkNow(id: number, media?: Media) {
+  if (media) {
+    const s = getState();
+    drop(Object.entries(s.mappings).filter(([k, m]) => k.startsWith(`${id}:`) && m.by !== 'you' && wrongKind(media, m.extId)).map(([k]) => k));
+    if (wrongKind(media, s.preferredSource[id])) {
+      const { [id]: _, ...rest } = s.preferredSource;
+      setState('preferredSource', rest);
+    }
+  }
+  return sweep(id, media);
+}
 
 /** Before a title's links are used. Waits for the series if it isn't known yet. True when a wrong one was let go. */
 export async function checkLinks(id: number, media?: Media): Promise<boolean> {

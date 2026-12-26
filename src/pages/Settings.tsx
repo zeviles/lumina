@@ -13,7 +13,6 @@ import { toast } from '../lib/toast';
 import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
 import { getState, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
-import { checkModel, getModel, MODEL_MB, pauseModel, removeModel, useModel } from '../voice/model';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
 import { ProfileSection } from '../components/ProfilePicker';
@@ -217,9 +216,6 @@ function Watching() {
         <SettingRow title="Play the next episode by itself">
           <Toggle checked={s.autoNext} onChange={(v) => updateSettings({ autoNext: v })} />
         </SettingRow>
-        <SettingRow title="Skip intros and outros" desc="Off: a Skip button appears instead.">
-          <Toggle checked={s.autoSkipIntro} onChange={(v) => updateSettings({ autoSkipIntro: v })} />
-        </SettingRow>
         <More>
           <SettingRow title="Preview pictures on the seek bar">
             <Toggle checked={s.scrubPreview} onChange={(v) => updateSettings({ scrubPreview: v })} />
@@ -354,8 +350,6 @@ const mb = (bytes: number) => (bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFix
 /** What Lumina keeps on this device besides your downloads, and how much of it. */
 function Storage() {
   const s = useAppState((st) => st.settings);
-  const model = useModel();
-  useEffect(() => void checkModel(), []);
   const [used, setUsed] = useState<Record<string, number> | null>(null);
   const [busy, setBusy] = useState(false);
   const look = () => void window.lumina.storage?.usage().then((u) => setUsed(u as unknown as Record<string, number>), () => {});
@@ -385,14 +379,6 @@ function Storage() {
             >
               {busy ? 'Clearing…' : 'Clear'}
             </button>
-          </div>
-        </SettingRow>
-      )}
-      {model.got > 0 && (
-        <SettingRow title="Speech model" desc="For subtitles that match the Dub. Removing it goes back to the source’s subtitles.">
-          <div className="row-actions">
-            <span className="muted">{mb(model.got)}</span>
-            <button className="btn sm glass" onClick={() => (updateSettings({ dubSubs: 'source' }), void removeModel())}>Remove</button>
           </div>
         </SettingRow>
       )}
@@ -992,7 +978,7 @@ function ReportProblem() {
       'Logged in to AniList': !!st.auth,
       Extensions: Object.values(installed).map((e) => `${e.name} ${e.version}`),
       Repositories: st.repos?.length ?? 0,
-      Settings: { audio: st.settings.audio, autoNext: st.settings.autoNext, autoSkipIntro: st.settings.autoSkipIntro, appUpdateCheck: st.settings.appUpdateCheck, autoUpdateExts: st.settings.autoUpdateExts, autoCheckUpdates: st.settings.autoCheckUpdates },
+      Settings: { audio: st.settings.audio, autoNext: st.settings.autoNext, appUpdateCheck: st.settings.appUpdateCheck, autoUpdateExts: st.settings.autoUpdateExts, autoCheckUpdates: st.settings.autoCheckUpdates },
     });
   };
   const save = async () => {
@@ -1116,8 +1102,6 @@ const SAMPLE_LINES = ['I told you, this is the last train out.', 'Then we run.',
 /** Subtitle look and motion, with a preview that plays sample lines. */
 function SubtitleSettings() {
   const s = useAppState((st) => st.settings);
-  const model = useModel();
-  useEffect(() => void checkModel(), []);
   const [i, setI] = useState(0);
   useEffect(() => {
     const t = setInterval(() => setI((x) => (x + 1) % SAMPLE_LINES.length), 1700);
@@ -1129,17 +1113,13 @@ function SubtitleSettings() {
       <div className="sub-preview" aria-hidden>
         <SubLines text={SAMPLE_LINES[i]} preview />
       </div>
-      <SettingRow title="Subtitles for a Dub" desc={`Spoken words are written down from the English voices on this device. The source’s are often translated from the Japanese and say something else.${s.dubSubs === 'voices' && model.state === 'loading' ? ` Getting the speech model: ${Math.round(model.got / 1e6)} of ${MODEL_MB} MB.` : model.error ? ` The download stopped: ${model.error}.` : ''}`}>
+      <SettingRow title="Subtitles for a Dub" desc="Spoken words are written down from the English voices, on this device. The source’s are often translated from the Japanese and say something else.">
         <Segmented<string>
           size="sm"
-          value={s.dubSubs ?? 'source'}
-          onChange={(v) => {
-            updateSettings({ dubSubs: v as 'voices' | 'source' });
-            if (v === 'voices') void getModel();
-            else pauseModel();
-          }}
+          value={s.dubSubs}
+          onChange={(v) => updateSettings({ dubSubs: v as 'voices' | 'source' })}
           options={[
-            { value: 'voices', label: model.state === 'ready' ? 'Spoken words' : `Spoken words · ${MODEL_MB} MB` },
+            { value: 'voices', label: 'Spoken words' },
             { value: 'source', label: 'From the source' },
           ]}
         />

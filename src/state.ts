@@ -128,8 +128,10 @@ export interface Settings {
   subScale: number;
   /** Line subtitle files up with the voices by itself (subSync.ts). */
   subAutoSync: boolean;
-  /** Dub: write the subtitles down from the voices (src/voice), or show the source's translation. Unset: asked once. */
-  dubSubs?: 'voices' | 'source';
+  /** Dub: write the subtitles down from the voices (src/voice), or show the source's translation. */
+  dubSubs: 'voices' | 'source';
+  /** On for everyone once, when the speech model came with the app (1.0.19). */
+  dubSubsV2?: boolean;
   /** Translated signs and menus: where they are in the picture, small at the top, or not at all. */
   signs?: 'place' | 'small' | 'off';
   /** How subtitle lines come in (ease-out) and leave (ease-in). */
@@ -165,7 +167,6 @@ export interface Settings {
   /** Interface text size, 0.85 – 1.2. */
   uiScale?: number;
   uiFont?: string;
-  autoSkipIntro: boolean;
   scrubPreview: boolean;
 
   // Reader
@@ -249,6 +250,8 @@ export const defaultSettings: Settings = {
   coverSpace: 150,
   blurAdult: false,
   blurAdultV2: true,
+  dubSubs: 'voices',
+  dubSubsV2: true,
   sourceAdultFilter: 'all',
   readThreshold: 1,
   aniCloudSync: true,
@@ -262,7 +265,6 @@ export const defaultSettings: Settings = {
   railCollapsed: false,
   subScale: 1,
   subAutoSync: true,
-  autoSkipIntro: false,
   scrubPreview: true,
   readerMode: 'webtoon',
   readerGap: 0,
@@ -524,6 +526,8 @@ export async function initState() {
   if (!raw.settings?.readerAutoNextV2) s.settings = { ...s.settings, readerAutoNext: true, readerAutoNextV2: true };
   // 0.7.0: with 18+ on, adult covers show plainly (blurring stays available in Settings).
   if (!raw.settings?.blurAdultV2) s.settings = { ...s.settings, blurAdult: false, blurAdultV2: true };
+  // 1.0.19: the speech model is part of the app, so subtitles that say what the Dub says are the default.
+  if (!raw.settings?.dubSubsV2) s.settings = { ...s.settings, dubSubs: 'voices', dubSubsV2: true };
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
   // 0.8.5: settings changed before they were synced count as old changes (any newer one on another device wins).
   if (!raw.syncStamps) {

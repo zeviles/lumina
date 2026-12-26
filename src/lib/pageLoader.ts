@@ -1,11 +1,36 @@
 // Manga pages in the order they're needed. What is on screen has the line to itself; the pages after it follow, a few
 // at a time on a fast line and one by one on a slow one. Until 1.0.15 the page on screen, its neighbours and the
 // prefetched ones were all asked for at once, and on a slow line none of them arrived for a long time.
-import { slowLine } from './images';
+import { pageUrl, sourcePages } from './extensions';
+import { roomy, slowLine } from './images';
 
 /** A page's shape (width / height) once it has been seen: keeps its place when it is shown again. */
 const shapes = new Map<string, number>();
 export const shapeOf = (url: string) => shapes.get(url);
+
+const warmed = new Map<string, number>();
+/**
+ * Gets a chapter ready before it's opened: its page list and the first pages you'd see (from page `at` on), which the
+ * picture store keeps. Not on mobile data. `count` 0: only the list. Calls again only fetch what's new.
+ */
+export async function warmChapter(extId: string, chapterId: string, at = 0, count = slowLine() ? 1 : 3): Promise<void> {
+  if (!roomy()) return;
+  const list = await sourcePages(extId, chapterId).catch(() => []);
+  // One after the other: the first is the one you'll wait for.
+  for (const p of list.slice(at, at + count)) {
+    const u = await pageUrl(p.url, p.headers);
+    if (Date.now() - (warmed.get(u) ?? 0) < 10 * 60_000) continue;
+    warmed.set(u, Date.now());
+    if (warmed.size > 300) warmed.delete(warmed.keys().next().value!);
+    await new Promise<void>((done) => {
+      const img = new Image();
+      img.dataset.noretry = '';
+      img.onload = () => (shapes.set(u, img.naturalWidth / Math.max(1, img.naturalHeight)), done());
+      img.onerror = () => (warmed.delete(u), done());
+      img.src = u;
+    });
+  }
+}
 
 /** Loaded pages that stay ready to be shown at once. */
 const KEEP = 14;
@@ -58,8 +83,11 @@ export class PageLoader {
   private pump() {
     const front = this.todo(this.front);
     for (const u of front) if (!this.going.has(u)) this.load(u, true);
-    if (front.length) return; // the ones after it wait
-    const lanes = this.avg > 2500 || (!this.avg && slowLine()) ? 1 : this.avg > 700 ? 2 : 4;
+    // On a line known to be quick the page after it comes along (most of the wait is the site answering, not the line);
+    // else the ones after it wait.
+    const quick = !slowLine() && this.avg < 1200;
+    if (front.length && !(quick && front.length === 1)) return;
+    const lanes = front.length ? 2 : this.avg > 3000 || (!this.avg && slowLine()) ? 1 : this.avg > 1500 ? 2 : 4;
     for (const u of this.todo(this.ahead)) {
       if (this.going.size >= lanes) return;
       if (!this.going.has(u)) this.load(u, false);

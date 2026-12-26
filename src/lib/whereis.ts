@@ -66,7 +66,6 @@ export function stretches(numbers: number[], kind: Kind): Stretch[] {
   return out;
 }
 export const countIn = (s: Stretch[]) => s.reduce((n, [a, b]) => n + b - a + 1, 0);
-export const topOf = (s: Stretch[]) => s[s.length - 1]?.[1] ?? 0;
 /** What `have` lacks of 1 … `total`. */
 export function lacking(have: Stretch[], total: number): Stretch[] {
   if (!total || !have.length) return total ? [[1, total]] : [];

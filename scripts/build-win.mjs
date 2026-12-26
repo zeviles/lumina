@@ -28,6 +28,9 @@ run('npm' + (process.platform === 'win32' ? '.cmd' : ''), ['run', 'build']);
 fs.rmSync('release/win-unpacked', { recursive: true, force: true });
 run(bin('electron-builder'), ['--win', 'dir', '--x64']);
 
+// Never used here: the shader compiler of WebGPU (26 MB), and what only C programs built on Java need.
+for (const f of ['dxcompiler.dll', 'dxil.dll', 'resources/jre/lib/jvm.lib']) fs.rmSync(path.join('release/win-unpacked', f), { force: true });
+
 // Windows can't write paths over 260 characters; the install folder uses ~60, so keep files under 160.
 const long = [];
 const walk = (d, rel = '') => {

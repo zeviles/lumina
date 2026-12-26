@@ -45,11 +45,40 @@ async function ask(url: string): Promise<any> {
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }
+type SitePage = { title?: string; url?: string };
+const sites = new Map<string, Promise<Record<string, Record<string, SitePage>>>>();
+/** What MAL-Sync knows about a title: its page on each site. Asked once. */
+function sitePages(kind: string, mal: number): Promise<Record<string, Record<string, SitePage>>> {
+  const key = `${kind}/${mal}`;
+  let p = sites.get(key);
+  if (!p) {
+    p = ask(`https://api.malsync.moe/mal/${key}`).then((j) => j?.Sites ?? {});
+    sites.set(key, p);
+    p.catch(() => sites.delete(key));
+    if (sites.size > 60) sites.delete(sites.keys().next().value!);
+  }
+  return p;
+}
 async function siteNames(kind: string, mal: number): Promise<string[]> {
-  const j = await ask(`https://api.malsync.moe/mal/${kind}/${mal}`);
-  return Object.entries((j?.Sites ?? {}) as Record<string, Record<string, { title?: string }>>)
+  return Object.entries(await sitePages(kind, mal))
     .filter(([site]) => !ONE_PAGE_PER_SHOW.test(site))
     .flatMap(([, pages]) => Object.values(pages).map((p) => String(p?.title ?? '')));
+}
+/**
+ * A title's own page on a manga site, so it needn't be searched there (Weeb Central's search takes 2 to 8 s). Only for
+ * sites whose addresses are known to work as they are.
+ */
+const DIRECT: { ext: RegExp; site: string; item: (path: string) => string | undefined }[] = [
+  { ext: /weeb ?central/i, site: 'Weebcentral', item: (p) => /^\/series\/[0-9A-Z]{26}/.exec(p)?.[0] },
+];
+export async function directPages(ext: { id: string; name: string }, m: Media): Promise<{ id: string; title: string }[]> {
+  const d = DIRECT.find((x) => x.ext.test(`${ext.name} ${ext.id}`));
+  if (!d || !m.idMal || m.type !== 'MANGA') return [];
+  const pages = (await sitePages('manga', m.idMal).catch(() => null))?.[d.site] ?? {};
+  return Object.values(pages).flatMap((p) => {
+    const id = p.url && URL.canParse(p.url) ? d.item(new URL(p.url).pathname) : undefined;
+    return id ? [{ id, title: String(p.title ?? '') }] : [];
+  });
 }
 async function malNames(kind: string, mal: number): Promise<string[]> {
   const j = await ask(`https://api.jikan.moe/v4/${kind}/${mal}`);
