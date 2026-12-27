@@ -201,8 +201,49 @@ public class LuminaNativePlugin extends Plugin {
                 @Override
                 public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) { check.accept(url); }
             });
-            dialog.setContentView(wv);
+            // A close button and a loading line, as the page stays empty for a while on a slow line. They lie over the
+            // page, which fills the window. A first try (dark WebView background, page under a bar) turned all black on Android 15.
+            float dp = act.getResources().getDisplayMetrics().density;
+            android.widget.TextView close = new android.widget.TextView(act);
+            close.setText("\u2715");
+            close.setContentDescription("Close the login");
+            close.setTextSize(20);
+            close.setGravity(android.view.Gravity.CENTER);
+            close.setTextColor(android.graphics.Color.WHITE);
+            android.graphics.drawable.GradientDrawable round = new android.graphics.drawable.GradientDrawable();
+            round.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            round.setColor(android.graphics.Color.argb(170, 34, 30, 48));
+            close.setBackground(round);
+            close.setOnClickListener(v -> dialog.dismiss());
+            android.widget.ProgressBar progress = new android.widget.ProgressBar(act, null, android.R.attr.progressBarStyleHorizontal);
+            progress.setMax(100);
+            progress.setProgress(5);
+            wv.setWebChromeClient(new android.webkit.WebChromeClient() {
+                @Override
+                public void onProgressChanged(WebView view, int p) {
+                    progress.setProgress(Math.max(5, p));
+                    progress.setVisibility(p >= 100 ? android.view.View.INVISIBLE : android.view.View.VISIBLE);
+                }
+            });
+            int full = android.view.ViewGroup.LayoutParams.MATCH_PARENT;
+            android.widget.FrameLayout root = new android.widget.FrameLayout(act);
+            android.widget.FrameLayout over = new android.widget.FrameLayout(act);
+            root.addView(wv, new android.widget.FrameLayout.LayoutParams(full, full));
+            root.addView(over, new android.widget.FrameLayout.LayoutParams(full, android.view.ViewGroup.LayoutParams.WRAP_CONTENT));
+            over.addView(progress, new android.widget.FrameLayout.LayoutParams(full, (int) (3 * dp)));
+            android.widget.FrameLayout.LayoutParams at = new android.widget.FrameLayout.LayoutParams((int) (44 * dp), (int) (44 * dp));
+            at.setMargins((int) (10 * dp), (int) (8 * dp), 0, 0);
+            over.addView(close, at);
+            // Only these stay clear of the status bar; the page gets the insets as before.
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(over, (v, i) -> {
+                androidx.core.graphics.Insets s = i.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+                v.setPadding(s.left, s.top, s.right, 0);
+                return i;
+            });
+            dialog.setContentView(root);
+            if (dialog.getWindow() != null) dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             dialog.setOnDismissListener(d -> {
+                root.removeView(wv);
                 wv.destroy();
                 if (!done[0]) call.reject("Login window was closed");
             });
