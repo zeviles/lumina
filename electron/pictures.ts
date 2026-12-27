@@ -11,8 +11,44 @@ import path from 'node:path';
 type Get = (url: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>;
 type Head = { status: number; type: string; length: number };
 
-/** Nothing at all arriving for this long: the connection hangs. */
+/** No answer after this long: asked a second time next to it, and the first to answer is used. */
+const HURRY_MS = 2500;
+/** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
+const STALL_MS = 4000;
+const RESTARTS = 2;
+/** Nothing at all for this long: given up. */
 const SILENT_MS = 20_000;
+
+/** An answer from a server that is sometimes silent for one request (a dead connection, one bad server of many). */
+async function hurried(get: Get, url: string, headers: Record<string, string>, all: AbortSignal): Promise<{ r: Response; stop: () => void }> {
+  const ctls: AbortController[] = [];
+  const ask = async () => {
+    const c = new AbortController();
+    ctls.push(c);
+    const stop = () => c.abort();
+    if (all.aborted) stop();
+    all.addEventListener('abort', stop, { once: true });
+    return { r: await get(url, headers, c.signal), c, stop };
+  };
+  const first = ask();
+  let t: NodeJS.Timeout | undefined;
+  let both = false;
+  const second = new Promise<Awaited<ReturnType<typeof ask>>>((res, rej) => {
+    t = setTimeout(() => ((both = true), ask().then(res, rej)), HURRY_MS);
+    // Refused at once: no second one. Failed later: the second may still make it.
+    first.catch((e) => both || (clearTimeout(t), rej(e)));
+  });
+  second.catch(() => {});
+  try {
+    const won = await Promise.any([first, second]);
+    for (const c of ctls) if (c !== won.c) c.abort();
+    return won;
+  } catch (e) {
+    throw (e as AggregateError).errors?.[0] ?? e;
+  } finally {
+    clearTimeout(t);
+  }
+}
 /** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
 const LEFT_MS = 1500;
 /** Pages kept in memory, so turning back and opening the next chapter are instant. */
@@ -52,34 +88,58 @@ class Flight {
   private left?: NodeJS.Timeout;
 
   constructor(url: string, headers: Record<string, string>, get: Get, end: (f: Flight, head: Head | null) => void) {
-    let silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
+    const silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
     const stop = (state: 'done' | 'failed', head: Head | null) => {
       clearTimeout(silent);
       this.state = state;
       end(this, head);
       for (const w of this.wake) w();
     };
-    this.head = get(url, headers, this.ctl.signal).then(
-      (r) => {
-        const head: Head = {
-          status: r.status,
-          type: r.headers.get('content-type') || '',
-          // Packed on the way: the length is the packed one, and what arrives here is not.
-          length: r.headers.get('content-encoding') ? 0 : Number(r.headers.get('content-length') || 0),
-        };
+    const headOf = (r: Response): Head => ({
+      status: r.status,
+      type: r.headers.get('content-type') || '',
+      // Packed on the way: the length is the packed one, and what arrives here is not.
+      length: r.headers.get('content-encoding') ? 0 : Number(r.headers.get('content-length') || 0),
+    });
+    /** Reads one answer to its end. false: it stalled or broke off. `skip`: what an earlier answer brought already. */
+    const drain = async (r: Response, halt: () => void) => {
+      const reader = r.body?.getReader();
+      let skip = this.size;
+      while (reader) {
+        let t: NodeJS.Timeout | undefined;
+        const late = new Promise<null>((res) => (t = setTimeout(res, STALL_MS, null)));
+        const got = await Promise.race([reader.read(), late]).catch(() => null);
+        clearTimeout(t);
+        if (!got) return halt(), false;
+        if (got.done) return true;
+        let part = got.value;
+        if (skip) {
+          const cut = Math.min(skip, part.length);
+          skip -= cut;
+          part = part.subarray(cut);
+          if (!part.length) continue;
+        }
+        this.chunks.push(part);
+        this.size += part.length;
+        for (const w of this.wake) w();
+      }
+      return true;
+    };
+    this.head = hurried(get, url, headers, this.ctl.signal).then(
+      (first) => {
+        const head = headOf(first.r);
+        clearTimeout(silent);
         void (async () => {
-          const reader = r.body?.getReader();
-          while (reader) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            clearTimeout(silent);
-            silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
-            this.chunks.push(value);
-            this.size += value.length;
-            for (const w of this.wake) w();
+          let ans = first;
+          for (let go = 0; ; go++) {
+            const whole = await drain(ans.r, ans.stop);
+            if (whole && !(head.length && this.size < head.length)) return stop('done', head);
+            // Only the same picture can be carried on with: without a length there's no telling.
+            if (go >= RESTARTS || this.ctl.signal.aborted || head.status !== 200 || !head.length) return stop('failed', head);
+            ans = await hurried(get, url, headers, this.ctl.signal);
+            const again = headOf(ans.r);
+            if (again.status !== 200 || again.length !== head.length) return ans.stop(), stop('failed', head);
           }
-          // Cut off halfway: not a whole picture.
-          stop(head.length && this.size < head.length ? 'failed' : 'done', head);
         })().catch(() => stop('failed', head));
         return head;
       },

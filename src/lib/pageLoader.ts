@@ -34,8 +34,10 @@ export async function warmChapter(extId: string, chapterId: string, at = 0, coun
 
 /** Loaded pages that stay ready to be shown at once. */
 const KEEP = 14;
-/** A page that failed is asked for again after this. */
-const RETRY_MS = 4000;
+/** A page that failed is asked for again after this: soon the first time. */
+const retryMs = (n: number) => (n > 1 ? 4000 : 800);
+/** Pages of the chapter fetched further ahead, at once. */
+const REST_LANES = 2;
 
 export class PageLoader {
   private done = new Map<string, HTMLImageElement>();
@@ -45,6 +47,7 @@ export class PageLoader {
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private front: string[] = [];
   private ahead: string[] = [];
+  private rest: string[] = [];
   /** How long a page takes, in ms. */
   private avg = 0;
 
@@ -54,11 +57,15 @@ export class PageLoader {
     return this.seen.has(url);
   }
 
-  /** `front`: on screen now. `ahead`: needed next, most urgent first. Anything else still loading is stopped. */
-  want(front: string[], ahead: string[]) {
+  /**
+   * `front`: on screen now. `ahead`: needed next, most urgent first. `rest`: later in the chapter, into the picture
+   * store while nothing else is waiting. Anything else still loading is stopped.
+   */
+  want(front: string[], ahead: string[], rest: string[] = []) {
+    this.rest = rest;
     this.front = front;
     this.ahead = ahead;
-    for (const [u, img] of this.going) if (!front.includes(u) && !ahead.includes(u)) this.stop(u, img);
+    for (const [u, img] of this.going) if (!front.includes(u) && !ahead.includes(u) && !rest.includes(u)) this.stop(u, img);
     this.pump();
   }
 
@@ -77,7 +84,10 @@ export class PageLoader {
 
   private todo(list: string[]) {
     const now = Date.now();
-    return list.filter((u) => !this.seen.has(u) && !(now - (this.failed.get(u)?.at ?? 0) < RETRY_MS));
+    return list.filter((u) => {
+      const f = this.failed.get(u);
+      return !this.seen.has(u) && !(f && now - f.at < retryMs(f.n));
+    });
   }
 
   private pump() {
@@ -90,6 +100,12 @@ export class PageLoader {
     const lanes = front.length ? 2 : this.avg > 3000 || (!this.avg && slowLine()) ? 1 : this.avg > 1500 ? 2 : 4;
     for (const u of this.todo(this.ahead)) {
       if (this.going.size >= lanes) return;
+      if (!this.going.has(u)) this.load(u, false);
+    }
+    // A slow site gets no more than what's needed next.
+    if (front.length || !this.seen.size || this.avg > 2500) return;
+    for (const u of this.todo(this.rest)) {
+      if (this.going.size >= REST_LANES) return;
       if (!this.going.has(u)) this.load(u, false);
     }
   }
@@ -109,7 +125,8 @@ export class PageLoader {
       if (shapes.size > 4000) shapes.clear();
       shapes.set(u, ratio);
       this.seen.add(u);
-      this.done.set(u, img);
+      // Further ahead: the picture store has it, it needn't be in memory as well.
+      if (this.front.includes(u) || this.ahead.includes(u)) this.done.set(u, img);
       if (this.done.size > KEEP) this.done.delete(this.done.keys().next().value!);
       this.loaded(u, ratio);
       this.pump();
@@ -121,7 +138,7 @@ export class PageLoader {
       this.pump();
       // Nobody else asks again: without this a page that failed ahead of time stayed missing until you got to it.
       if (n < 5) {
-        const t = setTimeout(() => (this.timers.delete(t), this.pump()), RETRY_MS + 100);
+        const t = setTimeout(() => (this.timers.delete(t), this.pump()), retryMs(n) + 50);
         this.timers.add(t);
       }
     };

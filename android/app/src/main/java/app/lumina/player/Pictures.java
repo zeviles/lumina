@@ -23,6 +23,11 @@ import okhttp3.Response;
 final class Pictures {
     /** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
     private static final long LEFT_MS = 1500;
+    /** No answer after this long: asked a second time next to it, and the first to answer is used. */
+    private static final long HURRY_MS = 2500;
+    /** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
+    private static final long STALL_MS = 4000;
+    private static final int RESTARTS = 2;
     private static final int ITEM_MAX = 16 * 1024 * 1024;
     /** Covers bigger than this are kept as a smaller copy. */
     private static final int SHRINK_FROM = 90 * 1024;
@@ -34,6 +39,9 @@ final class Pictures {
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .build();
+
+    /** For the second request: connections of its own, the first one's may be the dead part. */
+    private static final OkHttpClient other = client.newBuilder().connectionPool(new okhttp3.ConnectionPool()).build();
 
     private final Shelf covers;
     private final Shelf pages;
@@ -98,6 +106,18 @@ final class Pictures {
         }
     }
 
+    private static final class Answer {
+        final Call call;
+        final Response r;
+        final IOException e;
+
+        Answer(Call call, Response r, IOException e) {
+            this.call = call;
+            this.r = r;
+            this.e = e;
+        }
+    }
+
     /** One picture on its way: whoever asks for it meanwhile reads along. */
     private final class Flight implements Runnable {
         final String key, name, url;
@@ -108,7 +128,8 @@ final class Pictures {
         private long length = -1;
         private String type = "", error = "";
         private boolean done = false, failed = false;
-        private volatile Call call;
+        private final List<Call> calls = new ArrayList<>();
+        private boolean stopped = false;
 
         Flight(String key, boolean cover, String name, String url, Map<String, String> headers) {
             this.key = key;
@@ -129,12 +150,67 @@ final class Pictures {
                 synchronized (this) {
                     if (readers > 0 || done || failed) return;
                 }
-                Call c = call;
-                if (c != null) c.cancel();
+                cancel(null);
             }, LEFT_MS, TimeUnit.MILLISECONDS);
         }
 
+        /** Ends its requests, all but `but`. null: every one, for good. */
+        private void cancel(Call but) {
+            synchronized (calls) {
+                if (but == null) stopped = true;
+                for (Call c : calls) if (c != but) c.cancel();
+                calls.removeIf(c -> c != but);
+            }
+        }
+
+        private boolean stopped() {
+            synchronized (calls) { return stopped; }
+        }
+
+        private void start(OkHttpClient by, Request q, BlockingQueue<Answer> to) {
+            Call c = by.newCall(q);
+            synchronized (calls) {
+                if (stopped) {
+                    to.add(new Answer(c, null, new IOException("stopped")));
+                    return;
+                }
+                calls.add(c);
+            }
+            net.execute(() -> {
+                try {
+                    Response r = c.execute();
+                    if (c.isCanceled()) r.close();
+                    to.add(new Answer(c, r, null));
+                } catch (IOException e) {
+                    to.add(new Answer(c, null, e));
+                }
+            });
+        }
+
+        /** The answer of a server that is sometimes silent for one request (a dead connection, one bad server of many). */
         private Response ask(String referer) throws IOException {
+            Request q = request(referer);
+            BlockingQueue<Answer> answers = new LinkedBlockingQueue<>();
+            int open = 1;
+            start(client, q, answers);
+            try {
+                Answer a = answers.poll(HURRY_MS, TimeUnit.MILLISECONDS);
+                if (a == null) {
+                    open++;
+                    start(other, q, answers);
+                    a = answers.take();
+                }
+                while (a.e != null && --open > 0) a = answers.take();
+                if (a.e != null) throw a.e;
+                cancel(a.call);
+                for (Answer x; (x = answers.poll()) != null; ) if (x.r != null) x.r.close();
+                return a.r;
+            } catch (InterruptedException e) {
+                throw new IOException("interrupted");
+            }
+        }
+
+        private Request request(String referer) {
             Request.Builder b = new Request.Builder().url(url);
             boolean ua = false, cookie = false;
             for (Map.Entry<String, String> h : headers.entrySet()) {
@@ -157,9 +233,7 @@ final class Pictures {
                 if (own != null && !own.isEmpty()) b.header("Cookie", own);
             }
             if (referer != null) b.header("Referer", referer);
-            Call c = client.newCall(b.build());
-            call = c;
-            return c.execute();
+            return b.build();
         }
 
         private boolean has(String name) {
@@ -175,8 +249,7 @@ final class Pictures {
                     try {
                         r = ask(null);
                     } catch (IOException e) {
-                        Call c = call;
-                        if (go >= 1 || (c != null && c.isCanceled())) throw e;
+                        if (go >= 1 || stopped()) throw e;
                         Thread.sleep(400);
                         continue;
                     }
@@ -190,9 +263,11 @@ final class Pictures {
                 }
                 // Refused without the site's own page as referrer (hot-link protection): asked again with it.
                 String ct = r.header("Content-Type", "");
+                String referer = null;
                 if (cover && !has("referer") && (!r.isSuccessful() || ct.startsWith("text/html"))) {
                     r.close();
-                    r = ask(r.request().url().resolve("/").toString());
+                    referer = r.request().url().resolve("/").toString();
+                    r = ask(referer);
                     ct = r.header("Content-Type", "");
                 }
                 synchronized (this) {
@@ -201,19 +276,16 @@ final class Pictures {
                     length = r.body().contentLength();
                     notifyAll();
                 }
-                try (InputStream in = r.body().byteStream()) {
-                    byte[] part = new byte[16 * 1024];
-                    int n;
-                    while ((n = in.read(part)) != -1) {
-                        synchronized (this) {
-                            if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
-                            System.arraycopy(part, 0, buf, len, n);
-                            len += n;
-                            notifyAll();
-                        }
-                    }
+                boolean whole;
+                for (int go = 0; ; go++) {
+                    whole = read(r);
+                    // Only the same picture can be carried on with: without a length there's no telling.
+                    if (whole || go >= RESTARTS || status != 200 || length <= 0 || stopped()) break;
+                    r.close();
+                    r = ask(referer);
+                    if (r.code() != 200 || r.body().contentLength() != length) break;
                 }
-                finish(length >= 0 && len < length);
+                finish(!whole);
                 if (status == 200 && !failed() && len <= ITEM_MAX) keep();
             } catch (Exception e) {
                 error = String.valueOf(e.getMessage());
@@ -223,6 +295,31 @@ final class Pictures {
                 synchronized (flights) {
                     if (flights.get(key) == this) flights.remove(key);
                 }
+            }
+        }
+
+        /** Reads one answer to its end, past what an earlier one brought already. false: it stalled or broke off. */
+        private boolean read(Response r) {
+            try (InputStream in = r.body().byteStream()) {
+                r.body().source().timeout().timeout(STALL_MS, TimeUnit.MILLISECONDS);
+                byte[] part = new byte[16 * 1024];
+                int n, skip = len;
+                while ((n = in.read(part)) != -1) {
+                    int from = Math.min(skip, n);
+                    skip -= from;
+                    n -= from;
+                    if (n == 0) continue;
+                    synchronized (this) {
+                        if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
+                        System.arraycopy(part, from, buf, len, n);
+                        len += n;
+                        notifyAll();
+                    }
+                }
+                return length < 0 || len >= length;
+            } catch (IOException e) {
+                error = String.valueOf(e.getMessage());
+                return false;
             }
         }
 

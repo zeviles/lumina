@@ -12,7 +12,7 @@ import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
 const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
-import { goBack, handleBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
+import { closePlayer, closeReader, goBack, handleBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
 import { toast, useToasts, dismissToast } from './lib/toast';
 import { cx } from './lib/util';
@@ -76,6 +76,8 @@ import { startDownloadCleanup } from './lib/downloadRules';
 import { startSeriesQueue } from './lib/seriesDownload';
 import { startCloudSync } from './lib/cloudSync';
 import { startDevices } from './lib/devices';
+import { tellIncognitoEnded, toggleIncognito } from './lib/incognito';
+import { Safe } from './components/Safe';
 import {
   IBack,
   IBell,
@@ -164,6 +166,7 @@ function useBackgroundJobs() {
     window.addEventListener('online', resumeDownloads);
     const stopCloud = startCloudSync();
     const stopLive = startDevices();
+    tellIncognitoEnded();
     const stopCleanup = startDownloadCleanup();
     const stopQueue = startSeriesQueue();
     const stopOffline = startOfflineProgress();
@@ -456,9 +459,9 @@ export function App() {
           )}
           <button
             className={incognito ? 'incognito-toggle on no-drag' : 'incognito-toggle no-drag'}
-            title={incognito ? 'Incognito is on: nothing you watch or read is saved, synced or used for recommendations. Click to turn it off.' : 'Turn on Incognito: nothing you watch or read is saved, synced or used for recommendations.'}
+            title={incognito ? 'Incognito is on: nothing you watch or read is saved, synced or used for recommendations. Click to turn it off.' : 'Turn on Incognito until you close Lumina: nothing you watch or read is saved, synced or used for recommendations.'}
             aria-pressed={incognito}
-            onClick={() => updateSettings({ incognito: !incognito })}
+            onClick={toggleIncognito}
           >
             <IIncognito size={15} />
             {incognito && <span>Incognito</span>}
@@ -495,7 +498,7 @@ export function App() {
                   <IUsers size={19} /> <span>Watch party</span>
                   {party.status === 'live' && <em>{party.members.length}</em>}
                 </button>
-                <button onClick={() => updateSettings({ incognito: !incognito })}>
+                <button onClick={toggleIncognito}>
                   <IIncognito size={19} /> <span>Incognito</span>
                   <i className={incognito ? 'sw on' : 'sw'} />
                 </button>
@@ -509,20 +512,29 @@ export function App() {
           )}
         </header>
         <main className="content" ref={contentRef}>
-          <Suspense fallback={<div className="center-pad"><Spinner /></div>}>{page}</Suspense>
+          <Safe name={`Page ${route.name}`} at={route}>
+            <Suspense fallback={<div className="center-pad"><Spinner /></div>}>{page}</Suspense>
+          </Safe>
         </main>
       </div>
 
       <Suspense fallback={null}>
-        {player && <Player key={playerKey} {...player} />}
-        {reader && <Reader key={readerKey} {...reader} />}
+        {player && (
+          <Safe name="Player" key={`p${playerKey}`} at={player} onClose={closePlayer}>
+            <Player key={playerKey} {...player} />
+          </Safe>
+        )}
+        {reader && (
+          <Safe name="Reader" key={`r${readerKey}`} at={reader} onClose={closeReader}>
+            <Reader key={readerKey} {...reader} />
+          </Safe>
+        )}
       </Suspense>
-      <SiteBrowser />
-      <PinPromptHost />
-      <UpdatePrompt />
-      <MoveFromOld />
-      <Toasts />
-      <CloudflareCheck />
+      {[SiteBrowser, PinPromptHost, UpdatePrompt, MoveFromOld, Toasts, CloudflareCheck].map((Part) => (
+        <Safe key={Part.name} name={Part.name} quiet>
+          <Part />
+        </Safe>
+      ))}
     </div>
   );
 }

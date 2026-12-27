@@ -207,6 +207,8 @@ select { background: rgba(255,255,255,0.07); border: 1px solid var(--glass-borde
 input[type='range'] { accent-color: var(--primary); }
 
 .empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; padding: 48px 24px; max-width: 520px; margin: 40px auto; }
+/* A part that broke (Safe.tsx). Over the player or reader it covers the screen like they do. */
+.safe.over { position: fixed; inset: 0; z-index: 101; display: grid; place-items: center; background: #0b0a12; color: var(--text); }
 .empty-icon { width: 64px; height: 64px; border-radius: 20px; display: grid; place-items: center; background: hsl(var(--hue) var(--acc-sat) 59% / 0.18); color: var(--accent-soft); }
 .error-box { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px 18px; border-color: rgba(255,107,138,0.4); color: #ffc2cf; }
 
@@ -544,7 +546,8 @@ html.window-effect .grain { display: none; }
 .desktop-only {}
 .mobile-only { display: none !important; }
 .break { word-break: break-all; }
-.img-ph { width: 100%; height: 100%; background: linear-gradient(135deg, hsl(var(--hue) 30% 14%), hsl(var(--hue) 30% 9%)); }
+/* :where: a size given by the place it stands in (a title page, a list) wins. */
+:where(.img-ph) { width: 100%; height: 100%; background: linear-gradient(135deg, hsl(var(--hue) 30% 14%), hsl(var(--hue) 30% 9%)); }
 
 /* ───── Collapsible rail ───── */
 .sidebar { transition: width 0.3s var(--ease); }

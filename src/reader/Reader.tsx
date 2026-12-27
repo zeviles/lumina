@@ -12,6 +12,8 @@ import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { addHistory, getState, isIncognito, persistNow, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, subscribeState, updateSettings, useAppState, type ReaderFit, type ReaderMode, type ReadPos } from '../state';
 import { askDevices } from '../lib/devices';
+import { roomy } from '../lib/images';
+import { warnIncognito } from '../lib/incognito';
 import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
 import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, INext, IPrev, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
@@ -227,7 +229,8 @@ export function Reader(props: ReaderProps) {
     readBase.current = getState().readPos[posKey]?.at ?? 0;
     readMine.current = 0;
   }
-  useEffect(() => askDevices(mediaId), [mediaId]);
+  useEffect(() => (askDevices(mediaId), warnIncognito()), [mediaId]);
+  const incognito = !!s.incognito;
   // Leaving or hiding the app: what was read is written to disk at once.
   useEffect(() => {
     const now = () => persistNow('readPos', 'readLocal', 'history');
@@ -396,7 +399,7 @@ export function Reader(props: ReaderProps) {
       itemId: online ? props.itemId : undefined,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mediaId, number]);
+  }, [mediaId, number, incognito]);
 
   // Two-page spreads: first page alone (cover), wide pages alone, others in pairs.
   const spreads = useMemo(() => {
@@ -448,7 +451,7 @@ export function Reader(props: ReaderProps) {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pages, readEnough]);
+  }, [page, pages, readEnough, incognito]);
 
   // A newer spot arrives from another device (it was offline, or you just switched): carry on there.
   const pageRef = useRef(0);
@@ -501,7 +504,8 @@ export function Reader(props: ReaderProps) {
     const front = pages.slice(a, b + 1);
     const ahead = pages.slice(b + 1, b + 1 + Math.max(1, s.readerPrefetch));
     if (a > 0) ahead.splice(Math.min(2, ahead.length), 0, pages[a - 1]);
-    loader.current?.want(front, ahead);
+    // The rest of the chapter too, on a good line: then no page is waited for any more.
+    loader.current?.want(front, ahead, roomy() ? pages.slice(b + 1) : []);
   }, [pages, a, b, s.readerPrefetch]);
   /** On screen, or here already: shown. The rest keeps its place until it has arrived. */
   const shows = (i: number) => (i >= a && i <= b) || !!loader.current?.has(pages![i]);

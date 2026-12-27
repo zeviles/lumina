@@ -103,9 +103,17 @@ fun main(args: Array<String>) {
         LinkCheck.run(java.io.File(args[1]), java.io.File(args[2]))
         System.exit(0)
     }
+    // scripts/check-sandbox.mjs: runs a class like an extension's, to see what it can reach.
+    if (args.firstOrNull() == "guardcheck") {
+        Guard.install()
+        URLClassLoader(arrayOf(java.io.File(args[1]).toURI().toURL()), Loaded::class.java.classLoader)
+            .loadClass("Evil").getMethod("main", Array<String>::class.java).invoke(null, args.drop(2).toTypedArray())
+        return
+    }
     // Keep stdout for protocol replies only.
     out = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
     System.setOut(System.err)
+    Guard.install() // before any extension's code runs
     // Java forgets a site's address after 30 s; asking again takes up to a second on a slow line.
     java.security.Security.setProperty("networkaddress.cache.ttl", "600")
     java.security.Security.setProperty("networkaddress.cache.negative.ttl", "30")
@@ -174,6 +182,7 @@ private suspend fun handle(line: String) {
         val req = Json.parseToJsonElement(line).jsonObject
         id = req["id"] ?: JsonNull
         val apk = req.str("apk") ?: error("Missing apk path")
+        Guard.allow(java.io.File(apk).absoluteFile.parentFile)
         val result: JsonElement = // Lumina keeps the real deadline (it pauses it while a Cloudflare window is open).
         withTimeout(600_000) {
             when (req.str("op")) {

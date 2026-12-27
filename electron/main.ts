@@ -193,11 +193,17 @@ function friendlyNetError(e: unknown, url: string): string {
 // ───────────────────────── Extension host ─────────────────────────
 let host: UtilityProcess | null = null;
 let seq = 0;
-const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; again?: () => boolean }>();
 
 function getHost(): UtilityProcess {
   if (host) return host;
-  const h = utilityProcess.fork(path.join(__dirname, 'extHost.js'), [], { serviceName: 'Lumina Extensions', stdio: 'pipe' });
+  const h = utilityProcess.fork(path.join(__dirname, 'extHost.js'), [], {
+    serviceName: 'Lumina Extensions',
+    stdio: 'pipe',
+    // Closes the way out of the extensions' vm (see lockDown in extHost.ts). The plain flag without --js-flags does nothing.
+    execArgv: ['--js-flags=--disallow-code-generation-from-strings'],
+    env: {},
+  });
   // The host's console output and crash reports end up in the main process log.
   h.stdout?.on('data', (d) => process.stdout.write(`[ext] ${d}`));
   h.stderr?.on('data', (d) => process.stderr.write(`[ext] ${d}`));
@@ -218,13 +224,21 @@ function getHost(): UtilityProcess {
   });
   h.on('exit', (code) => {
     if (code) console.error(`[ext] extension host exited with code ${code}`);
+    // One that was replaced takes along only its own calls: they were all made before the new one started.
     if (host === h) host = null;
-    for (const p of pending.values()) p.reject(new Error('The extension host stopped unexpectedly'));
-    pending.clear();
+    const last = lastSeqOf.get(h) ?? seq;
+    for (const [id, p] of pending) {
+      if (id > last) continue;
+      if (!quitting && p.again?.()) continue; // not its fault: asked again on a new host
+      pending.delete(id);
+      p.reject(new Error('The extension host stopped unexpectedly'));
+    }
   });
   host = h;
   return h;
 }
+/** Calls up to this number went to a host that has been replaced since. */
+const lastSeqOf = new WeakMap<UtilityProcess, number>();
 
 // ───────────────────────── Aniyomi APK bridge ─────────────────────────
 // Aniyomi extensions are Android APKs. On PC they run in a Java process (aniyomi-bridge/): it converts
@@ -259,7 +273,8 @@ function javaExe(): string {
   return exe; // on PATH
 }
 
-const bridgeArgs = () => ['-Xmx512m', '-Xss256m', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
+// The security manager: see Guard.kt, which keeps extensions out of the user's files.
+const bridgeArgs = () => ['-Xmx512m', '-Xss256m', '-Djava.security.manager=allow', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
 /**
  * What Java has loaded and checked by the time the bridge is up, saved in one file (a class data archive): the next
  * start takes about half the time. Made once per version by a second, quiet run; Java ignores a file that doesn't fit.
@@ -1176,6 +1191,28 @@ function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio 
   return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: full });
 }
 
+/**
+ * One extension caught in an endless loop holds up all the others, for as long as the host lives. A host that doesn't
+ * even answer this is ended. The call that had waited longest is given up; the rest are asked again on a new host.
+ */
+function restartIfStuck(oldest: number, giveUp: () => void) {
+  const h = host;
+  if (!h) return;
+  const pingId = ++seq;
+  const t = setTimeout(() => {
+    pending.delete(pingId);
+    if (host !== h) return; // another call saw it first
+    console.error('[ext] the extension host is stuck: started again');
+    if (pending.has(oldest)) giveUp();
+    host = null;
+    lastSeqOf.set(h, seq);
+    h.kill();
+  }, 10_000);
+  const fine = () => clearTimeout(t);
+  pending.set(pingId, { resolve: fine, reject: fine });
+  h.postMessage({ reqId: pingId, ping: true });
+}
+
 function callExtension(id: string, method: string, args: unknown[], ctx: Record<string, unknown>) {
   const meta = store.installed?.[id];
   if (!meta) return Promise.reject(new Error(`Extension "${id}" is not installed`));
@@ -1185,17 +1222,26 @@ function callExtension(id: string, method: string, args: unknown[], ctx: Record<
   return new Promise((resolve, reject) => {
     // The deadline waits while a Cloudflare check window is open: the user may be solving it.
     let timer: NodeJS.Timeout;
+    const giveUp = () => {
+      done();
+      if (pending.delete(reqId)) reject(new Error(`${meta.name} took too long to respond`));
+    };
     const arm = (ms: number) =>
       (timer = setTimeout(() => {
         if (cfOpen > 0) return arm(5000);
-        if (pending.delete(reqId)) reject(new Error(`${meta.name} took too long to respond`));
+        giveUp();
       }, ms));
     arm(45_000);
+    const look = setInterval(() => restartIfStuck(reqId, giveUp), 8000);
+    const done = () => (clearTimeout(timer), clearInterval(look));
+    const send = () => getHost().postMessage({ reqId, file, method, args, ctx: { ...ctx, settings: store.extSettings?.[id] ?? {} } });
+    let tries = 0;
     pending.set(reqId, {
-      resolve: (v) => (clearTimeout(timer), resolve(v)),
-      reject: (e) => (clearTimeout(timer), reject(e)),
+      resolve: (v) => (done(), resolve(v)),
+      reject: (e) => (done(), reject(e)),
+      again: () => ++tries <= 2 && (send(), true),
     });
-    getHost().postMessage({ reqId, file, method, args, ctx: { ...ctx, settings: store.extSettings?.[id] ?? {} } });
+    send();
   });
 }
 

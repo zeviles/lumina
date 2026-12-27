@@ -18,4 +18,9 @@ each device's latest encrypted copy (so a device that was off can catch up), for
 
 Already running an older version? Run `npx wrangler deploy` again: copies for offline devices need this one.
 
+**For everyone at once, without a new app version:** put its `wss://…workers.dev` address first in `relays.json` on
+GitHub (`main`). Every copy of Lumina reads that list within an hour. The free plan stops at 100,000 requests a day,
+which is a few hundred linked people; for a big launch switch the Worker to the Workers Paid plan first. Every group of
+linked devices has its own hub, so there is no limit on how many groups there are.
+
 The public relays stay in use alongside it, so sync still works if this one is ever down.

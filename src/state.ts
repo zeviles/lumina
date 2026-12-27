@@ -528,6 +528,12 @@ export async function initState() {
   if (!raw.settings?.blurAdultV2) s.settings = { ...s.settings, blurAdult: false, blurAdultV2: true };
   // 1.0.19: the speech model is part of the app, so subtitles that say what the Dub says are the default.
   if (!raw.settings?.dubSubsV2) s.settings = { ...s.settings, dubSubs: 'voices', dubSubsV2: true };
+  // Incognito ends with the app, as in a browser (see lib/incognito.ts).
+  if (s.settings.incognito) {
+    s.settings = { ...s.settings, incognito: false };
+    endedIncognito = true;
+    void window.lumina.store.set('settings', s.settings);
+  }
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
   // 0.8.5: settings changed before they were synced count as old changes (any newer one on another device wins).
   if (!raw.syncStamps) {
@@ -550,12 +556,15 @@ export async function initState() {
 }
 
 export const getState = () => state;
+let endedIncognito = false;
+/** Incognito was on when the app was closed, and this start ended it. */
+export const incognitoEnded = () => endedIncognito;
 
 /**
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
- * differ), your own background's file (it stays on the device), what happens to this device's downloads, and what the app itself keeps track of.
+ * differ), your own background's file (it stays on the device), Incognito, what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality', 'dubSubs'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality', 'dubSubs', 'dubSubsV2', 'incognito'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

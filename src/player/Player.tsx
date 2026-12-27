@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { slowLine } from '../lib/images';
+import { warnIncognito } from '../lib/incognito';
 import Hls, { FetchLoader } from 'hls.js';
 import { followPieces, PieceLoader } from '../lib/pieceLoader';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
@@ -481,6 +482,7 @@ export function Player(props: PlayerProps) {
   // arrives while you're near the start of this viewing (e.g. you just switched from your PC to your phone).
   useEffect(() => {
     if (mediaId) askDevices(mediaId);
+    warnIncognito();
     const opened = Date.now();
     let offered = 0;
     let toastId = 0;

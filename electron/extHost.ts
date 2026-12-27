@@ -7,6 +7,32 @@ import runtime from '../src/extRuntime/bundle.txt';
 import { readMark } from '../src/lib/foreign';
 import { EXT_METHODS } from '../src/lib/repoParse';
 
+const port = process.parentPort;
+/**
+ * A vm context is no wall by itself: every object handed in leads to this realm's Function, and with it to
+ * `process` and the disk. So: this realm compiles no code from strings (the flag in main.ts), `process` loses all
+ * that reaches files, modules and programs, and what host code relies on can't be swapped for a trap.
+ * `npm run check:sandbox` tries the known ways out; run it after changing anything here.
+ */
+function lockDown() {
+  const gone = ['binding', '_linkedBinding', 'getBuiltinModule', 'mainModule', 'dlopen', 'kill', '_kill', '_debugProcess', '_debugEnd', 'execve', 'loadEnvFile', 'report', 'chdir', 'parentPort', 'argv', 'execPath', 'execArgv', 'stdin', 'openStdin', 'setSourceMapsEnabled', 'crash', 'crashReporter', 'takeHeapSnapshot', 'getCreationTime'];
+  for (const k of gone) {
+    if (!(k in process)) continue;
+    try {
+      Object.defineProperty(process, k, { value: undefined, writable: false, configurable: false });
+    } catch {
+      /* fixed by Electron (parentPort): it only reaches Lumina's own answers */
+    }
+  }
+  for (const k of ['require', 'module', 'exports', '__filename', '__dirname']) delete (globalThis as any)[k];
+  Object.defineProperty(Error, 'prepareStackTrace', { value: undefined, writable: false, configurable: false });
+  for (const o of [Function, Map, Promise, Reflect, JSON]) Object.freeze(o);
+  for (const o of [Function.prototype, Map.prototype, Promise.prototype]) Object.freeze(o);
+}
+const say = (how: 'log' | 'warn' | 'error') => (...a: unknown[]) => console[how](...a.map((x) => (typeof x === 'string' ? x : String((x as Error)?.message ?? x))));
+/** Not the real console: that one leads to the process's own streams. */
+const extConsole = { log: say('log'), info: say('log'), debug: say('log'), warn: say('warn'), error: say('error') };
+
 type Mod = Record<string, any>;
 const cache = new Map<string, { mtime: number; mod: Mod }>();
 
@@ -39,7 +65,7 @@ async function luminaFetch(url: string, init: any = {}): Promise<Response> {
   const id = ++cfSeq;
   const res: any = await new Promise((resolve, reject) => {
     cfWaiting.set(id, { resolve, reject });
-    process.parentPort.postMessage({ cf: id, req });
+    port.postMessage({ cf: id, req });
   });
   const noBody = res.status === 204 || res.status === 304 || req.method === 'HEAD';
   const h = new Headers();
@@ -80,7 +106,7 @@ function load(file: string): Mod {
   const sandbox: Record<string, unknown> = {
     module,
     exports: module.exports,
-    console,
+    console: extConsole,
     fetch: sandboxFetch,
     URL,
     URLSearchParams,
@@ -119,7 +145,7 @@ function load(file: string): Mod {
 process.on('uncaughtException', (e) => console.error('[ext] uncaught:', e));
 process.on('unhandledRejection', (e) => console.error('[ext] unhandled rejection:', e));
 
-process.parentPort.on('message', async (e) => {
+port.on('message', async (e) => {
   const reply = e.data as { cfReply?: number; ok: boolean; result?: unknown; error?: string };
   if (reply.cfReply != null) {
     const w = cfWaiting.get(reply.cfReply);
@@ -128,6 +154,7 @@ process.parentPort.on('message', async (e) => {
     else w?.reject(new Error(reply.error ?? 'request failed'));
     return;
   }
+  if (e.data.ping) return port.postMessage({ reqId: e.data.reqId, ok: true, result: null });
   const { reqId, file, method, args, ctx } = e.data as {
     reqId: number;
     file: string;
@@ -151,8 +178,10 @@ process.parentPort.on('message', async (e) => {
       result = await mod[method](...a, ctx ?? {});
     }
     // Round-trip through JSON so nothing from the vm realm leaks out.
-    process.parentPort.postMessage({ reqId, ok: true, result: JSON.parse(JSON.stringify(result ?? null)) });
+    port.postMessage({ reqId, ok: true, result: JSON.parse(JSON.stringify(result ?? null)) });
   } catch (err: any) {
-    process.parentPort.postMessage({ reqId, ok: false, error: String(err?.message ?? err) });
+    port.postMessage({ reqId, ok: false, error: String(err?.message ?? err) });
   }
 });
+
+lockDown();

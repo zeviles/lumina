@@ -58,6 +58,8 @@ interface DevStore {
   gone?: string[];
   /** A one-day invite token other devices can use while this one is off. */
   invite?: { token: string; exp: number };
+  /** When the link itself (group, devices, name, on or off) last changed: tells which of the two copies is newer. */
+  at?: number;
 }
 
 // ───── bytes and crypto ─────
@@ -134,11 +136,14 @@ const whole = (s: any): s is DevStore => !!s && typeof s.g === 'string' && typeo
 /**
  * The pairing code, the linked devices and their key also live in the app's own data file: the browser storage they
  * are read from can be lost (a crash, a full disk), and this device would come back as a new one with another code.
+ * It is also written late: an app killed soon after linking (Android does that) comes back with the state from before,
+ * so the newer of the two counts.
  */
 const COPY = 'deviceLink';
 let copied = '';
+const linkSig = (s: DevStore) => JSON.stringify([s.g, s.k, s.me, s.name, s.code, s.on, Object.keys(s.peers ?? {}), s.gone]);
 function keepCopy(s: DevStore) {
-  const sig = JSON.stringify([s.g, s.k, s.me, s.name, s.code, s.on, Object.keys(s.peers), s.gone]);
+  const sig = linkSig(s);
   if (sig === copied) return;
   copied = sig;
   void Promise.resolve(window.lumina.store.set(COPY, s)).catch(() => (copied = ''));
@@ -152,12 +157,12 @@ export async function recoverDevices() {
     } catch {
       /* damaged: the copy */
     }
-    if (!whole(s)) {
-      const copy = (await window.lumina.store.getAll())[COPY];
-      if (!whole(copy)) return;
+    const copy = (await window.lumina.store.getAll())[COPY];
+    if (whole(copy) && (!whole(s) || (copy.at ?? 0) > (s.at ?? 0))) {
       localStorage.setItem(STORE, JSON.stringify(copy));
       s = copy;
     }
+    if (!whole(s)) return;
     keepCopy(s as DevStore);
   } catch {
     /* starts as it can */
@@ -187,11 +192,12 @@ function load(): DevStore {
     on: true,
   };
   save(fresh);
-  return fresh;
+  return store!;
 }
 let store: DevStore | null = null;
 const st = () => (store ??= load());
 function save(s: DevStore) {
+  if (!store || linkSig(store) !== linkSig(s)) s = { ...s, at: Date.now() };
   store = s;
   try {
     localStorage.setItem(STORE, JSON.stringify(s));
@@ -596,10 +602,7 @@ async function handleGroup(raw: any) {
       return;
     case 'set': {
       // A switch was flipped on another device: follow at once.
-      const before = getState().settings.incognito;
       await absorbFull(m.data ?? {});
-      const after = getState().settings.incognito;
-      if (before !== after) toast(after ? `Incognito is on (from ${m.name})` : `Incognito is off (from ${m.name})`);
       markSynced(m.from);
       setProblem('');
       return;

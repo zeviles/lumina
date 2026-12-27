@@ -91,7 +91,7 @@ export const CARD_FIELDS = `
   title { romaji english native userPreferred }
   coverImage { extraLarge large color }
   type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
-  tags { name isAdult }
+  tags { name isAdult rank }
   startDate { year }
   nextAiringEpisode { episode airingAt }
   mediaListEntry { ${ENTRY_FIELDS} }
@@ -358,6 +358,12 @@ export function adultFilter(mode: 'safe' | 'all' | 'only' = 'safe'): boolean | n
 
 /** Tags/genres that always count as adult when 18+ is off, on top of the user's blocklist. */
 const ADULT_TAGS = ['hentai'];
+/**
+ * AniList's own isAdult says what is 18+. Its adult *tags* also sit, weakly, on ordinary titles (One Piece, Jujutsu
+ * Kaisen, Berserk…): hiding on any of them hid 118 of the 800 most popular titles. Only a title that is mostly about
+ * such a tag is hidden as well.
+ */
+const ADULT_RANK = 90;
 
 /** Whether a title passes the 18+ switch and the tag/genre blocklist. */
 export function visible(m: Pick<Media, 'isAdult' | 'genres' | 'tags'>): boolean {
@@ -366,7 +372,7 @@ export function visible(m: Pick<Media, 'isAdult' | 'genres' | 'tags'>): boolean 
   const names = [...(m.genres ?? []), ...(m.tags ?? []).map((t) => t.name)].map((x) => x.toLowerCase());
   if (!s.showAdult) {
     if (names.some((n) => ADULT_TAGS.includes(n))) return false;
-    if ((m.tags ?? []).some((t) => t.isAdult)) return false;
+    if ((m.tags ?? []).some((t) => t.isAdult && (t.rank ?? 0) >= ADULT_RANK)) return false;
   }
   return !s.blockedTags.length || !names.some((n) => s.blockedTags.includes(n));
 }

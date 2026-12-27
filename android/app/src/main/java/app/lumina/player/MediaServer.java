@@ -102,7 +102,12 @@ final class MediaServer {
             String[] parts = requestLine.split(" ");
             String method = parts[0];
             String path = parts.length > 1 ? parts[1] : "/";
-            if (method.equals("OPTIONS")) {
+            // A website open on this phone that found the port must not read through it (it has your cookies). Browsers
+            // always say which site asks; video players that open a link say nothing.
+            String origin = req.get("origin");
+            if (origin != null && !origin.matches("https?://localhost(:\\d+)?")) {
+                writeText(out, 403, "Not allowed", "text/plain");
+            } else if (method.equals("OPTIONS")) {
                 Map<String, String> h = cors();
                 h.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
                 h.put("Access-Control-Allow-Headers", "*");

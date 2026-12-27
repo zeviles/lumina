@@ -22,12 +22,107 @@ export default {
     if (request.headers.get('Upgrade') !== 'websocket') {
       return new Response(url.pathname === '/' ? 'Lumina relay is running.' : 'Not found', { status: url.pathname === '/' ? 200 : 404 });
     }
-    // One hub for everyone: Lumina's topics are random per pairing / party, so they never collide.
-    const hub = env.HUB.get(env.HUB.idFromName('hub'));
-    return hub.fetch(request);
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+    server.accept();
+    new Front(server, env);
+    const proto = request.headers.get('Sec-WebSocket-Protocol') ?? '';
+    const headers = proto.split(',').map((p) => p.trim()).includes('mqtt') ? { 'Sec-WebSocket-Protocol': 'mqtt' } : {};
+    return new Response(null, { status: 101, webSocket: client, headers });
   },
 };
 
+/**
+ * Which hub a topic belongs to: its first three parts (`lumina/d2/<group>`). Every group of linked devices, party
+ * and pairing has a hub of its own, so no hub ever carries more than a few devices, however many people use Lumina.
+ */
+export const roomOf = (topic) => topic.split('/').slice(0, 3).join('/');
+const MAX_ROOMS = 30;
+
+/** One app's connection: answers what needs no hub, and passes the rest to the hubs of its topics. */
+export class Front {
+  constructor(ws, env) {
+    this.ws = ws;
+    this.env = env;
+    this.rooms = new Map();
+    this.connected = false;
+    // One after the other: a subscription must reach its hub before what is published right after it.
+    this.line = Promise.resolve();
+    ws.addEventListener('message', (e) => {
+      const data = typeof e.data === 'string' ? enc.encode(e.data) : new Uint8Array(e.data);
+      this.line = this.line.then(() => this.take(data)).catch(() => this.end(1011));
+    });
+    ws.addEventListener('close', () => this.end());
+    ws.addEventListener('error', () => this.end());
+  }
+
+  end(code) {
+    this.ended = true;
+    for (const room of this.rooms.values()) void room.then((r) => r.close(1000), () => {});
+    this.rooms.clear();
+    try {
+      this.ws.close(code ?? 1000);
+    } catch {
+      /* already closed */
+    }
+  }
+
+  room(name) {
+    let r = this.rooms.get(name);
+    if (r) return r;
+    if (this.rooms.size >= MAX_ROOMS) return null;
+    r = (async () => {
+      const res = await this.env.HUB.get(this.env.HUB.idFromName(name)).fetch('https://hub/', { headers: { Upgrade: 'websocket' } });
+      const hub = res.webSocket;
+      hub.accept();
+      hub.addEventListener('message', (e) => {
+        const b = new Uint8Array(e.data);
+        // Only messages: the hub's own acknowledgements were already given here.
+        if (b[0] >> 4 === 3 && !this.ended) this.ws.send(b);
+      });
+      // A hub that went away: the app connects again and gets everything back.
+      hub.addEventListener('close', () => this.ended || this.end(1012));
+      hub.send(packet(0x10, []));
+      return hub;
+    })();
+    this.rooms.set(name, r);
+    return r;
+  }
+
+  async take(data) {
+    if (data.length > MAX_PACKET) return this.end(1009);
+    for (const { head, body } of packets(data)) {
+      const type = head >> 4;
+      if (type === 1) {
+        this.connected = true;
+        this.ws.send(new Uint8Array([0x20, 2, 0, 0]));
+      } else if (!this.connected) return this.end(1002);
+      else if (type === 12) this.ws.send(new Uint8Array([0xd0, 0]));
+      else if (type === 14) return this.end(1000);
+      else if (type === 3) {
+        const len = (body[0] << 8) | body[1];
+        const room = this.room(roomOf(dec.decode(body.subarray(2, 2 + len))));
+        if (room) (await room).send(packet(head, body));
+        const qos = (head >> 1) & 3;
+        if (qos === 1) this.ws.send(new Uint8Array([0x40, 2, body[2 + len], body[3 + len]]));
+      } else if (type === 8 || type === 10) {
+        const granted = [];
+        for (let i = 2; i + 2 <= body.length; ) {
+          const len = (body[i] << 8) | body[i + 1];
+          const topic = dec.decode(body.subarray(i + 2, i + 2 + len));
+          i += 2 + len + (type === 8 ? 1 : 0);
+          const ok = topic && !/[#+]/.test(topic) && topic.length <= 200;
+          const room = ok ? this.room(roomOf(topic)) : null;
+          granted.push(room ? 0 : 0x80);
+          if (room) (await room).send(packet(head, [body[0], body[1], ...mstr(topic), ...(type === 8 ? [0] : [])]));
+        }
+        this.ws.send(type === 8 ? packet(0x90, [body[0], body[1], ...granted]) : new Uint8Array([0xb0, 2, body[0], body[1]]));
+      }
+    }
+  }
+}
+
+/** The devices of one group (or party), and the last copies they left. */
 export class Hub {
   constructor(state) {
     this.state = state;
@@ -141,6 +236,7 @@ export class Hub {
         const qos = (head >> 1) & 3;
         const payload = body.subarray(2 + len + (qos ? 2 : 0));
         if (qos === 1) ws.send(new Uint8Array([0x40, 2, body[2 + len], body[3 + len]]));
+        // Kept before anyone hears of it.
         if (head & 1) await this.keep(topic, payload);
         const out = packet(0x30, [...mstr(topic), ...payload]);
         const tag = short(topic);
