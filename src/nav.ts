@@ -70,7 +70,7 @@ export function takeCarry(mediaId: number): { number?: number } | null {
   if (!carry || carry.mediaId !== mediaId) return null;
   const c = carry;
   carry = null;
-  return Date.now() - c.at < 25_000 ? c : null;
+  return Date.now() - c.at < 120_000 ? c : null;
 }
 
 export function navigate(r: Route, replace = false) {
