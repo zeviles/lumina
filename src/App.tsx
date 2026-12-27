@@ -7,7 +7,6 @@ import { SiteBrowser } from './components/SiteBrowser';
 import { accentIsLight, ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { artPalette, useArt, type Palette } from './lib/backdrop';
 import { Backdrop } from './components/Backdrop';
-import { UI_FONTS } from './lib/uiFonts';
 import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
@@ -77,6 +76,7 @@ import { startSeriesQueue } from './lib/seriesDownload';
 import { startCloudSync } from './lib/cloudSync';
 import { startDevices } from './lib/devices';
 import { tellIncognitoEnded, toggleIncognito } from './lib/incognito';
+import { offerLost } from './lib/lost';
 import { Safe } from './components/Safe';
 import {
   IBack,
@@ -132,12 +132,7 @@ function useAppearance(): string[] {
     r.setProperty('--acc-sat', `${adaptive && found ? found.sat : s.accentSat}%`);
     // White text on a pale accent (cyan, yellow, pink…) can't be read: those get dark text.
     document.documentElement.classList.toggle('accent-light', accentIsLight(adaptive && found ? found.hue : s.accentHue, adaptive && found ? found.sat : s.accentSat));
-    r.setProperty('--glow', String(s.cardGlow ?? 0));
-    document.documentElement.classList.toggle('card-glow', (s.cardGlow ?? 0) > 0);
-    r.setProperty('--glass-a', String(s.glassOpacity));
-    r.setProperty('--blur-px', `${s.blurRadius}px`);
     document.documentElement.classList.toggle('oled', s.oled);
-    document.documentElement.classList.toggle('window-effect', !s.oled && (window.lumina.windowEffect ?? 'none') !== 'none');
     // Theme backdrop colours and style.
     t.c.forEach((c, i) => r.setProperty(`--t${i + 1}`, c));
     r.setProperty('--bg', s.oled ? '#000' : t.base);
@@ -147,9 +142,7 @@ function useAppearance(): string[] {
     html.classList.toggle('bg-still-motion', s.bgMotion === false);
     // Interface text size and font.
     r.setProperty('--ui-scale', String(s.uiScale ?? 1));
-    const font = UI_FONTS.find((x) => x.id === s.uiFont) ?? UI_FONTS[0];
-    r.setProperty('--ui-font', font.css);
-  }, [s.accentHue, s.accentSat, s.glassOpacity, s.blurRadius, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, s.uiFont, s.cardGlow, adaptive, found]);
+  }, [s.accentHue, s.accentSat, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, adaptive, found]);
   return [...t.c, t.base];
 }
 
@@ -167,6 +160,7 @@ function useBackgroundJobs() {
     const stopCloud = startCloudSync();
     const stopLive = startDevices();
     tellIncognitoEnded();
+    offerLost();
     const stopCleanup = startDownloadCleanup();
     const stopQueue = startSeriesQueue();
     const stopOffline = startOfflineProgress();

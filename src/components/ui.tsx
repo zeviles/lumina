@@ -152,7 +152,7 @@ export function Empty({ title, children, icon }: { title: string; children?: Rea
 }
 
 /** `onSite` opens the source's site in Lumina's browser; `onReplace` looks for a source that works instead. */
-export function ErrorBox({ error, onRetry, onSite, onReplace }: { error: string; onRetry?: () => void; onSite?: () => void; onReplace?: () => void }) {
+export function ErrorBox({ error, onRetry, retry = 'Retry', onSite, onReplace }: { error: string; onRetry?: () => void; retry?: string; onSite?: () => void; onReplace?: () => void }) {
   return (
     <div className="error-box glass">
       <span>{error}</span>
@@ -164,7 +164,7 @@ export function ErrorBox({ error, onRetry, onSite, onReplace }: { error: string;
             onRetry();
           }}
         >
-          {NEEDS_CHECK.test(error) ? 'Do the check' : 'Retry'}
+          {NEEDS_CHECK.test(error) ? 'Do the check' : retry}
         </button>
       )}
       {onSite && (

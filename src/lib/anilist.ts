@@ -112,6 +112,8 @@ export const SYNC_MEDIA_IDS = [207744, 207741, 208905];
 let remaining = 30;
 let resetAt = 0;
 let pausedUntil = 0;
+/** AniList asked for a break (30 questions a minute per person): how many seconds are left of it. */
+export const aniBreak = () => Math.max(0, Math.ceil((pausedUntil - Date.now()) / 1000));
 let active = 0;
 const waiting: (() => void)[] = [];
 const inflight = new Map<string, Promise<unknown>>();
@@ -434,7 +436,6 @@ async function fetchHomeRaw(kind: MediaKind) {
     gems: Page(perPage: 20) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${CARD_FIELDS} } }
     ${extra}
   }`;
-  type P = { media: Media[] };
   const vars: Record<string, unknown> = { isAdult: adultFilter('safe') };
   if (kind === 'anime') Object.assign(vars, { season, year });
   return gql<HomeLists>(q, vars);

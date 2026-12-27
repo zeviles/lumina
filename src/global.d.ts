@@ -11,8 +11,6 @@ declare global {
       /** Base URL that serves downloaded files. */
       dlBase: string;
       canOpenFolder: boolean;
-      /** Desktop: native window material in use ('none' | 'acrylic' | 'mica'). */
-      windowEffect?: string;
       /** Android: landscape + hide system bars while the player is open. */
       playerMode?(on: boolean): void;
       /** Android: keep system bars hidden (reader). */
@@ -24,6 +22,8 @@ declare global {
         set(key: string, value: unknown): Promise<void>;
         /** Desktop: writes to disk before returning (last saves when closing). */
         setNow?(key: string, value: unknown): unknown;
+        /** Desktop: the place you're at, in a small file of its own (see lib/spot.ts). */
+        spot?(value: unknown): void;
       };
       /** mode 'browser' (default): system browser + loopback redirect. 'window': in-app window (pin redirect). */
       anilistLogin(clientId: string, mode?: 'browser' | 'window'): Promise<string>;

@@ -10,7 +10,6 @@ import crypto from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import type { DownloadRequest, DownloadTask, ExtMeta, ExtPageImage, ExtStream, RepoResult } from '../src/types';
 import { withSoundTracks } from '../src/lib/soundTracks';
 import { isPlaylist, readSubPlaylist } from '../src/lib/subPlaylist';
@@ -46,6 +45,7 @@ const storeFile = () => path.join(userDir(), 'lumina.json');
 let store: Record<string, any> = {};
 let storeLoaded = false;
 let saveTimer: NodeJS.Timeout | undefined;
+let saveBy = 0;
 
 // The store is written to a temp file and renamed over the old one (never half-written, even if Lumina
 // is closed mid-save, e.g. by an update), and the previous good copy is kept as lumina.json.bak.
@@ -94,11 +94,15 @@ function saveAuth() {
   }
 }
 function saveStore() {
+  // Together with what follows right after, but never put off for more than 2 seconds.
+  const now = Date.now();
+  if (!saveTimer) saveBy = now + 2000;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(writeStoreNow, 300);
+  saveTimer = setTimeout(flushStore, Math.max(0, Math.min(300, saveBy - now)));
 }
 function flushStore() {
   clearTimeout(saveTimer);
+  saveTimer = undefined;
   writeStoreNow();
 }
 
@@ -274,7 +278,8 @@ function javaExe(): string {
 }
 
 // The security manager: see Guard.kt, which keeps extensions out of the user's files.
-const bridgeArgs = () => ['-Xmx512m', '-Xss256m', '-Djava.security.manager=allow', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
+// tmpdir: in the bridge's own folder (Java reads it once, before Guard.kt could set it), where extensions may write.
+const bridgeArgs = () => ['-Xmx512m', '-Xss256m', '-Djava.security.manager=allow', '-Djava.io.tmpdir=tmp', '-Dfile.encoding=UTF-8', `-Dlumina.ua=${BROWSER_UA}`, '-jar', bridgeJar()];
 /**
  * What Java has loaded and checked by the time the bridge is up, saved in one file (a class data archive): the next
  * start takes about half the time. Made once per version by a second, quiet run; Java ignores a file that doesn't fit.
@@ -2473,7 +2478,18 @@ function openAuth(value: any) {
 
 // ───────────────────────── IPC ─────────────────────────
 function registerIpc() {
-  ipcMain.handle('store:getAll', () => ({ ...store, auth: openAuth(store.auth) }));
+  const spotFile = path.join(userDir(), 'spot.json');
+  ipcMain.handle('store:getAll', () => ({ ...store, auth: openAuth(store.auth), spot: readJson(spotFile) }));
+  // Every second while playing: small and complete at every moment (written next to it, then swapped).
+  ipcMain.on('store:spot', (_e, value: unknown) => {
+    try {
+      if (value == null) return fs.rmSync(spotFile, { force: true });
+      fs.writeFileSync(`${spotFile}.tmp`, JSON.stringify(value));
+      fs.renameSync(`${spotFile}.tmp`, spotFile);
+    } catch {
+      /* the next second */
+    }
+  });
   ipcMain.handle('store:set', (_e, key: string, value: unknown) => {
     if (key === 'settings') {
       const on = !!(value as any)?.startWithPc;
@@ -2981,16 +2997,7 @@ function registerIpc() {
 }
 
 // ───────────────────────── Window ─────────────────────────
-type WindowEffect = 'none' | 'acrylic' | 'mica';
-function windowEffectOptions(effect: WindowEffect): Electron.BrowserWindowConstructorOptions {
-  if (effect === 'none') return {};
-  if (process.platform === 'win32') return { backgroundMaterial: effect, backgroundColor: '#00000000' };
-  if (process.platform === 'darwin') return { vibrancy: 'under-window', visualEffectState: 'active', backgroundColor: '#00000000' };
-  return { transparent: true, backgroundColor: '#00000000' };
-}
-
 function createWindow() {
-  const effect: WindowEffect = ['acrylic', 'mica'].includes(store.settings?.windowEffect) ? store.settings.windowEffect : 'none';
   win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -3009,9 +3016,7 @@ function createWindow() {
       // Minimised, Chromium slows the window's timers to about once a minute: device sync then looked
       // "last seen 1 min" on your other devices and changes waited. Keep them on time.
       backgroundThrottling: false,
-      additionalArguments: [`--lumina-effect=${effect}`],
     },
-    ...windowEffectOptions(effect),
   });
   if (quietStart) showTray();
   else win.once('ready-to-show', () => win?.show());
@@ -3160,6 +3165,11 @@ app.whenReady().then(() => {
   protocol.handle('lumina-media', (req) =>
     handleMediaProtocol(req).catch((e) => new Response(String(e?.message ?? e), { status: 502 })),
   );
+
+  // The way to AniList's lists and covers is open before the first of them is asked for: finding and greeting a server
+  // took from half a second to three.
+  session.defaultSession.preconnect({ url: 'https://graphql.anilist.co', numSockets: 1 });
+  cfSession().preconnect({ url: 'https://s4.anilist.co', numSockets: 1 });
 
   // Leftovers of updates whose old copy was still locked at the time.
   void fsp

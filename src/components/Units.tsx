@@ -2,7 +2,7 @@ import { useMixVersion } from '../lib/mix';
 import { SourceImg } from './Cover';
 // Episode and chapter lists for a title on a source (used by the AniList title page and the source title page).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { openPlayer, openReader } from '../nav';
+import { openPlayer, openReader, takeCarry } from '../nav';
 import { cacheKeys, peekSaved, sourceChapters, sourceEpisodes, sourceStreams } from '../lib/extensions';
 import { checkedStreams, prepareEpisode } from '../lib/autoSource';
 import { roomy } from '../lib/images';
@@ -179,6 +179,16 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
     });
   };
 
+  // "Continue" on Home: straight on, at the second where you stopped.
+  const mainAt = useRef(-1);
+  useEffect(() => {
+    const c = shown?.length ? takeCarry(t.mediaId) : null;
+    if (!c) return;
+    const i = c.number == null ? mainAt.current : shown!.findIndex((e) => e.number === c.number);
+    if (i >= 0) play(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, t.mediaId]);
+
   const download = async (ep: ExtEpisode, quiet = false): Promise<StartResult | null> => {
     try {
       const r = await downloadEpisode(t, ep, audio);
@@ -236,6 +246,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
       : nextUp >= 0
         ? { i: nextUp, label: watchedAny ? `Resume: Ep ${episodes[nextUp].number}` : 'Start watching' }
         : { i: 0, label: 'Watch again' };
+  mainAt.current = main.i;
   return (
     <>
       <div className="unit-actions">
@@ -342,6 +353,25 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     };
   }, [t.extId, t.itemId, reload, mixed, setChapters]);
 
+  // Where "Continue" goes: the chapter you stopped in the middle of last, else the one after what you finished.
+  const contAt = useMemo(() => {
+    if (!chapters?.length) return -1;
+    let part = -1;
+    let done = -1;
+    let newest = 0;
+    chapters.forEach((c, i) => {
+      const p = readPos[`${t.mediaId}:c${c.number}`];
+      // One you had already read is only carried on with when you opened it again lately.
+      if (!p || p.at <= newest || (c.number <= t.progress && Date.now() - p.at > 14 * 86400_000)) return;
+      newest = p.at;
+      const over = p.page >= p.total - 1 && !(p.y != null && p.y < 0.9);
+      part = over ? -1 : i;
+      done = over ? i : -1;
+    });
+    if (part >= 0) return part;
+    return Math.max(chapters.findIndex((c) => c.number > t.progress), done >= 0 && done + 1 < chapters.length ? done + 1 : -1);
+  }, [chapters, readPos, t.mediaId, t.progress]);
+
   // The chapter you'll most likely open is got ready as soon as the list is here: its pages then show at once. Others when
   // you point at them.
   const warmTimer = useRef<number | undefined>(undefined);
@@ -351,7 +381,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     const pos = readPos[`${t.mediaId}:c${ch.number}`];
     warmTimer.current = window.setTimeout(() => void warmChapter(t.extId, ch.id, pos && pos.page < pos.total - 1 ? pos.page : 0, count), delay);
   };
-  const upNext = chapters?.find((c) => c.number > t.progress);
+  const upNext = chapters?.[contAt];
   useEffect(() => {
     warm(upNext, 50);
     return () => clearTimeout(warmTimer.current);
@@ -373,6 +403,14 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     });
   };
 
+  useEffect(() => {
+    const c = chapters?.length ? takeCarry(t.mediaId) : null;
+    if (!c) return;
+    const i = c.number == null ? Math.max(0, contAt) : chapters!.findIndex((x) => x.number === c.number);
+    if (i >= 0) read(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chapters, t.mediaId]);
+
   const download = async (ch: ExtChapter, quiet = false): Promise<StartResult | null> => {
     try {
       const r = await downloadChapter(t, ch);
@@ -388,6 +426,7 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
   if (!chapters.length) return <div className="center-pad muted">This source has no chapters for this title.</div>;
 
   const nextIdx = chapters.findIndex((c) => c.number > t.progress);
+  const contPos = contAt >= 0 ? readPos[`${t.mediaId}:c${chapters[contAt].number}`] : undefined;
   const q = find.trim().toLowerCase();
   const isRead = (c: ExtChapter) => c.number <= t.progress;
   const sorters: Record<ChSort, (x: ExtChapter, y: ExtChapter) => number> = {
@@ -484,9 +523,9 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
   return (
     <>
       <div className="unit-actions chx-bar">
-        {nextIdx >= 0 && (
-          <button className="btn sm primary" onClick={() => read(nextIdx)}>
-            <IBook size={14} /> {t.progress ? `Continue Ch. ${chapters[nextIdx].number}` : 'Start reading'}
+        {contAt >= 0 && (
+          <button className="btn sm primary" onClick={() => read(contAt)}>
+            <IBook size={14} /> {contPos ? `Continue Ch. ${chapters[contAt].number} · Page ${contPos.page + 1}` : t.progress || contAt > 0 ? `Continue Ch. ${chapters[contAt].number}` : 'Start reading'}
           </button>
         )}
         {chapters.length > 12 && (

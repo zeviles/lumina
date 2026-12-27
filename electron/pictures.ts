@@ -18,23 +18,33 @@ const STALL_MS = 4000;
 const RESTARTS = 2;
 /** Nothing at all for this long: given up. */
 const SILENT_MS = 20_000;
+/**
+ * How long an answer usually takes right now. On a line where everything takes seconds (bad reception, a big download
+ * next to it) those limits stretch along: asking for every picture twice there only makes all of them later.
+ */
+let usual = 0;
+const noteAnswer = (ms: number) => void (usual = usual ? usual * 0.6 + ms * 0.4 : ms);
+const patient = (ms: number, times: number, max: number) => Math.min(max, Math.max(ms, usual * times));
 
 /** An answer from a server that is sometimes silent for one request (a dead connection, one bad server of many). */
 async function hurried(get: Get, url: string, headers: Record<string, string>, all: AbortSignal): Promise<{ r: Response; stop: () => void }> {
   const ctls: AbortController[] = [];
   const ask = async () => {
+    const t0 = Date.now();
     const c = new AbortController();
     ctls.push(c);
     const stop = () => c.abort();
     if (all.aborted) stop();
     all.addEventListener('abort', stop, { once: true });
-    return { r: await get(url, headers, c.signal), c, stop };
+    const r = await get(url, headers, c.signal);
+    noteAnswer(Date.now() - t0);
+    return { r, c, stop };
   };
   const first = ask();
   let t: NodeJS.Timeout | undefined;
   let both = false;
   const second = new Promise<Awaited<ReturnType<typeof ask>>>((res, rej) => {
-    t = setTimeout(() => ((both = true), ask().then(res, rej)), HURRY_MS);
+    t = setTimeout(() => ((both = true), ask().then(res, rej)), patient(HURRY_MS, 2.5, 5000));
     // Refused at once: no second one. Failed later: the second may still make it.
     first.catch((e) => both || (clearTimeout(t), rej(e)));
   });
@@ -59,6 +69,8 @@ const ITEM_MAX = 16 * 1024 * 1024;
 /** Covers bigger than this are kept as a smaller copy. */
 const SHRINK_FROM = 90 * 1024;
 const COVER_WIDE = 480;
+/** A banner (wider than two screens are high) keeps enough to fill a window. */
+const BANNER_WIDE = 1600;
 
 const CORS = { 'access-control-allow-origin': '*', 'access-control-expose-headers': '*' };
 
@@ -88,7 +100,7 @@ class Flight {
   private left?: NodeJS.Timeout;
 
   constructor(url: string, headers: Record<string, string>, get: Get, end: (f: Flight, head: Head | null) => void) {
-    const silent = setTimeout(() => this.ctl.abort(), SILENT_MS);
+    const silent = setTimeout(() => this.ctl.abort(), patient(SILENT_MS, 8, 45_000));
     const stop = (state: 'done' | 'failed', head: Head | null) => {
       clearTimeout(silent);
       this.state = state;
@@ -107,7 +119,7 @@ class Flight {
       let skip = this.size;
       while (reader) {
         let t: NodeJS.Timeout | undefined;
-        const late = new Promise<null>((res) => (t = setTimeout(res, STALL_MS, null)));
+        const late = new Promise<null>((res) => (t = setTimeout(res, patient(STALL_MS, 3, 12_000), null)));
         const got = await Promise.race([reader.read(), late]).catch(() => null);
         clearTimeout(t);
         if (!got) return halt(), false;
@@ -279,9 +291,10 @@ export function pictures(dir: string, coverLimit: () => number, getPage: Get, ge
       let small = body;
       try {
         const img = nativeImage.createFromBuffer(body);
-        const { width } = img.getSize();
+        const { width, height } = img.getSize();
+        const wide = width > height * 2.2 ? BANNER_WIDE : COVER_WIDE;
         if (width) {
-          const out = (width > COVER_WIDE ? img.resize({ width: COVER_WIDE, quality: 'good' }) : img).toJPEG(82);
+          const out = (width > wide ? img.resize({ width: wide, quality: 'good' }) : img).toJPEG(82);
           if (out.length && out.length < body.length) small = out;
         }
       } catch {

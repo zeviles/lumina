@@ -14,6 +14,7 @@ import { addHistory, getState, isIncognito, persistNow, READER_BACK_BUTTON, READ
 import { askDevices } from '../lib/devices';
 import { roomy } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
+import { clearSpot, noteSpot } from '../lib/spot';
 import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
 import { IBack, IBook, ICheck, IChevronL, IChevronR, IFull, IGrid, INext, IPrev, IScrollDown, ISettings, IZoomIn, IZoomOut } from '../components/icons';
@@ -199,9 +200,20 @@ function PageImg({
 /** The saved page in a copy of the chapter that may have another number of pages (another source, a credits page). */
 const spotIn = (pos: ReadPos | undefined, count: number) => {
   if (!pos) return 0;
+  // A strip left in the middle of its last (often very long) picture isn't finished.
+  if (pos.total === count && pos.page === count - 1 && pos.y != null && pos.y < 0.9) return pos.page;
   const p = pos.total > 0 && pos.total !== count ? Math.round((pos.page / Math.max(1, pos.total - 1)) * (count - 1)) : pos.page;
   return p < count - 1 ? Math.max(0, p) : 0;
 };
+
+/** Webtoon: puts point `y` (0 – 1) of a page back on the reading line, a third of the way down the screen. */
+function scrollToSpot(root: HTMLElement | null, page: number, y: number, end = false) {
+  const el = root?.querySelector(`[data-index="${page}"]`);
+  if (!root || !el) return;
+  if (!y) return el.scrollIntoView({ block: end ? 'end' : 'start' });
+  const r = el.getBoundingClientRect();
+  root.scrollTop += r.top + y * r.height - (root.getBoundingClientRect().top + root.clientHeight / 3);
+}
 
 export function Reader(props: ReaderProps) {
   const s = useAppState((st) => st.settings);
@@ -231,9 +243,12 @@ export function Reader(props: ReaderProps) {
   }
   useEffect(() => (askDevices(mediaId), warnIncognito()), [mediaId]);
   const incognito = !!s.incognito;
+  /** How far down the page you are (ReadPos.y), and what writes it down. */
+  const pageY = useRef<number | undefined>(undefined);
+  const saveY = useRef(() => {});
   // Leaving or hiding the app: what was read is written to disk at once.
   useEffect(() => {
-    const now = () => persistNow('readPos', 'readLocal', 'history');
+    const now = () => (saveY.current(), persistNow('readPos', 'readLocal', 'history'), clearSpot());
     const onVis = () => document.visibilityState === 'hidden' && now();
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pagehide', now);
@@ -350,7 +365,9 @@ export function Reader(props: ReaderProps) {
       .then((urls) => {
         if (!alive) return;
         if (!urls.length) throw new Error('This chapter has no pages.');
-        const at = props.at === 'end' ? urls.length - 1 : props.at === 'start' ? 0 : spotIn(getState().readPos[posKey], urls.length);
+        const was = getState().readPos[posKey];
+        const at = props.at === 'end' ? urls.length - 1 : props.at === 'start' ? 0 : spotIn(was, urls.length);
+        pageY.current = !props.at && was?.page === at && was.total === urls.length ? was.y : undefined;
         // Shapes seen before (this chapter was open already): the layout is right from the start.
         const known: Record<number, number> = {};
         urls.forEach((u, i) => {
@@ -438,8 +455,19 @@ export function Reader(props: ReaderProps) {
       const base = prev ? (own ? prev.at : readBase.current) : 0;
       const at = Date.now();
       readMine.current = at;
-      setState('readPos', { ...getState().readPos, [posKey]: { page, total: pages.length, at, ...(base ? { b: base } : {}) } });
+      setState('readPos', { ...getState().readPos, [posKey]: { page, total: pages.length, at, ...(pageY.current ? { y: pageY.current } : {}), ...(base ? { b: base } : {}) } });
     }
+    saveY.current = () => {
+      const p = getState().readPos[posKey];
+      const y = pageY.current == null ? undefined : Math.round(pageY.current * 1e4) / 1e4;
+      // Only on top of this reader's own save of this page: a newer one from another device isn't touched.
+      if (isIncognito() || !p || p.at !== readMine.current || p.page !== page || Math.abs((p.y ?? 0) - (y ?? 0)) < 0.002) return;
+      readMine.current = Date.now();
+      const next: ReadPos = { ...p, at: readMine.current, b: p.at, y };
+      setState('readPos', { ...getState().readPos, [posKey]: next });
+      noteSpot(() => ({ key: 'readPos', id: posKey, pos: next, mediaId, title, number, manga: true }));
+    };
+    noteSpot(() => ({ key: 'readPos', id: posKey, pos: getState().readPos[posKey], mediaId, title, number, manga: true }));
     if (readEnough && !markedRead.current) {
       markedRead.current = true;
       const st = getState();
@@ -470,7 +498,10 @@ export function Reader(props: ReaderProps) {
       const jump = () => {
         readBase.current = p.at;
         restored.current = false;
+        pageY.current = to === p.page ? p.y : undefined;
         setPage(to);
+        // A strip is moved by hand: nothing else scrolls it once it's open.
+        scrollToSpot(scroller.current, to, pageY.current ?? 0);
       };
       // Not a page turned here yet: just go there.
       if (pageRef.current === startPage) (jump(), toast(`Carrying on at page ${to + 1}, from your other device`));
@@ -705,22 +736,37 @@ export function Reader(props: ReaderProps) {
       const line = top + root.clientHeight / 3;
       const bottom = top + root.clientHeight;
       let cur = 0;
+      let y = 0;
       let from = -1;
       let to = 0;
       for (const el of root.querySelectorAll<HTMLElement>('[data-index]')) {
         const r = el.getBoundingClientRect();
         if (r.top > bottom) break;
         const i = Number(el.dataset.index) || 0;
-        if (r.top <= line) cur = i;
+        if (r.top <= line) {
+          cur = i;
+          y = r.height > 0 ? Math.min(1, (line - r.top) / r.height) : 0;
+        }
         if (r.bottom >= top) {
           if (from < 0) from = i;
           to = i;
         }
       }
       if (from >= 0) setSpan((x) => (x[0] === from && x[1] === to ? x : [from, to]));
-      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) cur = pages.length - 1;
+      if (root.scrollTop + root.clientHeight >= root.scrollHeight - 4) (cur = pages.length - 1), (y = 1);
       if (holding.current >= 0) return; // still settling on the restored page
+      pageY.current = y;
       setPage(cur);
+      laterY();
+    };
+    // The exact spot: as soon as the scrolling rests, and every second and a half while it goes on.
+    let yTimer: number | undefined;
+    let ySince = 0;
+    const laterY = () => {
+      const now = Date.now();
+      if (!yTimer) ySince = now;
+      clearTimeout(yTimer);
+      yTimer = window.setTimeout(() => ((yTimer = undefined), saveY.current()), Math.max(0, Math.min(250, ySince + 1500 - now)));
     };
     let raf = 0;
     const onScroll = () => {
@@ -743,10 +789,11 @@ export function Reader(props: ReaderProps) {
     if (!restored.current) {
       restored.current = true;
       const target = page;
-      if (target > 0 || hasPrev) {
+      const y0 = cameBack.current ? 0 : (pageY.current ?? 0);
+      if (target > 0 || hasPrev || y0) {
         holding.current = target;
         // Gone back into this chapter: the end of its last page, at the bottom of the screen.
-        const snap = () => root.querySelector(`[data-index="${target}"]`)?.scrollIntoView({ block: cameBack.current ? 'end' : 'start' });
+        const snap = () => scrollToSpot(root, target, y0, cameBack.current);
         snap();
         setTimeout(() => holding.current === target && snap(), 60);
         if (typeof ResizeObserver !== 'undefined') {
@@ -764,6 +811,8 @@ export function Reader(props: ReaderProps) {
     onScroll();
     return () => {
       release();
+      clearTimeout(yTimer);
+      saveY.current();
       root.removeEventListener('scroll', onScroll);
       cancelAnimationFrame(raf);
     };
@@ -871,6 +920,34 @@ export function Reader(props: ReaderProps) {
     if (!el) return;
     el.scrollTop = cameBack.current ? el.scrollHeight : 0;
     el.scrollLeft = rtl !== cameBack.current ? el.scrollWidth : 0;
+    if (!paged || !pages) return;
+    // A page taller than the screen: back to the spot where you stopped, once it has its height.
+    let y0 = !cameBack.current && !restored.current ? (pageY.current ?? 0) : 0;
+    restored.current = true;
+    pageY.current = y0 || undefined;
+    const back = () => y0 && el.scrollHeight > el.clientHeight + 4 && (el.scrollTop = y0 * el.scrollHeight - el.clientHeight / 3);
+    back();
+    const ro = new ResizeObserver(back);
+    if (y0) for (const c of Array.from(el.children)) ro.observe(c);
+    let t: number | undefined;
+    const mine = () => (y0 = 0);
+    const onScroll = () => {
+      if (y0 || el.scrollHeight <= el.clientHeight + 4) return;
+      pageY.current = Math.min(1, (el.scrollTop + el.clientHeight / 3) / el.scrollHeight);
+      clearTimeout(t);
+      t = window.setTimeout(() => saveY.current(), 250);
+    };
+    const settled = window.setTimeout(mine, 6000);
+    for (const ev of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) el.addEventListener(ev, mine, { capture: true, passive: true });
+    el.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      ro.disconnect();
+      clearTimeout(t);
+      clearTimeout(settled);
+      for (const ev of ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const) el.removeEventListener(ev, mine, true);
+      el.removeEventListener('scroll', onScroll);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [spreadIdx, paged, rtl, !!pages]);
 
   // The mouse wheel turns pages. A page taller than the window scrolls first; the same spin never does both.

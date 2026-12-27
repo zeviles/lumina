@@ -49,7 +49,7 @@ try {
       if (r.status !== 0) throw new Error(r.stderr);
     }
     const java = path.join(root, 'build', 'jre', 'bin', process.platform === 'win32' ? 'java.exe' : 'java');
-    const r = spawnSync(fs.existsSync(java) ? java : bin('java'), ['-Djava.security.manager=allow', '-jar', jar, 'guardcheck', evil, secretDir, secret], { cwd: work, encoding: 'utf8', timeout: 60_000 });
+    const r = spawnSync(fs.existsSync(java) ? java : bin('java'), ['-Djava.security.manager=allow', '-Djava.io.tmpdir=tmp', '-jar', jar, 'guardcheck', evil, secretDir, secret], { cwd: work, encoding: 'utf8', timeout: 60_000 });
     report('APK extensions', r.stdout + r.stderr, 23);
   }
 } finally {

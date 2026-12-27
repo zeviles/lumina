@@ -135,3 +135,16 @@ export function SourceImg({ src, headers, className, wide = 170, none, ...img }:
   if (!key) return <div className={`${className ?? ''} img-ph`} />;
   return <Steps steps={steps} full={src} headers={key} className={className} onGone={() => ++missed.current >= 3 && setGone(src)} {...img} />;
 }
+
+/**
+ * The wide art behind a title. The cover, blurred, is there at once; the banner comes over it when it has one and it
+ * loads (from Lumina's own store the next time), and nothing is ever left empty when it doesn't.
+ */
+export function Banner({ src, cover, headers }: { src?: string | null; cover?: string | null; headers?: Record<string, string> }) {
+  return (
+    <>
+      <SourceImg className="art-blur" src={cover} headers={headers} wide={100} none={null} />
+      {src && <SourceImg key={src} className="art-banner" src={src} headers={headers} wide={1600} none={null} onLoad={(e) => e.currentTarget.classList.add('on')} />}
+    </>
+  );
+}

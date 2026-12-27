@@ -26,7 +26,7 @@ import { navigate, openBrowser } from '../nav';
 import { getState, setState, sourceMediaId, updateSettings, useAppState, watchedUpTo } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
 import { SourceCard } from '../components/AnimeCard';
-import { SourceImg } from '../components/Cover';
+import { Banner, SourceImg } from '../components/Cover';
 import { SourceIcon, extIconCandidates } from '../components/SourceIcon';
 import { availableMap, useRepoData } from '../lib/repos';
 import { ChapterList, EpisodeList } from '../components/Units';
@@ -497,12 +497,12 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
   return (
     <div className="page anime">
       <div className="anime-banner">
-        {details.banner ? <img src={details.banner} alt="" /> : details.cover ? <SourceImg className="blur" src={details.cover} headers={details.coverHeaders} /> : null}
-        <div className="hero-fade" />
+        <Banner src={details.banner} cover={details.cover} headers={details.coverHeaders} />
       </div>
       <div className="anime-head glass strong">
         <SourceImg className="anime-cover" wide={230} src={details.cover} headers={details.coverHeaders} />
         <div className="anime-info">
+          <div className="anime-top">
           <h1>{details.title}</h1>
           <div className="hero-meta">
             <span>{meta.name}</span>
@@ -510,6 +510,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
             {details.authors?.length ? <span>{details.authors.join(', ')}</span> : null}
             {details.studios?.length ? <span>{details.studios.join(', ')}</span> : null}
             {details.nsfw && <span className="chip adult inline">18+</span>}
+          </div>
           </div>
           {details.genres?.length ? (
             <div className="genres">

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { takeSpot } from './lib/spot';
 import type { Audio, ExtMeta } from './types';
 
 export type TitleLang = 'english' | 'romaji' | 'native';
@@ -116,12 +117,9 @@ export interface Settings {
   pinHash: string;
 
   // Appearance
-  glassOpacity: number; // 0.2 – 0.95
-  blurRadius: number; // 0 – 40 px
   accentHue: number; // 0 – 360, default 277 (purple)
   accentSat: number; // 30 – 100 %
   oled: boolean;
-  windowEffect: 'none' | 'acrylic' | 'mica';
   railCollapsed: boolean;
 
   // Player
@@ -136,13 +134,9 @@ export interface Settings {
   signs?: 'place' | 'small' | 'off';
   /** How subtitle lines come in (ease-out) and leave (ease-in). */
   subAnim?: import('./lib/subStyle').SubAnim;
-  subAnimMs?: number;
   subFont?: import('./lib/subStyle').SubFont;
-  subWeight?: number;
   subColor?: string;
   subLook?: import('./lib/subStyle').SubLook;
-  /** Background box opacity (0 – 0.9) for the Box look. */
-  subBg?: number;
   /** Theme id from lib/themes, or 'custom'. */
   theme?: string;
   bgStyle?: import('./lib/themes').BgStyle;
@@ -153,8 +147,6 @@ export interface Settings {
   /** Darken your own background by its brightness; off: by bgDim (0 – 0.9). */
   bgAutoDim?: boolean;
   bgDim?: number;
-  /** Glow around cards, 0 – 1. */
-  cardGlow?: number;
 
   bgMotion?: boolean;
   customTheme?: { c: [string, string, string, string]; base: string };
@@ -166,7 +158,6 @@ export interface Settings {
   autoCategories?: boolean;
   /** Interface text size, 0.85 – 1.2. */
   uiScale?: number;
-  uiFont?: string;
   scrubPreview: boolean;
 
   // Reader
@@ -256,12 +247,9 @@ export const defaultSettings: Settings = {
   readThreshold: 1,
   aniCloudSync: true,
   pinHash: '',
-  glassOpacity: 0.55,
-  blurRadius: 22,
   accentHue: 277,
   accentSat: 70,
   oled: false,
-  windowEffect: 'none',
   railCollapsed: false,
   subScale: 1,
   subAutoSync: true,
@@ -386,6 +374,8 @@ export interface ReadPos {
   page: number;
   total: number;
   at: number;
+  /** How far down that page you were, 0 – 1: the point a third of the way down the screen. */
+  y?: number;
   /** Same as WatchPos.b: the save this one follows on from. */
   b?: number;
 }
@@ -520,8 +510,8 @@ const listeners = new Set<() => void>();
 export async function initState() {
   const raw = await window.lumina.store.getAll();
   const s: any = { settings: { ...defaultSettings, ...(raw.settings ?? {}) }, auth: raw.auth?.token ? raw.auth : null };
-  // Copies saved before an update source was built in kept an empty one: use the built-in source.
-  if (!String(s.settings.updateFeed ?? '').trim()) s.settings.updateFeed = defaultSettings.updateFeed;
+  // Where updates come from is built in. (Until 1.0.19 it could be changed, and mistyped.)
+  s.settings.updateFeed = defaultSettings.updateFeed;
   // 0.5.4: finishing a chapter goes straight on to the next one by default.
   if (!raw.settings?.readerAutoNextV2) s.settings = { ...s.settings, readerAutoNext: true, readerAutoNextV2: true };
   // 0.7.0: with 18+ on, adult covers show plainly (blurring stays available in Settings).
@@ -535,6 +525,7 @@ export async function initState() {
     void window.lumina.store.set('settings', s.settings);
   }
   for (const [k, v] of Object.entries(DEFAULTS)) s[k] = raw[k] ?? v;
+  takeSpot(raw.spot, s);
   // 0.8.5: settings changed before they were synced count as old changes (any newer one on another device wins).
   if (!raw.syncStamps) {
     const stamps: Record<string, number> = {};

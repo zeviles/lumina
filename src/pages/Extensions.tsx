@@ -4,7 +4,6 @@ import { clearExtLog, compareVersions, useExtLog } from '../lib/extensions';
 import { availableMap, extUpdates, refreshRepos, useRepoData, useReposLoading } from '../lib/repos';
 import { setShowAdult } from '../lib/pin';
 import { normalizeRepoInput } from '../lib/repoParse';
-import { isPbUrl } from '../lib/pbRepo';
 import { noteExtSettings, noteExtension, noteRepo, syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { navigate } from '../nav';
 import { toast } from '../lib/toast';

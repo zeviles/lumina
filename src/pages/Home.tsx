@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { cleanDescription, fetchHome, fetchLibrary, formatLabel, isManga, peekHome, titleOf, unitCount, visible, type LibraryEntry, type Media } from '../lib/anilist';
+import { fetchHome, fetchLibrary, peekHome, visible, type LibraryEntry } from '../lib/anilist';
 import { AnimeCard } from '../components/AnimeCard';
+import { ContinueCard } from '../components/ContinueCard';
 import { Row } from '../components/Row';
+import { Spotlight } from '../components/Spotlight';
 import { ErrorBox, Segmented, SkeletonHome } from '../components/ui';
-import { IPlay, IStar } from '../components/icons';
-import { navigate } from '../nav';
 import { updateSettings, useAppState, type MediaKind } from '../state';
-import { cap } from '../lib/util';
 import { getReady } from '../lib/ahead';
-import { quiet, slowLine } from '../lib/images';
 import { continueList, continueNow, findNext, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
@@ -98,7 +96,7 @@ export function Home() {
   const contRow = cont.length > 0 && (
     <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
       {cont.map((c) => (
-        <AnimeCard key={c.media.id} media={c.media} progress={c.next ? undefined : c.progress} badge={c.next ? `Next: ${c.next}` : undefined} />
+        <ContinueCard key={c.media.id} c={c} />
       ))}
     </Row>
   );
@@ -106,7 +104,7 @@ export function Home() {
   if (error) return <div className="page home">{switcher}{contRow}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
   if (!data) return <div className="page home">{switcher}{contRow}<SkeletonHome /></div>;
 
-  const heroes = data.trending.media.filter((m) => m.bannerImage && visible(m)).slice(0, 6);
+  const heroes = data.trending.media.filter(visible).slice(0, 8);
   const forYou = (recs?.media ?? []).filter(visible);
   // Hidden gems: highly rated, not hugely popular, and not a sequel (those need the earlier seasons first).
   const SEQUEL = /\b(season|part|cour)\s*\d|\b\d+(st|nd|rd|th)\s+season|\bfinal\b|\b(ii|iii|iv)\b|\s\d+$|movie|:\s/i;
@@ -115,7 +113,7 @@ export function Home() {
   return (
     <div className="page home">
       {switcher}
-      {heroes.length > 0 && <Hero items={heroes} />}
+      {heroes.length > 0 && <Spotlight key={kind} items={heroes} />}
       {contRow}
       {forYou.length > 0 && (
         <Row title="Recommended for you" subtitle={recs?.because.length ? `Because you ${kind === 'manga' ? 'read' : 'watched'} ${recs.because.join(', ')}` : undefined}>
@@ -150,59 +148,5 @@ export function Home() {
       )}
       <Row title="Top rated">{data.top.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
     </div>
-  );
-}
-
-function Hero({ items }: { items: Media[] }) {
-  const [i, setI] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setI((x) => (x + 1) % items.length), 9000);
-    return () => clearInterval(t);
-  }, [items.length]);
-  // Only the banner on screen and the next one are loaded, so the covers below don't wait for all of them.
-  // On a slow line they come after the covers too: one banner is as big as thirty of those.
-  const [reach, setReach] = useState(-1);
-  useEffect(() => {
-    let alive = true;
-    void quiet().then(() => alive && setReach((r) => Math.max(r, i)));
-    const t = setTimeout(() => void quiet().then(() => alive && !slowLine() && setReach((r) => Math.max(r, i + 1))), 4000);
-    return () => {
-      alive = false;
-      clearTimeout(t);
-    };
-  }, [i]);
-  const m = items[i];
-  return (
-    <section className="hero" style={{ ['--accent' as any]: m.coverImage.color ?? '#8b7bff' }}>
-      {items.map((it, j) => (
-        <img key={it.id} className={j === i ? 'on' : ''} src={j <= reach ? it.bannerImage! : undefined} alt="" />
-      ))}
-      <div className="hero-fade" />
-      <div className="hero-panel glass strong">
-        <div className="hero-kicker">#{i + 1} trending</div>
-        <h1>{titleOf(m)}</h1>
-        <div className="hero-meta">
-          {m.averageScore ? (
-            <span className="score-text">
-              <IStar size={13} /> {m.averageScore}%
-            </span>
-          ) : null}
-          <span>{formatLabel(m.format)}</span>
-          {unitCount(m) ? <span>{unitCount(m)} {isManga(m) ? 'chapters' : 'episodes'}</span> : null}
-          {m.season && <span>{cap(m.season)} {m.seasonYear}</span>}
-        </div>
-        <p>{cleanDescription(m.description)}</p>
-        <div className="hero-actions">
-          <button className="btn primary" onClick={() => navigate({ name: 'anime', id: m.id })}>
-            <IPlay size={16} /> {isManga(m) ? 'Read now' : 'Watch now'}
-          </button>
-          <div className="hero-dots">
-            {items.map((it, j) => (
-              <button key={it.id} className={j === i ? 'on' : ''} onClick={() => setI(j)} aria-label={`Show ${titleOf(it)}`} />
-            ))}
-          </div>
-        </div>
-      </div>
-    </section>
   );
 }

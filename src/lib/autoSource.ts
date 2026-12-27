@@ -2,7 +2,7 @@
 // to check that it really plays, and the best quality in the audio you chose wins. Sub and Dub are never mixed.
 import type { Media } from './anilist';
 import { adultOnly, callIsMetadataOnly, compareStreams, findMapping, firstStreams, fitsWithoutYear, healthOf, inspectStream, isSliced, mappingKey, rankMatches, rankStreams, searchFor, sourceDown, sourceEpisodes, sourceStreams, SURE, usableExtensions, withoutChecks } from './extensions';
-import { isDubTitle, qualityNum, splitAudio } from './audio';
+import { isDubTitle, splitAudio } from './audio';
 import { slowLine, thinLine } from './images';
 import { checkLinks } from './savedLinks';
 import { findSeasonSlice, fitToPart, holds } from './sourceFinder';

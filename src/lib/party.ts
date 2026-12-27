@@ -12,7 +12,7 @@
 //   - The host is in charge: max 10 people, can lock the room and remove people. When the host leaves or vanishes,
 //     the next person to have joined leads the party; only "End party" ends it for everyone.
 //   - Each person's AniList is updated by their own Lumina (their own account), as with normal watching.
-import Peer, { type DataConnection } from 'peerjs';
+import Peer from 'peerjs';
 import { profilePic, safeAvatar } from './profile';
 import { useSyncExternalStore } from 'react';
 import { getState, isExtOff, subscribeState, updateSettings } from '../state';

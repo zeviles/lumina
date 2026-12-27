@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { slowLine } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
+import { clearSpot, noteSpot } from '../lib/spot';
 import Hls, { FetchLoader } from 'hls.js';
 import { followPieces, PieceLoader } from '../lib/pieceLoader';
 import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
-import { forgetStreams, loadSubtitleTrack, mappingKey, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceEpisodes, sourceStreams, streamUrl, notePlayback, findMapping } from '../lib/extensions';
+import { forgetStreams, loadSubtitleTrack, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceStreams, streamUrl, notePlayback, findMapping } from '../lib/extensions';
 import { addOwnSub, delayKey, ownSubs, removeOwnSub, savedDelay, savedShift, saveDelay, saveShift } from '../lib/ownSubs';
 import { savedMedia, syncProgress } from '../lib/anilist';
 import { dropTrial, findInRepos, keepTrial, type RepoFind } from '../lib/sourceFinder';
@@ -442,8 +443,9 @@ export function Player(props: PlayerProps) {
       if (!v || !(v.duration > 0) || !Number.isFinite(v.duration) || isIncognito()) return;
       // A swapped stream is still loading at 0:00: its real spot is the one being carried over.
       const t = swapRef.current ? swapRef.current.pos : v.currentTime;
-      if (t < 5 && !syncedRef.current) return;
       const prev = getState().watch[watchKey];
+      // The first seconds are no place yet, unless you went back there.
+      if (t < 5 && !syncedRef.current && !(prev && myLast.current)) return;
       // This save follows on from what this device knew: its own last save, or the copy it started from.
       // A newer spot that arrived from another device meanwhile is not overruled (see progressMerge).
       const mine = !!prev && !!myLast.current && prev.at === myLast.current.at;
@@ -456,7 +458,7 @@ export function Player(props: PlayerProps) {
       const spot = getParty().status === 'live' ? pickWatch(prev, { ...here, b: undefined })! : here;
       myLast.current = { at: spot.at, t: spot.t };
       setState('watch', { ...getState().watch, [watchKey]: spot });
-      if (final) persistNow('watch', 'watchLocal', 'history');
+      if (final) (persistNow('watch', 'watchLocal', 'history'), clearSpot());
     },
     [watchKey],
   );
@@ -673,7 +675,6 @@ export function Player(props: PlayerProps) {
     switchingRef.current = true;
     const id = searchId.current;
     const current = () => id === searchId.current;
-    const from = props;
     beginSwap();
     savePosition();
     setError('');
@@ -1654,6 +1655,14 @@ export function Player(props: PlayerProps) {
     updateBuffered();
     // Seeked back from the end screen: put it away.
     if (finished && !v.ended && v.duration - v.currentTime > 3) setFinished(false);
+    // In between, every second: the exact spot, should Lumina be ended from outside.
+    noteSpot(() => {
+      if (v.paused || swapRef.current || !(v.duration > 0) || !Number.isFinite(v.duration) || v.currentTime < 5 || getParty().status === 'live') return null;
+      const prev = getState().watch[watchKey];
+      const base = prev && prev.at !== myLast.current?.at && prev.at > sessionBase.current ? sessionBase.current : prev?.at;
+      const pos: WatchPos = { t: v.currentTime, d: v.duration, at: Date.now(), ...(base ? { b: base } : {}), ...(prev?.c || syncedRef.current ? { c: 1 as const } : {}) };
+      return { key: 'watch', id: watchKey, pos, mediaId, title, number: epNumber };
+    });
     if (Date.now() - lastSave.current > 5000) {
       lastSave.current = Date.now();
       savePosition();

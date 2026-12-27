@@ -14,7 +14,7 @@ interface Line {
 export function SubLines({ text, lift, preview, top }: { text: string; lift?: boolean; preview?: boolean; top?: boolean }) {
   const settings = useAppState((s) => s.settings);
   const { style, anim, look } = subLayer(settings);
-  const dur = anim === 'none' ? 0 : settings.subAnimMs ?? 220;
+  const dur = anim === 'none' ? 0 : 220;
   const [lines, setLines] = useState<Line[]>(() => (text ? [{ id: 0, text, out: false }] : []));
   const next = useRef(1);
 

@@ -47,7 +47,6 @@ export function installWebMock() {
     coverApi: async (url: string) => (await fetch(url.replace('https://api.mangadex.org', '/mdx'))).json(),
     dlBase: '/dl/',
     canOpenFolder: false,
-    windowEffect: 'none',
     store: { getAll: async () => store, set: async (k: string, v: unknown) => ((store[k] = v), save()) },
     anilistRedirect: 'http://127.0.0.1:47561/callback',
     anilistLogin: async () => {

@@ -6,7 +6,7 @@ import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
 import { IStar } from './icons';
-import { Cover, SourceImg } from './Cover';
+import { Banner, Cover, SourceImg } from './Cover';
 import { useTrailers } from '../lib/trailers';
 import type { ExtSearchItem } from '../types';
 
@@ -77,7 +77,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const pressEnd = () => clearTimeout(pressTimer.current);
 
   const total = unitCount(media);
-  const unit = isManga(media) ? 'ch' : 'eps';
+  const unit = isManga(media) ? 'ch' : total === 1 ? 'ep' : 'eps';
   const accent = media.coverImage.color ?? '#8b7bff';
 
   return (
@@ -179,8 +179,7 @@ function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRe
       onClick={(e) => e.stopPropagation()}
     >
       <div className="hp-media">
-        <SourceImg src={media.coverImage.large ?? media.coverImage.extraLarge} wide={W} />
-        {media.bannerImage && <img className="hp-banner" src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
+        <Banner src={media.bannerImage} cover={media.coverImage.large ?? media.coverImage.extraLarge} />
         {trailersOn && yt && (
           <iframe
             key={yt}
@@ -205,7 +204,7 @@ function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRe
             </span>
           ) : null}
           <span>{formatLabel(media.format)}</span>
-          {unitCount(media) ? <span>{unitCount(media)} {isManga(media) ? 'chapters' : 'eps'}</span> : null}
+          {unitCount(media) ? <span>{unitCount(media)} {isManga(media) ? 'ch' : 'ep'}{!isManga(media) && unitCount(media) !== 1 ? 's' : ''}</span> : null}
           {media.season && <span>{cap(media.season)} {media.seasonYear}</span>}
           {media.isAdult && <span className="chip adult inline">18+</span>}
         </div>

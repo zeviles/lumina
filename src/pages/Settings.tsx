@@ -4,25 +4,24 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { cx } from '../lib/util';
 import { ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, hueOf, THEMES, themeById, themePreview } from '../lib/themes';
 import { artPalette, BG_FILE_TYPES, clearOwnMedia, hexHsl, hslHex, ownMedia, setOwnMedia, useArt, type Palette } from '../lib/backdrop';
-import { UI_FONTS } from '../lib/uiFonts';
+import { checkUp, type Check } from '../lib/checkup';
 import { clearAniCache, flushPendingSync, loginAniList } from '../lib/anilist';
 import { backupIsEncrypted, createBackup, restoreBackup } from '../lib/library';
 import { clearDiagnostics, diagnosticsCount, diagnosticsReport } from '../lib/diagnostics';
 import { requirePin, setPin, setShowAdult } from '../lib/pin';
 import { toast } from '../lib/toast';
-import { APP_VERSION, checkForAppUpdate, githubRepo, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
+import { APP_VERSION, checkForAppUpdate, reopenUpdate, useAppUpdate } from '../lib/appUpdate';
 import { getState, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
-import { AudioToggle, LangToggle, Modal, Segmented, Toggle } from '../components/ui';
+import { AudioToggle, LangToggle, Modal, Segmented, Spinner, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
 import { DeviceSync } from '../components/DeviceSync';
 import { ProfileSection } from '../components/ProfilePicker';
 import { SubLines } from '../player/SubLines';
 import { SUB_ANIMS, SUB_COLORS, SUB_FONTS, SUB_LOOKS, type SubAnim, type SubFont, type SubLook } from '../lib/subStyle';
-import { IBook, IChevronR, IDownload, IExternal, IPlay, IRefresh, ISearch, IShield, ISliders, IUsers, IX } from '../components/icons';
+import { IBook, ICheck, IChevronR, IDownload, IExternal, IPlay, IRefresh, ISearch, IShield, ISliders, IUsers, IWarn, IX } from '../components/icons';
 import { navigate, type SettingsTab } from '../nav';
 
 const TAG_SUGGESTIONS = ['Ecchi', 'Gore', 'Nudity', 'Horror', 'Boys\' Love', 'Yuri', 'Body Horror', 'Suicide'];
-const isDesktop = () => ['win32', 'darwin', 'linux'].includes(window.lumina.platform);
 
 const TABS: { id: SettingsTab; label: string; note: string; icon: typeof IBook }[] = [
   { id: 'account', label: 'Account', note: 'Your profile, AniList and your other devices', icon: IUsers },
@@ -31,7 +30,7 @@ const TABS: { id: SettingsTab; label: string; note: string; icon: typeof IBook }
   { id: 'read', label: 'Reading', note: 'Pages, controls and going back', icon: IBook },
   { id: 'content', label: 'Content', note: 'What is shown, and what stays hidden', icon: IShield },
   { id: 'storage', label: 'Storage', note: 'Covers, downloads and backups', icon: IDownload },
-  { id: 'about', label: 'Updates & help', note: 'New versions and problem reports', icon: IRefresh },
+  { id: 'about', label: 'Updates & help', note: 'Fix problems, new versions and reports', icon: IRefresh },
 ];
 /** The category you were in last, while Lumina is open. */
 let lastTab: SettingsTab = 'account';
@@ -153,6 +152,7 @@ export function Settings({ tab: wanted }: { tab?: SettingsTab }) {
             )}
             {show('about') && (
               <>
+                <CheckUp />
                 <AppUpdates />
                 <ReportProblem />
               </>
@@ -808,28 +808,6 @@ function Appearance() {
         <Toggle checked={s.oled} onChange={(v) => updateSettings({ oled: v })} />
       </SettingRow>
       <More>
-      {!s.oled && (
-        <>
-          <SettingRow title="Surface opacity" desc="How solid cards and menus are over the background.">
-            <div className="range-wrap">
-              <input type="range" min={0.2} max={0.95} step={0.05} value={s.glassOpacity} onChange={(e) => updateSettings({ glassOpacity: Number(e.target.value) })} />
-              <span>{Math.round(s.glassOpacity * 100)}%</span>
-            </div>
-          </SettingRow>
-          <SettingRow title="Card border glow" desc="A soft light in your accent colour around cards.">
-            <div className="range-wrap">
-              <input type="range" min={0} max={1} step={0.05} value={s.cardGlow ?? 0} onChange={(e) => updateSettings({ cardGlow: Number(e.target.value) })} />
-              <span>{Math.round((s.cardGlow ?? 0) * 100)}%</span>
-            </div>
-          </SettingRow>
-          <SettingRow title="Blur intensity">
-            <div className="range-wrap">
-              <input type="range" min={0} max={40} step={1} value={s.blurRadius} onChange={(e) => updateSettings({ blurRadius: Number(e.target.value) })} />
-              <span>{s.blurRadius}px</span>
-            </div>
-          </SettingRow>
-        </>
-      )}
       <SettingRow title="Accent color" desc={s.theme === ADAPTIVE ? 'The Adaptive theme picks this from the artwork. Choosing a colour here switches to your own theme colours.' : undefined}>
         <div className="range-wrap hue">
           <input
@@ -847,46 +825,46 @@ function Appearance() {
           <button className="btn sm glass" onClick={() => updateSettings({ accentHue: 277, accentSat: 70 })}>Reset</button>
         </div>
       </SettingRow>
-      <SettingRow title="Accent intensity">
-        <div className="range-wrap">
-          <input type="range" min={0} max={100} step={1} value={s.accentSat} onChange={(e) => updateSettings({ accentSat: Number(e.target.value) })} />
-          <span>{s.accentSat}%</span>
-        </div>
-      </SettingRow>
-      {isDesktop() && (
-        <SettingRow
-          title="Window transparency"
-          desc={
-            window.lumina.platform === 'win32'
-              ? 'Acrylic or Mica blurs your desktop behind the window (Windows 11). Restart Lumina to apply.'
-              : window.lumina.platform === 'darwin'
-                ? 'Lets the desktop show through with macOS vibrancy. Restart Lumina to apply.'
-                : 'Needs a compositing window manager. Restart Lumina to apply.'
-          }
-        >
-          <Segmented<'none' | 'acrylic' | 'mica'>
-            size="sm"
-            value={s.windowEffect}
-            onChange={(v) => {
-              updateSettings({ windowEffect: v });
-              if (v !== window.lumina.windowEffect) toast('Restart Lumina to apply');
-            }}
-            options={
-              window.lumina.platform === 'win32'
-                ? [
-                    { value: 'none', label: 'Off' },
-                    { value: 'acrylic', label: 'Acrylic' },
-                    { value: 'mica', label: 'Mica' },
-                  ]
-                : [
-                    { value: 'none', label: 'Off' },
-                    { value: 'acrylic', label: 'On' },
-                  ]
-            }
-          />
-        </SettingRow>
-      )}
       </More>
+    </section>
+  );
+}
+
+const CHECK_ICON = { busy: <Spinner size={16} />, ok: <ICheck size={16} />, fixed: <IRefresh size={16} />, warn: <IWarn size={16} />, bad: <IX size={16} /> };
+
+/** Finds out what's wrong, and puts right what it can. */
+function CheckUp() {
+  const [list, setList] = useState<Check[]>([]);
+  const [busy, setBusy] = useState(false);
+  const start = async () => {
+    setBusy(true);
+    setList([]);
+    await checkUp(setList).catch(() => {});
+    setBusy(false);
+  };
+  const wrong = list.filter((c) => c.state === 'warn' || c.state === 'bad').length;
+  return (
+    <section className="glass card-section">
+      <h2>Fix problems</h2>
+      <SettingRow title="Check Lumina" desc="Looks at saving, AniList, your sources, sync and downloads, and repairs what it can.">
+        <button className="btn primary" disabled={busy} onClick={start}>
+          {busy ? 'Checking…' : list.length ? 'Check again' : 'Check now'}
+        </button>
+      </SettingRow>
+      {list.length > 0 && (
+        <div className="checks" aria-live="polite">
+          {list.map((c) => (
+            <div key={c.id} className={cx('check', c.state)}>
+              <span className="check-icon">{CHECK_ICON[c.state]}</span>
+              <div>
+                <b>{c.name}</b>
+                <div className="muted small">{c.note}</div>
+              </div>
+            </div>
+          ))}
+          {!busy && <p className="muted small">{wrong ? 'Still stuck? Save a report below and send it along with what happened.' : 'Everything works.'}</p>}
+        </div>
+      )}
     </section>
   );
 }
@@ -895,7 +873,6 @@ function AppUpdates() {
   const s = useAppState((st) => st.settings);
   const skipped = useAppState((st) => st.skippedAppVersion);
   const upd = useAppUpdate();
-  const [feed, setFeed] = useState(s.updateFeed);
   const [checking, setChecking] = useState(false);
   const check = async () => {
     setChecking(true);
@@ -907,12 +884,6 @@ function AppUpdates() {
     } finally {
       setChecking(false);
     }
-  };
-  const saveFeed = () => {
-    const v = feed.trim();
-    updateSettings({ updateFeed: githubRepo(v) ?? v });
-    setFeed(githubRepo(v) ?? v);
-    toast(v ? 'Update source saved' : 'Update source cleared');
   };
   const busy = upd.phase === 'downloading' || upd.phase === 'installing';
   return (
@@ -947,20 +918,6 @@ function AppUpdates() {
           <button className="btn glass" onClick={() => setState('skippedAppVersion', '')}>Remind me again</button>
         </SettingRow>
       )}
-      <More>
-      <SettingRow title="Update source" desc="A GitHub repository (owner/repo) whose releases hold the installers, or a link to a latest.json file.">
-        <form
-          className="inline-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            saveFeed();
-          }}
-        >
-          <input className="input glass update-feed" placeholder="owner/lumina" value={feed} onChange={(e) => setFeed(e.target.value)} />
-          <button className="btn glass" disabled={feed.trim() === s.updateFeed}>Save</button>
-        </form>
-      </SettingRow>
-      </More>
     </section>
   );
 }
@@ -1153,14 +1110,6 @@ function SubtitleSettings() {
           ))}
         </select>
       </SettingRow>
-      {(s.subAnim ?? 'fade') !== 'none' && (
-        <SettingRow title="Animation speed">
-          <div className="range-wrap">
-            <input type="range" min={80} max={600} step={20} value={s.subAnimMs ?? 220} onChange={(e) => updateSettings({ subAnimMs: Number(e.target.value) })} />
-            <span>{((s.subAnimMs ?? 220) / 1000).toFixed(2)}s</span>
-          </div>
-        </SettingRow>
-      )}
       <SettingRow title="Font">
         <select className="input glass" value={s.subFont ?? 'app'} onChange={(e) => updateSettings({ subFont: e.target.value as SubFont })}>
           {SUB_FONTS.map((f) => (
@@ -1168,29 +1117,9 @@ function SubtitleSettings() {
           ))}
         </select>
       </SettingRow>
-      <SettingRow title="Weight">
-        <Segmented
-          size="sm"
-          value={String(s.subWeight ?? 600)}
-          options={[
-            { value: '400', label: 'Regular' },
-            { value: '600', label: 'Bold' },
-            { value: '800', label: 'Heavy' },
-          ]}
-          onChange={(v) => updateSettings({ subWeight: Number(v) })}
-        />
-      </SettingRow>
       <SettingRow title="Style">
         <Segmented size="sm" value={s.subLook ?? 'box'} options={SUB_LOOKS} onChange={(v) => updateSettings({ subLook: v as SubLook })} />
       </SettingRow>
-      {(s.subLook ?? 'box') === 'box' && (
-        <SettingRow title="Box darkness">
-          <div className="range-wrap">
-            <input type="range" min={0} max={0.9} step={0.05} value={s.subBg ?? 0.42} onChange={(e) => updateSettings({ subBg: Number(e.target.value) })} />
-            <span>{Math.round((s.subBg ?? 0.42) * 100)}%</span>
-          </div>
-        </SettingRow>
-      )}
       <SettingRow title="Colour">
         <div className="sub-swatches">
           {SUB_COLORS.map((c) => (
@@ -1201,7 +1130,7 @@ function SubtitleSettings() {
       <SettingRow title="Reset subtitle style">
         <button
           className="btn sm glass"
-          onClick={() => updateSettings({ subScale: 1, subAnim: 'fade', subAnimMs: 220, subFont: 'app', subWeight: 600, subLook: 'box', subBg: 0.42, subColor: '#ffffff' })}
+          onClick={() => updateSettings({ subScale: 1, subAnim: 'fade', subFont: 'app', subLook: 'box', subColor: '#ffffff' })}
         >
           Reset
         </button>
@@ -1280,15 +1209,6 @@ function ThemePicker() {
         <div className="range-wrap">
           <input type="range" min={0.85} max={1.2} step={0.05} value={s.uiScale ?? 1} onChange={(e) => updateSettings({ uiScale: Number(e.target.value) })} />
           <span>{Math.round((s.uiScale ?? 1) * 100)}%</span>
-        </div>
-      </SettingRow>
-      <SettingRow title="Interface font">
-        <div className="chip-row">
-          {UI_FONTS.map((f) => (
-            <button key={f.id} className={cx('btn sm glass', (s.uiFont ?? 'system') === f.id && 'on')} style={{ fontFamily: f.css }} onClick={() => updateSettings({ uiFont: f.id })}>
-              {f.name}
-            </button>
-          ))}
         </div>
       </SettingRow>
     </>

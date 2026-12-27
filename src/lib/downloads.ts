@@ -5,7 +5,7 @@
 import { dropOwnSubs } from './ownSubs';
 import { useSyncExternalStore } from 'react';
 import type { Audio, DownloadRequest, DownloadTask, ExtChapter, ExtEpisode, ExtStream } from '../types';
-import { findMapping, forgetPages, forgetStreams, sortStreams, sourceChapters, sourceEpisodes, sourcePages, sourceStreams } from './extensions';
+import { findMapping, forgetPages, forgetStreams, sortStreams, sourceEpisodes, sourcePages, sourceStreams } from './extensions';
 import { qualityNum, splitAudio } from './audio';
 import { getState, setState } from '../state';
 import { toast } from './toast';
@@ -14,7 +14,6 @@ import { findBestSource, isManualSource, tryOn, type FoundSource } from './autoS
 import { chapterElsewhere } from './coverage';
 import { unmix } from './mix';
 import { dropTrial, findInRepos, keepTrial } from './sourceFinder';
-import { usableExtensions } from './extensions';
 
 let tasks: DownloadTask[] = [];
 let started = false;

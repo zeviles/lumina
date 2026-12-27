@@ -9,9 +9,16 @@ import { getState } from '../state';
 const LINE = 'lumina.coverMs.v1';
 let coverMs = Number(localStorage.getItem(LINE)) || 0;
 let lineSaved = 0;
-function noteLoad(ms: number, small: boolean) {
+/** Timed since Lumina started, and when last: enough of them say more than the browser does. */
+let timed = 0;
+let timedAt = 0;
+function noteLoad(ms: number, small: boolean, together: number) {
   if (ms < 60) return; // from the store or memory: says nothing about the line
   if (small) ms *= 2.5; // a small one is a quarter of the size
+  // Thirty at once share the line: each takes longer, and that doesn't make it a slow one.
+  if (together > 6) ms /= Math.min(4, together / 6);
+  timed++;
+  timedAt = Date.now();
   coverMs = coverMs ? coverMs * 0.85 + ms * 0.15 : ms;
   if (Date.now() - lineSaved < 5000) return;
   lineSaved = Date.now();
@@ -24,7 +31,10 @@ function noteLoad(ms: number, small: boolean) {
 /** A connection on which a big cover would take noticeable time (mobile data saving included). */
 export function slowLine(): boolean {
   const c = (navigator as { connection?: { effectiveType?: string; downlink?: number; saveData?: boolean } }).connection;
-  return coverMs > 900 || (!!c && (!!c.saveData || (!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2)));
+  if (c?.saveData) return true;
+  // The browser's guess stays bad for minutes after one slow answer: covers that just came quickly know better.
+  if (timed >= 5 && Date.now() - timedAt < 60_000) return coverMs > 900;
+  return coverMs > 900 || (!!c && ((!!c.effectiveType && c.effectiveType !== '4g') || (!!c.downlink && c.downlink < 1.2)));
 }
 
 /** Not on mobile data or data saving: things you'll probably open next may be fetched ahead. */
@@ -120,10 +130,15 @@ export function whenNear(el: Element, go: () => void): () => void {
     io.observe(el);
   };
   calls.set(el, () => (stop(), go()));
-  if (slowLine() || unknownLine()) {
-    watch('0px');
-    void quiet(true).then(() => watch('300px'));
-  } else watch('900px');
+  // Then further and further ahead whenever nothing on screen waits, so scrolling down meets covers that are there.
+  const ahead = slowLine() || unknownLine() ? ['0px', '400px', '1000px', '1800px'] : ['900px', '1800px'];
+  void (async () => {
+    for (const [i, m] of ahead.entries()) {
+      if (i) await quiet(true);
+      if (over || (i > 1 && !roomy())) return;
+      watch(m);
+    }
+  })();
   return stop;
 }
 
@@ -148,9 +163,12 @@ function pump() {
 }
 /** Times a first picture and holds the sharper ones back until it's there. Call the result when it loaded or failed. */
 export function firstLoad(url: string): (ok: boolean) => void {
+  // A banner is as big as ten covers: it says nothing about them, and they don't wait for it.
+  if (/\/banner\//.test(url)) return (ok) => void (ok && shown.add(url));
   const me = {};
   const t0 = performance.now();
   first.add(me);
+  const together = first.size;
   // One that never answers doesn't hold up the rest.
   const giveUp = setTimeout(() => (first.delete(me), pump()), 8000);
   let over = false;
@@ -161,7 +179,7 @@ export function firstLoad(url: string): (ok: boolean) => void {
     first.delete(me);
     if (ok) {
       shown.add(url);
-      noteLoad(performance.now() - t0, /\/cover\/small\//.test(url));
+      noteLoad(performance.now() - t0, /\/cover\/small\//.test(url), together);
     }
     pump();
   };

@@ -40,11 +40,9 @@ export function subLayer(s: Settings): { style: CSSProperties; anim: SubAnim; lo
     look: s.subLook ?? 'box',
     style: {
       ['--sub-scale' as any]: s.subScale,
-      ['--sub-dur' as any]: `${s.subAnimMs ?? 220}ms`,
+      ['--sub-dur' as any]: '220ms',
       ['--sub-font' as any]: font.family,
-      ['--sub-weight' as any]: s.subWeight ?? 600,
       ['--sub-color' as any]: s.subColor ?? '#ffffff',
-      ['--sub-bg' as any]: `rgba(0,0,0,${s.subBg ?? 0.42})`,
     },
   };
 }

@@ -58,11 +58,28 @@ const listeners = new Set<() => void>();
 const emit = () => listeners.forEach((l) => l());
 const subscribe = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
 
+/** Set by carryOn: the title's list starts it as soon as it's there. */
+let carry: { mediaId: number; number?: number; at: number } | null = null;
+/** Opens a title and goes straight on where you stopped (or at that episode or chapter). */
+export function carryOn(mediaId: number, number?: number, route: Route = { name: 'anime', id: mediaId }) {
+  navigate(route);
+  carry = { mediaId, number, at: Date.now() };
+}
+/** For the list of a title: what to start. Not when finding it took so long that you're looking at something else by now. */
+export function takeCarry(mediaId: number): { number?: number } | null {
+  if (!carry || carry.mediaId !== mediaId) return null;
+  const c = carry;
+  carry = null;
+  return Date.now() - c.at < 25_000 ? c : null;
+}
+
 export function navigate(r: Route, replace = false) {
+  carry = null;
   stack = replace ? [...stack.slice(0, -1), r] : [...stack, r].slice(-50);
   emit();
 }
 export function goBack() {
+  carry = null;
   if (stack.length > 1) {
     stack = stack.slice(0, -1);
     emit();

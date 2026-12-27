@@ -1,6 +1,6 @@
 import { Coverage } from '../components/Coverage';
 import { fitsLang, langName } from '../lib/lang';
-import { SourceImg } from '../components/Cover';
+import { Banner, SourceImg } from '../components/Cover';
 import { SourcePicker } from '../components/SourcePicker';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -23,7 +23,7 @@ import {
   type ListStatus,
   type MediaDetail,
 } from '../lib/anilist';
-import { NEEDS_CHECK, adultOnly, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, searchSource, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
+import { NEEDS_CHECK, adultOnly, callIsMetadataOnly, clearSourceDown, findMapping, mappingKey, healthOf, langRank, rankMatches, searchFor, searchQueries, sourceChapters, sourceEpisodes, usableExtensions } from '../lib/extensions';
 import { addToLibrary, alKey, createCategory, deleteCategory, removeFromLibrary, setEntryCategories, setLocalList } from '../lib/library';
 import { toast } from '../lib/toast';
 import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fitLink, keepTrial, rightEntry, type RepoFind } from '../lib/sourceFinder';
@@ -117,7 +117,8 @@ export function AnimePage({ id }: { id: number }) {
     return (
       <ErrorBox
         error="This title is hidden by your content filters (18+ or blocked tags). Change them in Settings to view it."
-        onRetry={() => navigate({ name: 'settings', tab: 'account' })}
+        retry="Open settings"
+        onRetry={() => navigate({ name: 'settings', tab: 'content' })}
       />
     );
 
@@ -140,14 +141,13 @@ export function AnimePage({ id }: { id: number }) {
   return (
     <div className="page anime" style={{ ['--accent' as any]: media.coverImage.color ?? undefined }}>
       <div className="anime-banner">
-        <SourceImg className="blur" src={media.coverImage.large ?? media.coverImage.extraLarge} none={null} />
-        {media.bannerImage && <img className="banner-img" key={media.bannerImage} src={media.bannerImage} alt="" onLoad={(e) => e.currentTarget.classList.add('on')} />}
-        <div className="hero-fade" />
+        <Banner src={media.bannerImage} cover={media.coverImage.large ?? media.coverImage.extraLarge} />
       </div>
 
       <div className="anime-head glass strong">
         <Cover className="anime-cover" media={media} wide={230} />
         <div className="anime-info">
+          <div className="anime-top">
           <h1>{titleOf(media)}</h1>
           {media.title.native && <div className="muted">{media.title.native}</div>}
           <div className="hero-meta">
@@ -157,8 +157,8 @@ export function AnimePage({ id }: { id: number }) {
               </span>
             ) : null}
             <span>{formatLabel(media.format)}</span>
-            {total ? <span>{total} {manga ? 'chapters' : 'episodes'}</span> : null}
-            {manga && media.volumes ? <span>{media.volumes} volumes</span> : null}
+            {total ? <span>{total} {manga ? 'chapter' : 'episode'}{total === 1 ? '' : 's'}</span> : null}
+            {manga && media.volumes ? <span>{media.volumes} volume{media.volumes === 1 ? '' : 's'}</span> : null}
             {media.duration ? <span>{media.duration} min</span> : null}
             {media.season && <span>{cap(media.season)} {media.seasonYear}</span>}
             <span>{cap(media.status)}</span>
@@ -171,6 +171,7 @@ export function AnimePage({ id }: { id: number }) {
               Episode {media.nextAiringEpisode.episode} airs in {timeUntil(media.nextAiringEpisode.airingAt)}
             </div>
           )}
+          </div>
           <div className="genres">
             {media.genres.map((g) => (
               <button key={g} className="pill" onClick={() => navigate({ name: 'search', genre: g })}>

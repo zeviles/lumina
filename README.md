@@ -18,7 +18,7 @@ Your progress syncs between devices through your AniList account.
 - **Watch parties** for up to 10 people, in sync. Lost connections are picked up again, and when the leader leaves the next person leads.
 - **Trailers** for anime and manga, found automatically when AniList has none.
 - **Auto-sort.** Puts titles into the categories you made, going by their names (Manhwa, Isekai, Movies, 2024…).
-- **Appearance.** Animated backgrounds, frosted glass, your own picture or looping video, colors taken from the show you're on, card glow, pure black (OLED) mode, glass opacity, blur strength, accent color, and window transparency on Windows/macOS.
+- **Appearance.** Animated backgrounds, frosted glass, your own picture or looping video, colors taken from the show you're on, pure black (OLED) mode and accent color.
 - **Update prompts.** When a new version is published, Lumina asks whether to update now, later, or skip that version. Updates are checksum-verified before they install.
 - **Encrypted backups** of your library, history, categories, repositories and settings.
 - **Keyboard shortcuts:** Ctrl+K search, Alt+1…9 sections, Alt+← back, Ctrl+B collapse the sidebar. In the player: Space, ←/→, [ / ] speed, , / . frame step, Z / X subtitle delay, A aspect, N next.

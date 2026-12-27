@@ -28,16 +28,25 @@ final class Pictures {
     /** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
     private static final long STALL_MS = 4000;
     private static final int RESTARTS = 2;
+    /**
+     * How long an answer usually takes right now. On a line where everything takes seconds those limits stretch along:
+     * asking for every picture twice there only makes all of them later.
+     */
+    private static volatile double usual = 0;
+    private static void noteAnswer(long ms) { usual = usual > 0 ? usual * 0.6 + ms * 0.4 : ms; }
+    private static long patient(long ms, double times, long max) { return Math.min(max, Math.max(ms, (long) (usual * times))); }
     private static final int ITEM_MAX = 16 * 1024 * 1024;
     /** Covers bigger than this are kept as a smaller copy. */
     private static final int SHRINK_FROM = 90 * 1024;
     private static final int COVER_WIDE = 480;
+    /** A banner keeps enough to fill a tablet. */
+    private static final int BANNER_WIDE = 1600;
 
     /** HTTP/2 where the site has it: many covers over one connection. */
     private static final OkHttpClient client = new OkHttpClient.Builder()
         .dns(app.lumina.apkhost.FallbackDns.INSTANCE)
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(40, TimeUnit.SECONDS)
         .build();
 
     /** For the second request: connections of its own, the first one's may be the dead part. */
@@ -57,6 +66,12 @@ final class Pictures {
     Pictures(File cacheDir) {
         covers = new Shelf(new File(cacheDir, "covers"), 150L * 1024 * 1024);
         pages = new Shelf(new File(cacheDir, "pages"), 120L * 1024 * 1024);
+        // The way to AniList's covers is open before the first one is asked for.
+        net.execute(() -> {
+            try (Response r = client.newCall(new Request.Builder().url("https://s4.anilist.co/").head().build()).execute()) {
+                r.code();
+            } catch (Exception ignored) { /* the first cover does it */ }
+        });
     }
 
     void coverSpace(long mb) {
@@ -178,7 +193,9 @@ final class Pictures {
             }
             net.execute(() -> {
                 try {
+                    long t0 = System.nanoTime();
                     Response r = c.execute();
+                    noteAnswer((System.nanoTime() - t0) / 1_000_000);
                     if (c.isCanceled()) r.close();
                     to.add(new Answer(c, r, null));
                 } catch (IOException e) {
@@ -194,7 +211,7 @@ final class Pictures {
             int open = 1;
             start(client, q, answers);
             try {
-                Answer a = answers.poll(HURRY_MS, TimeUnit.MILLISECONDS);
+                Answer a = answers.poll(patient(HURRY_MS, 2.5, 5000), TimeUnit.MILLISECONDS);
                 if (a == null) {
                     open++;
                     start(other, q, answers);
@@ -301,7 +318,7 @@ final class Pictures {
         /** Reads one answer to its end, past what an earlier one brought already. false: it stalled or broke off. */
         private boolean read(Response r) {
             try (InputStream in = r.body().byteStream()) {
-                r.body().source().timeout().timeout(STALL_MS, TimeUnit.MILLISECONDS);
+                r.body().source().timeout().timeout(patient(STALL_MS, 3, 12_000), TimeUnit.MILLISECONDS);
                 byte[] part = new byte[16 * 1024];
                 int n, skip = len;
                 while ((n = in.read(part)) != -1) {
@@ -382,12 +399,13 @@ final class Pictures {
             o.inJustDecodeBounds = true;
             BitmapFactory.decodeByteArray(body, 0, body.length, o);
             if (o.outWidth <= 0) return body;
-            o.inSampleSize = Math.max(1, Integer.highestOneBit(o.outWidth / COVER_WIDE));
+            final int wide = o.outWidth > o.outHeight * 2.2 ? BANNER_WIDE : COVER_WIDE;
+            o.inSampleSize = Math.max(1, Integer.highestOneBit(o.outWidth / wide));
             o.inJustDecodeBounds = false;
             Bitmap b = BitmapFactory.decodeByteArray(body, 0, body.length, o);
             if (b == null) return body;
-            if (b.getWidth() > COVER_WIDE) {
-                Bitmap s = Bitmap.createScaledBitmap(b, COVER_WIDE, Math.max(1, Math.round(b.getHeight() * (COVER_WIDE / (float) b.getWidth()))), true);
+            if (b.getWidth() > wide) {
+                Bitmap s = Bitmap.createScaledBitmap(b, wide, Math.max(1, Math.round(b.getHeight() * (wide / (float) b.getWidth()))), true);
                 if (s != b) b.recycle();
                 b = s;
             }
