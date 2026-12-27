@@ -1,3 +1,4 @@
+import { shelveHistory } from './lib/shelf';
 import { useSyncExternalStore } from 'react';
 import { takeSpot } from './lib/spot';
 import type { Audio, ExtMeta } from './types';
@@ -677,9 +678,9 @@ export function sourceMediaId(extId: string, itemId: string): number {
 export const isIncognito = () => !!state.settings.incognito;
 
 export function addHistory(item: Omit<HistoryItem, 'key' | 'at'>) {
-  if (isIncognito()) return;
   // Private sources never show up in History.
   if (item.extId && (state.settings.historyHiddenExts ?? []).includes(item.extId)) return;
+  if (isIncognito()) return shelveHistory(item);
   const key = `${item.mediaId}:${item.kind}`;
   const next = [{ ...item, key, at: Date.now() }, ...state.history.filter((h) => h.key !== key)].slice(0, 300);
   setState('history', next);

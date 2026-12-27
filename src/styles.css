@@ -2275,3 +2275,28 @@ html.bg-frost:not(.oled) .glass { background:
 .check > div { min-width: 0; padding-top: 4px; overflow-wrap: anywhere; }
 /* A cover on its way: its own main colour is there at once. */
 .card-img:has(> img[data-wait]), .cont-art, .spot-poster { background: linear-gradient(160deg, color-mix(in srgb, var(--accent, #3a3350) 42%, #15131f), #15131f); }
+
+/* ── Incognito: impossible to miss, on every page, in the player and in the reader ── */
+.incog-bar { display: flex; align-items: center; gap: 12px; flex: none; margin: 0 6px 10px 2px; padding: 8px 8px 8px 16px; border-radius: 16px; background: linear-gradient(90deg, rgba(255,190,92,0.2), rgba(255,190,92,0.09)); border: 1px solid rgba(255,200,110,0.42); color: #ffe7c2; font-size: 14px; line-height: 1.35; animation: fade 0.25s; }
+.incog-bar svg, .incog-pill svg { flex: none; }
+.incog-bar span { flex: 1; min-width: 0; }
+.incog-bar .btn, .incog-pill { background: #ffc872; color: #2a1a00; }
+.incog-bar .btn { flex: none; min-height: 34px; }
+.incog-bar .btn:hover, .incog-pill:hover { filter: brightness(1.07); }
+.incog-pill { display: inline-flex; align-items: center; gap: 6px; flex: none; min-height: 34px; padding: 0 12px; border-radius: 99px; font-size: 13px; font-weight: 700; white-space: nowrap; }
+.modal-backdrop.incog-back { z-index: 420; }
+.incog-ask { width: min(420px, 92vw); padding: 24px 22px 18px; align-items: stretch; gap: 10px; text-align: center; overflow-y: auto; }
+.incog-ask > svg { align-self: center; color: #ffc872; }
+.incog-ask h3 { font-size: 20px; margin: 0 0 2px; }
+.incog-ask ul { list-style: none; margin: 0; padding: 4px 14px; border-radius: 14px; background: rgba(255,255,255,0.05); text-align: left; }
+.incog-ask li { display: flex; justify-content: space-between; gap: 14px; padding: 8px 0; font-size: 14px; }
+.incog-ask li + li { border-top: 1px solid rgba(255,255,255,0.07); }
+.incog-ask li b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.incog-ask li span { flex: none; color: var(--muted); }
+.incog-ask p { margin: 0 0 4px; }
+.incog-ask .btn { justify-content: center; min-height: 44px; flex: none; }
+@media (max-width: 600px) {
+  .incog-bar { margin: 0 0 10px; padding-left: 12px; gap: 10px; font-size: 13px; }
+  .incog-pill { width: 38px; min-height: 38px; padding: 0; justify-content: center; }
+  .incog-pill span { display: none; }
+}

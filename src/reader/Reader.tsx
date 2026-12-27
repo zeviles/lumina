@@ -14,6 +14,8 @@ import { addHistory, getState, isIncognito, persistNow, READER_BACK_BUTTON, READ
 import { askDevices } from '../lib/devices';
 import { roomy } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
+import { shelveDone, shelveSpot } from '../lib/shelf';
+import { IncognitoPill } from '../components/Incognito';
 import { clearSpot, noteSpot } from '../lib/spot';
 import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
@@ -445,7 +447,17 @@ export function Reader(props: ReaderProps) {
 
   // Save position + mark read at the end
   useEffect(() => {
-    if (!pages || isIncognito()) return;
+    if (!pages) return;
+    if (isIncognito()) {
+      // Kept in memory only, for when you turn Incognito off and want it saved after all.
+      saveY.current = () => isIncognito() && shelveSpot('readPos', posKey, { page, total: pages.length, at: Date.now(), ...(pageY.current ? { y: pageY.current } : {}) }, getState().readPos[posKey]);
+      saveY.current();
+      if (readEnough && !markedRead.current) {
+        markedRead.current = true;
+        shelveDone(mediaId, number, total, true);
+      }
+      return;
+    }
     const prev = getState().readPos[posKey];
     if (prev && prev.page === page && prev.total === pages.length && readMine.current === prev.at) {
       // Same page as this reader's last save: nothing new.
@@ -1326,6 +1338,7 @@ export function Reader(props: ReaderProps) {
           )}
         </div>
         <div className="spacer" />
+        <IncognitoPill />
         <button className="icon-btn" onClick={toggleFs} title="Fullscreen (F)">
           <IFull size={20} />
         </button>

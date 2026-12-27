@@ -76,6 +76,7 @@ import { startSeriesQueue } from './lib/seriesDownload';
 import { startCloudSync } from './lib/cloudSync';
 import { startDevices } from './lib/devices';
 import { tellIncognitoEnded, toggleIncognito } from './lib/incognito';
+import { IncognitoAsk, IncognitoBar } from './components/Incognito';
 import { offerLost } from './lib/lost';
 import { Safe } from './components/Safe';
 import {
@@ -492,7 +493,7 @@ export function App() {
                   <IUsers size={19} /> <span>Watch party</span>
                   {party.status === 'live' && <em>{party.members.length}</em>}
                 </button>
-                <button onClick={toggleIncognito}>
+                <button onClick={() => (setMoreOpen(false), toggleIncognito())}>
                   <IIncognito size={19} /> <span>Incognito</span>
                   <i className={incognito ? 'sw on' : 'sw'} />
                 </button>
@@ -505,6 +506,7 @@ export function App() {
             </div>,
           )}
         </header>
+        <IncognitoBar />
         <main className="content" ref={contentRef}>
           <Safe name={`Page ${route.name}`} at={route}>
             <Suspense fallback={<div className="center-pad"><Spinner /></div>}>{page}</Suspense>
@@ -512,6 +514,7 @@ export function App() {
         </main>
       </div>
 
+      <IncognitoAsk />
       <Suspense fallback={null}>
         {player && (
           <Safe name="Player" key={`p${playerKey}`} at={player} onClose={closePlayer}>

@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { slowLine } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
+import { shelveDone, shelveSpot } from '../lib/shelf';
+import { IncognitoPill } from '../components/Incognito';
 import { clearSpot, noteSpot } from '../lib/spot';
 import Hls, { FetchLoader } from 'hls.js';
 import { followPieces, PieceLoader } from '../lib/pieceLoader';
@@ -440,10 +442,12 @@ export function Player(props: PlayerProps) {
   const savePosition = useCallback(
     (final = false) => {
       const v = videoRef.current;
-      if (!v || !(v.duration > 0) || !Number.isFinite(v.duration) || isIncognito()) return;
+      if (!v || !(v.duration > 0) || !Number.isFinite(v.duration)) return;
       // A swapped stream is still loading at 0:00: its real spot is the one being carried over.
       const t = swapRef.current ? swapRef.current.pos : v.currentTime;
       const prev = getState().watch[watchKey];
+      // Kept in memory only, for when you turn Incognito off and want it saved after all.
+      if (isIncognito()) return void (t >= 5 && shelveSpot('watch', watchKey, { t, d: v.duration, at: Date.now(), ...(syncedRef.current ? { c: 1 as const } : {}) }, prev));
       // The first seconds are no place yet, unless you went back there.
       if (t < 5 && !syncedRef.current && !(prev && myLast.current)) return;
       // This save follows on from what this device knew: its own last save, or the copy it started from.
@@ -537,6 +541,7 @@ export function Player(props: PlayerProps) {
     } else goTo(1);
   }, [props, nextIndex, goTo, savePosition]);
 
+  const incognito = useAppState((x) => x.settings.incognito);
   useEffect(() => {
     addHistory({
       mediaId,
@@ -549,7 +554,7 @@ export function Player(props: PlayerProps) {
       itemId: online ? props.itemId : undefined,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mediaId, epNumber]);
+  }, [mediaId, epNumber, incognito]);
 
   // 1) Find streams for the episode (online), again when Sub/Dub changes.
   const streamFor = useRef('');
@@ -1694,6 +1699,7 @@ export function Player(props: PlayerProps) {
     if (syncedRef.current) return;
     syncedRef.current = true;
     const s = getState();
+    if (isIncognito()) shelveDone(mediaId, epNumber, totalEpisodes);
     // Kept on this device (and your others) whether or not AniList is linked.
     markWatchedLocal(mediaId, epNumber);
     // Next episodes for offline, on Wi-Fi, if that's turned on.
@@ -2452,6 +2458,7 @@ export function Player(props: PlayerProps) {
           </span>
         </div>
         <div className="spacer" />
+        <IncognitoPill />
         {party.status === 'live' && (
           <button className={cx('party-pill', partyOpen && 'on')} onClick={(e) => (e.stopPropagation(), setPartyOpen((x) => !x))} title="Watch party">
             <IUsers size={15} /> <span className="pp-label">Party · </span>
