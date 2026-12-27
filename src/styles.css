@@ -152,7 +152,8 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 .incognito-toggle.on { color: #e9e4ff; background: rgba(40,36,60,0.9); border-color: rgba(190,180,255,0.45); box-shadow: 0 0 0 3px rgba(139,123,255,0.15); padding: 0 11px; }
 .content { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 4px 6px 40px 2px; border-radius: var(--r); scroll-behavior: smooth; }
 .page { display: flex; flex-direction: column; gap: 22px; animation: pageIn 0.35s var(--ease); }
-@keyframes pageIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+/* Pages, rows and cards never start invisible: a slow phone can take seconds to its first animation frame. */
+@keyframes pageIn { from { transform: translateY(8px); } to { transform: none; } }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .center-fill { height: 70%; display: grid; place-items: center; }
 .center-pad { display: flex; justify-content: center; padding: 28px; }
@@ -862,7 +863,7 @@ html.window-effect .grain { display: none; }
 .btn:disabled { opacity: 0.55; cursor: default; }
 .ext-item { transition: background 0.2s, transform 0.25s var(--ease), box-shadow 0.25s var(--ease); animation: rowIn 0.35s var(--ease) both; }
 .ext-item:hover { background-color: rgba(255,255,255,0.075); }
-@keyframes rowIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes rowIn { from { opacity: 0.45; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 .ext-list > .ext-item:nth-child(2) { animation-delay: 0.03s; }
 .ext-list > .ext-item:nth-child(3) { animation-delay: 0.06s; }
 .ext-list > .ext-item:nth-child(4) { animation-delay: 0.09s; }
@@ -925,7 +926,7 @@ html.window-effect .grain { display: none; }
 /* Cards fade up as they arrive */
 .grid > .card, .row-scroll > .card { animation: cardIn 0.45s var(--ease) both; }
 .grid > .card:nth-child(-n+24) { animation-delay: calc(var(--i, 0) * 1ms); }
-@keyframes cardIn { from { opacity: 0; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }
+@keyframes cardIn { from { opacity: 0.45; transform: translateY(10px) scale(0.985); } to { opacity: 1; transform: none; } }
 .card-img img { animation: imgIn 0.25s var(--ease) both; }
 @keyframes imgIn { from { opacity: 0; } to { opacity: 1; } }
 
