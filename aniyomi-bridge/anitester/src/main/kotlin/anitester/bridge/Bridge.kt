@@ -113,6 +113,7 @@ fun main(args: Array<String>) {
     // Keep stdout for protocol replies only.
     out = PrintStream(java.io.FileOutputStream(java.io.FileDescriptor.out), true, "UTF-8")
     System.setOut(System.err)
+    System.getenv("LUMINA_IMG_SALT")?.takeIf { it.isNotBlank() }?.let { ImageServer.salt = it }
     Guard.install() // before any extension's code runs
     // Java forgets a site's address after 30 s; asking again takes up to a second on a slow line.
     java.security.Security.setProperty("networkaddress.cache.ttl", "600")
@@ -452,9 +453,20 @@ private suspend fun episodeList(src: AnimeHttpSource, url: String): List<SeasonE
     val a = anime(url)
     val seasons = if (fetchTypes[url] == FetchType.Seasons) runCatching { src.getSeasonList(a) }.getOrNull() else null
     if (seasons.isNullOrEmpty()) return src.getEpisodeList(a).reversed().map { SeasonEpisode(it, null) }
-    return seasons.take(30).flatMapIndexed { i, s ->
-        val n = if (s.season_number > 0) s.season_number.toInt() else i + 1
-        runCatching { src.getEpisodeList(s) }.getOrDefault(emptyList()).reversed().map { SeasonEpisode(it, n) }
+    // A few at a time: one after the other took as many round trips as there are seasons.
+    val gate = kotlinx.coroutines.sync.Semaphore(4)
+    return kotlinx.coroutines.coroutineScope {
+        seasons.take(30).mapIndexed { i, s ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                gate.acquire()
+                try {
+                    val n = if (s.season_number > 0) s.season_number.toInt() else i + 1
+                    runCatching { src.getEpisodeList(s) }.getOrDefault(emptyList()).reversed().map { SeasonEpisode(it, n) }
+                } finally {
+                    gate.release()
+                }
+            }
+        }.awaitAll().flatten()
     }
 }
 
@@ -645,10 +657,14 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: Stri
 }
 
 private suspend fun describe(src: AnimeHttpSource, videos: List<Video>): JsonArray {
-    val resolved = videos.mapNotNull { v ->
-        val url = v.videoUrl?.takeIf { it.isNotBlank() }
-            ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
-        url?.let { v to it }
+    val resolved = kotlinx.coroutines.coroutineScope {
+        videos.map { v ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                val url = v.videoUrl?.takeIf { it.isNotBlank() }
+                    ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
+                url?.let { v to it }
+            }
+        }.awaitAll().filterNotNull()
     }
     val types = kotlinx.coroutines.coroutineScope {
         resolved.map { (v, url) -> async(kotlinx.coroutines.Dispatchers.IO) { streamType(src, url, v.headers ?: src.headers) } }.awaitAll()

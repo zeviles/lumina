@@ -151,6 +151,12 @@ object CfSolver {
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true)
             clearance(url)?.let { seen.add(it) }
             wv.webViewClient = object : WebViewClient() {
+                // Android closes the whole app when nobody says this is dealt with.
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    done.countDown()
+                    return true
+                }
+
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
                     if (!request.isForMainFrame || (response.statusCode != 403 && response.statusCode != 503)) return
                     // Challenged again although the site just gave a pass.

@@ -16,6 +16,8 @@ type View = {
   ifaces: Record<string, string[]>;
   hooks: Hooks;
   timer: NodeJS.Timeout;
+  /** What the one before it left in the shared session is gone. */
+  clean: Promise<unknown>;
 };
 
 /** Longest a WebView may live: extensions that forget destroy() don't leave windows behind. */
@@ -178,9 +180,12 @@ function open(args: any): View {
   const id = Number(args.id);
   const old = views.get(id);
   if (old) destroy(old);
-  const partition = `lumina-wv-${id}`;
+  // The first free one: Electron never lets go of a session, and there is a new WebView for every other request.
+  let n = 0;
+  while (byPartition.has(`lumina-wv-${n}`)) n++;
+  const partition = `lumina-wv-${n}`;
   const ses = session.fromPartition(partition);
-  void ses.clearStorageData().catch(() => {});
+  const clean = ses.clearStorageData().catch(() => {});
   installHandler(partition, ses);
   const win = new BrowserWindow({
     show: false,
@@ -207,6 +212,7 @@ function open(args: any): View {
     ifaces: {},
     hooks: { intercept: false, noImages: false, ua: '' },
     timer: setTimeout(() => destroy(v), MAX_LIFE_MS),
+    clean,
   };
   views.set(id, v);
   byContents.set(wc.id, v);
@@ -251,6 +257,7 @@ export async function webViewOp(op: string, args: any): Promise<unknown> {
   switch (op) {
     case 'wv.load': {
       applyHooks(v, args.hooks);
+      await v.clean;
       const url = String(args.url);
       await setCookies(v, url, String(args.cookies ?? ''));
       const extraHeaders = Object.entries((args.headers ?? {}) as Record<string, string>)
@@ -261,6 +268,7 @@ export async function webViewOp(op: string, args: any): Promise<unknown> {
     }
     case 'wv.loadData': {
       applyHooks(v, args.hooks);
+      await v.clean;
       const base = String(args.baseUrl || '');
       if (base) await setCookies(v, base, String(args.cookies ?? ''));
       const mime = String(args.mime || 'text/html').split(';')[0];

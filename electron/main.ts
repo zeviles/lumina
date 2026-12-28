@@ -19,7 +19,7 @@ import { isPbUrl } from '../src/lib/pbRepo';
 import { checkNotBlockPage, getWithFallback, isGithubFile } from '../src/lib/netFallback';
 import { bestVariant, soundOf, variantSize, withSound, rewritePlaylist, subToVtt } from './hls';
 import { pictures } from './pictures';
-import { readZipEntry, writeZip } from './zip';
+import { readZipEntry, writeZip, type ZipFile } from './zip';
 import { closeAllWebViews, initWebViews, webViewOp, webViewReply } from './webview';
 
 // Covers have a store of their own (pictures.ts): this is for icons, banners and pages. It was 1 GB until 1.0.15.
@@ -76,9 +76,38 @@ function loadStore() {
   if (auth && (auth.tokenEnc || auth.token)) store.auth = auth;
   else if (store.auth?.tokenEnc || store.auth?.token) saveAuth(); // logins from before auth.json existed
 }
+/** Counts the saves, so one that is still being written can't replace a newer one. */
+let storeTurn = 0;
+let storeBusy = false;
+let bakAt = 0;
+/** The ordinary save: off the main thread's hands, as every video piece and picture passes through here too. */
+async function writeStoreSoon() {
+  if (!storeLoaded) return;
+  if (storeBusy) return saveStore();
+  storeBusy = true;
+  const turn = ++storeTurn;
+  const file = storeFile();
+  const tmp = `${file}.next`;
+  try {
+    await fsp.writeFile(tmp, JSON.stringify(store));
+    // The copy to fall back on needn't be newer than a minute.
+    if (Date.now() - bakAt > 60_000) {
+      await fsp.copyFile(file, `${file}.bak`).catch(() => {});
+      bakAt = Date.now();
+    }
+    if (turn === storeTurn) fs.renameSync(tmp, file);
+  } catch (e) {
+    console.error('store save failed', e);
+    // A virus scanner had the file open, say.
+    if (turn === storeTurn) setTimeout(saveStore, 1500);
+  } finally {
+    storeBusy = false;
+  }
+}
 function writeStoreNow() {
   // Never write before loading (e.g. quitting at start-up while an update installs): that would save an empty store.
   if (!storeLoaded) return;
+  storeTurn++;
   try {
     writeAtomic(storeFile(), JSON.stringify(store));
   } catch (e) {
@@ -98,7 +127,10 @@ function saveStore() {
   const now = Date.now();
   if (!saveTimer) saveBy = now + 2000;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(flushStore, Math.max(0, Math.min(300, saveBy - now)));
+  saveTimer = setTimeout(() => {
+    saveTimer = undefined;
+    void writeStoreSoon();
+  }, Math.max(0, Math.min(300, saveBy - now)));
 }
 function flushStore() {
   clearTimeout(saveTimer);
@@ -334,16 +366,43 @@ async function makeQuickStart() {
   }
 }
 
+/** The secret the addresses of APK extensions' pages are made with: the same one every start, so kept pages are found again. */
+function imgSalt(dir: string): string {
+  const file = path.join(dir, 'img-salt');
+  try {
+    const had = fs.readFileSync(file, 'utf8');
+    if (had) return had;
+  } catch {
+    /* the first start */
+  }
+  const made = crypto.randomUUID();
+  try {
+    fs.writeFileSync(file, made);
+  } catch {
+    /* for this run only then */
+  }
+  return made;
+}
+/** Where the helper serves pages now, once it has given some. */
+let imgPort = '';
+const imgAddress = /^http:\/\/127\.0\.0\.1:(\d+)\/img\//;
+/** A page's address from before the helper's last start, with the port of now (waited for while the chapter's list is on its way). */
+async function nowImage(url: string, signal?: AbortSignal): Promise<string> {
+  for (let i = 0; !imgPort && i < 150 && !signal?.aborted; i++) await sleep(100);
+  return imgPort ? url.replace(imgAddress, `http://127.0.0.1:${imgPort}/img/`) : url;
+}
+
 function startBridge(): Promise<void> {
   if (bridge && bridgeReady) return bridgeReady;
   const cwd = path.join(userDir(), 'aniyomi');
   fs.mkdirSync(cwd, { recursive: true });
+  imgPort = '';
   // The bridge adds stack-map frames to converted APK code, so the JVM verifies it normally: a broken
   // method fails that one call instead of crashing the JVM. Never let Playwright download a browser.
   // -Xss: Android gives threads bigger stacks than Java's default; deep regex work in some extensions needs it.
   const quick = quickStartFile();
   const args = [...((fs.statSync(path.join(cwd, quick), { throwIfNoEntry: false })?.size ?? 0) > 0 ? [`-XX:SharedArchiveFile=${quick}`] : []), ...bridgeArgs()];
-  const env = { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' };
+  const env = { ...process.env, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1', LUMINA_IMG_SALT: imgSalt(cwd) };
   const p = spawn(javaExe(), args, { cwd, env, windowsHide: true });
   bridge = p;
   // Extensions' WebViews: hidden windows that talk to this bridge process.
@@ -1184,7 +1243,7 @@ async function installApk(id: string, source: string, sha256?: string): Promise<
   }
 }
 
-function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '', first = false) {
+async function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio = '', first = false): Promise<unknown> {
   const methods = meta.type === 'manga' ? MANGA_APK_METHODS : APK_METHODS;
   if (method === '__methods') return Promise.resolve(methods);
   if (method === '__settings') return Promise.resolve([]);
@@ -1193,7 +1252,9 @@ function callApkExtension(meta: ExtMeta, method: string, args: unknown[], audio 
   // The bridge waits for the servers of the audio you chose instead of stopping at the first ones to answer.
   // `first`: just the first good one of a getStreams that is running already.
   const full = method === 'getStreams' ? [args?.[0], audio, first ? 'first' : ''] : (args ?? []);
-  return bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: full });
+  const out = await bridgeCall({ op: 'call', apk: apkFile(meta.id), lang: meta.lang, method, args: full });
+  if (method === 'getPages') imgPort = imgAddress.exec(String((out as any)?.[0]?.url ?? ''))?.[1] ?? imgPort;
+  return out;
 }
 
 /**
@@ -1299,7 +1360,7 @@ const pics = () =>
   (picStore ??= pictures(
     path.join(userDir(), 'covers'),
     () => Math.max(20, Number(store.settings?.coverSpace) || COVER_SPACE) * 1024 * 1024,
-    (url, headers, signal) => fetchRetry(url, headers, signal, 2),
+    (url, headers, signal) => (imgAddress.test(url) ? nowImage(url, signal) : Promise.resolve(url)).then((now) => fetchRetry(now, headers, signal, 2)),
     async (url, headers, signal) => {
       // MangaDex turns browsers away from its covers; an app that says who it is gets them.
       const own = /^https:\/\/uploads\.mangadex\.org\/covers\//.test(url) ? { 'User-Agent': `Lumina/${app.getVersion()}` } : headers;
@@ -1693,6 +1754,8 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     const ck = `${key} ${target}`;
     // A manga page or a cover: shared, kept, and shown while it arrives.
     const pic = u.searchParams.get('pic');
+    // An APK extension's page: the port is another one after every start, the page is the same.
+    if (pic === 'page' && imgAddress.test(target)) return pics().page(target.replace(imgAddress, 'img '), target, headers, req.signal);
     if (pic === 'page') return pics().page(ck, target, headers, req.signal);
     if (pic === 'cover') return pics().cover(ck, target, headers, req.signal);
     // The player expects a jump here soon: fetch this segment now, answer at once.
@@ -2805,7 +2868,10 @@ function registerIpc() {
     active.get(id)?.abort();
     store.downloads = downloads().filter((t) => t.id !== id);
     saveStore();
-    if (/^[\w-]+$/.test(id)) await fsp.rm(path.join(dlDir(), id), { recursive: true, force: true });
+    if (!/^[\w-]+$/.test(id)) return;
+    // Windows doesn't delete a file that is still being written: wait until the download has let go.
+    for (let i = 0; active.has(id) && i < 100; i++) await sleep(100);
+    await fsp.rm(path.join(dlDir(), id), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   });
   // Every downloaded chapter of one title as a single .cbz book, saved where the user picks.
   ipcMain.handle('dl:exportBook', async (e, ids: string[], title: string) => {
@@ -2817,17 +2883,26 @@ function registerIpc() {
     const tasks = downloads()
       .filter((t) => ids.includes(t.id) && t.status === 'done' && t.pages?.length)
       .sort((a, b) => a.episode - b.episode);
-    const out: { name: string; data: Buffer }[] = [];
+    const out: ZipFile[] = [];
     for (const t of tasks) {
       const folder = `Chapter ${String(t.episode).padStart(4, '0')}${t.episodeTitle ? ' - ' + t.episodeTitle.replace(/[\\/:*?"<>|]+/g, ' ').slice(0, 60) : ''}`;
       for (const pg of t.pages!) {
         const m = /^(.*\.cbz)\/(.+)$/.exec(pg);
-        const data = m ? await readZipEntry(path.join(dlDir(), t.id, m[1]), m[2]) : await fsp.readFile(path.join(dlDir(), t.id, pg)).catch(() => null);
-        if (data) out.push({ name: `${folder}/${(m ? m[2] : pg)}`, data });
+        out.push({
+          name: `${folder}/${m ? m[2] : pg}`,
+          data: () => (m ? readZipEntry(path.join(dlDir(), t.id, m[1]), m[2]) : fsp.readFile(path.join(dlDir(), t.id, pg))).catch(() => null),
+        });
       }
     }
     if (!out.length) throw new Error('No finished chapters to save.');
-    await writeZip(r.filePath, out);
+    const part = `${r.filePath}.part`;
+    try {
+      if (!(await writeZip(part, out))) throw new Error('No finished chapters to save.');
+      await retryFs(() => fsp.rename(part, r.filePath));
+    } catch (err) {
+      await fsp.rm(part, { force: true }).catch(() => {});
+      throw err;
+    }
     return r.filePath;
   });
   // What Lumina keeps to be fast (Settings → Storage), and throwing it away.

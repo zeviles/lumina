@@ -71,6 +71,41 @@ public class LuminaNativePlugin extends Plugin {
         });
     }
 
+    // ───────────── What Lumina remembers (StoreFiles) ─────────────
+    @PluginMethod
+    public void storeAll(PluginCall call) {
+        apkPool.execute(() -> {
+            try {
+                JSObject r = new JSObject();
+                r.put("all", StoreFiles.get(getContext()).all());
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("Couldn't read what was saved: " + e.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod
+    public void storeGet(PluginCall call) {
+        apkPool.execute(() -> {
+            try {
+                JSObject r = new JSObject();
+                String v = StoreFiles.get(getContext()).get(call.getString("key", ""));
+                if (v != null) r.put("value", v);
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("Couldn't read what was saved: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Without a value: removes it. */
+    @PluginMethod
+    public void storeSet(PluginCall call) {
+        StoreFiles.get(getContext()).set(call.getString("key", ""), call.getString("value"));
+        call.resolve();
+    }
+
     /** One request to the extension host (app.lumina.apkhost.ApkHost): JSON in, JSON out. */
     @PluginMethod
     public void apk(PluginCall call) {
@@ -121,7 +156,13 @@ public class LuminaNativePlugin extends Plugin {
         if (ua == null || ua.isEmpty()) ua = android.webkit.WebSettings.getDefaultUserAgent(getContext());
         final String userAgent = ua;
         apkPool.execute(() -> {
-            boolean ok = app.lumina.apkhost.CfSolver.INSTANCE.solve(getContext(), url, userAgent, new HashMap<>(), call.getString("old", null));
+            boolean ok;
+            try {
+                ok = app.lumina.apkhost.CfSolver.INSTANCE.solve(getContext(), url, userAgent, new HashMap<>(), call.getString("old", null));
+            } catch (Exception e) {
+                call.reject("The site's check couldn't be opened: " + e.getMessage());
+                return;
+            }
             JSObject r = new JSObject();
             r.put("ok", ok);
             r.put("refused", !ok && app.lumina.apkhost.CfSolver.INSTANCE.refused(url));
@@ -200,6 +241,11 @@ public class LuminaNativePlugin extends Plugin {
                 public void onPageFinished(WebView view, String url) { check.accept(url); check.accept(view.getUrl()); }
                 @Override
                 public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) { check.accept(url); }
+                @Override
+                public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                    dialog.dismiss();
+                    return true;
+                }
             });
             // A close button and a loading line, as the page stays empty for a while on a slow line. They lie over the
             // page, which fills the window. A first try (dark WebView background, page under a bar) turned all black on Android 15.
@@ -280,7 +326,13 @@ public class LuminaNativePlugin extends Plugin {
         Intent i = new Intent(Intent.ACTION_VIEW,
             Uri.parse("https://anilist.co/api/v2/oauth/authorize?client_id=" + Uri.encode(clientId) + "&response_type=token"))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        getContext().startActivity(i);
+        try {
+            getContext().startActivity(i);
+        } catch (android.content.ActivityNotFoundException e) {
+            loopback.stop();
+            call.setKeepAlive(false);
+            call.reject("This phone has no browser to log in with. Use the login inside Lumina instead.");
+        }
     }
 
     // ───────────── Keystore-backed secure storage (AniList login) ─────────────
@@ -377,7 +429,7 @@ public class LuminaNativePlugin extends Plugin {
         apkPool.execute(() -> {
             if ("clear".equals(act)) {
                 server.pictures.clear();
-                getActivity().runOnUiThread(() -> getBridge().getWebView().clearCache(true));
+                getBridge().executeOnMainThread(() -> getBridge().getWebView().clearCache(true));
             } else if ("limit".equals(act)) server.pictures.coverSpace(call.getInt("mb", 150));
             JSObject r = new JSObject();
             r.put("used", server.pictures.used());
@@ -466,7 +518,12 @@ public class LuminaNativePlugin extends Plugin {
         String url = call.getString("url", "");
         if (url.startsWith("http://") || url.startsWith("https://")) {
             Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(i);
+            try {
+                getContext().startActivity(i);
+            } catch (android.content.ActivityNotFoundException e) {
+                call.reject("This phone has no browser to open that with.");
+                return;
+            }
         }
         call.resolve();
     }

@@ -17,15 +17,25 @@ function crc32(buf: Uint8Array) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-/** Writes a stored (uncompressed) zip holding `files` in order. */
-export async function writeZip(file: string, files: { name: string; data: Buffer }[]) {
+export interface ZipFile {
+  name: string;
+  /** Or a way to get it, asked when its turn comes: a whole series doesn't fit in memory. null leaves it out. */
+  data: Buffer | (() => Promise<Buffer | null>);
+}
+/** Writes a stored (uncompressed) zip holding `files` in order. Returns how many are in it. */
+export async function writeZip(file: string, files: ZipFile[]): Promise<number> {
   const fh = await fsp.open(file, 'w');
   try {
     let offset = 0;
     const central: Buffer[] = [];
+    let count = 0;
     for (const f of files) {
+      const data = typeof f.data === 'function' ? await f.data() : f.data;
+      if (!data) continue;
       const name = Buffer.from(f.name, 'utf8');
-      const crc = crc32(f.data);
+      // What this kind of file can hold.
+      if (++count > 65_535 || offset + data.length + name.length + 30 > 0xffff_0000) throw new Error('This is too big for one book (4 GB at most). Save fewer chapters at a time.');
+      const crc = crc32(data);
       const local = Buffer.alloc(30);
       local.writeUInt32LE(0x04034b50, 0);
       local.writeUInt16LE(20, 4); // version needed
@@ -33,13 +43,13 @@ export async function writeZip(file: string, files: { name: string; data: Buffer
       local.writeUInt16LE(0, 8); // stored
       local.writeUInt32LE(0, 10); // time/date
       local.writeUInt32LE(crc, 14);
-      local.writeUInt32LE(f.data.length, 18);
-      local.writeUInt32LE(f.data.length, 22);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(data.length, 22);
       local.writeUInt16LE(name.length, 26);
       local.writeUInt16LE(0, 28);
       await fh.write(local);
       await fh.write(name);
-      await fh.write(f.data);
+      await fh.write(data);
       const c = Buffer.alloc(46);
       c.writeUInt32LE(0x02014b50, 0);
       c.writeUInt16LE(20, 4);
@@ -48,22 +58,23 @@ export async function writeZip(file: string, files: { name: string; data: Buffer
       c.writeUInt16LE(0, 10);
       c.writeUInt32LE(0, 12);
       c.writeUInt32LE(crc, 16);
-      c.writeUInt32LE(f.data.length, 20);
-      c.writeUInt32LE(f.data.length, 24);
+      c.writeUInt32LE(data.length, 20);
+      c.writeUInt32LE(data.length, 24);
       c.writeUInt16LE(name.length, 28);
       c.writeUInt32LE(offset, 42);
       central.push(c, name);
-      offset += 30 + name.length + f.data.length;
+      offset += 30 + name.length + data.length;
     }
     const cd = Buffer.concat(central);
     const end = Buffer.alloc(22);
     end.writeUInt32LE(0x06054b50, 0);
-    end.writeUInt16LE(files.length, 8);
-    end.writeUInt16LE(files.length, 10);
+    end.writeUInt16LE(count, 8);
+    end.writeUInt16LE(count, 10);
     end.writeUInt32LE(cd.length, 12);
     end.writeUInt32LE(offset, 16);
     await fh.write(cd);
     await fh.write(end);
+    return count;
   } finally {
     await fh.close();
   }

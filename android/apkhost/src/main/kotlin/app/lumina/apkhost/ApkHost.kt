@@ -109,9 +109,18 @@ object ApkHost {
                 android.util.Log.e("LuminaApk", "Ignored a crash on ${thread.name}", error)
             }
         }
+        val secret = File(application.filesDir, "img-salt")
+        runCatching {
+            if (secret.length() == 0L) secret.writeText(java.util.UUID.randomUUID().toString())
+            ImageServer.salt = secret.readText()
+        }
         Injekt = InjektScope(DefaultRegistrar())
         Injekt.importModule(AppModule(application))
     }
+
+    /** A manga page's address with the port the pictures are served on now (it changes with every start). */
+    @JvmStatic
+    fun nowImage(url: String): String = if (url.startsWith("http://127.0.0.1:") && "/img/" in url) "http://127.0.0.1:${ImageServer.port}/img/${url.substringAfter("/img/")}" else url
 
     internal fun apkFile(id: String): File {
         require(ID.matches(id)) { "Invalid extension id" }
@@ -377,9 +386,20 @@ private suspend fun episodeList(src: AnimeHttpSource, url: String): List<SeasonE
     val a = anime(url)
     val seasons = if (fetchTypes[url] == FetchType.Seasons) runCatching { src.getSeasonList(a) }.getOrNull() else null
     if (seasons.isNullOrEmpty()) return src.getEpisodeList(a).reversed().map { SeasonEpisode(it, null) }
-    return seasons.take(30).flatMapIndexed { i, s ->
-        val n = if (s.season_number > 0) s.season_number.toInt() else i + 1
-        runCatching { src.getEpisodeList(s) }.getOrDefault(emptyList()).reversed().map { SeasonEpisode(it, n) }
+    // A few at a time: one after the other took as many round trips as there are seasons.
+    val gate = kotlinx.coroutines.sync.Semaphore(4)
+    return kotlinx.coroutines.coroutineScope {
+        seasons.take(30).mapIndexed { i, s ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                gate.acquire()
+                try {
+                    val n = if (s.season_number > 0) s.season_number.toInt() else i + 1
+                    runCatching { src.getEpisodeList(s) }.getOrDefault(emptyList()).reversed().map { SeasonEpisode(it, n) }
+                } finally {
+                    gate.release()
+                }
+            }
+        }.awaitAll().flatten()
     }
 }
 
@@ -570,10 +590,14 @@ private suspend fun streams(src: AnimeHttpSource, episodeUrl: String, want: Stri
 }
 
 private suspend fun describe(src: AnimeHttpSource, videos: List<Video>): JsonArray {
-    val resolved = videos.mapNotNull { v ->
-        val url = v.videoUrl?.takeIf { it.isNotBlank() }
-            ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
-        url?.let { v to it }
+    val resolved = kotlinx.coroutines.coroutineScope {
+        videos.map { v ->
+            async(kotlinx.coroutines.Dispatchers.IO) {
+                val url = v.videoUrl?.takeIf { it.isNotBlank() }
+                    ?: runCatching { src.getVideoUrl(v) }.getOrNull()?.takeIf { it.isNotBlank() }
+                url?.let { v to it }
+            }
+        }.awaitAll().filterNotNull()
     }
     val types = kotlinx.coroutines.coroutineScope {
         resolved.map { (v, url) -> async(kotlinx.coroutines.Dispatchers.IO) { streamType(src, url, v.headers ?: src.headers) } }.awaitAll()

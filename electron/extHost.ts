@@ -48,20 +48,24 @@ function isChallenge(r: Response) {
   return /cloudflare/i.test(r.headers.get('server') ?? '') && /text\/html/i.test(r.headers.get('content-type') ?? '');
 }
 
-async function bodyBase64(body: unknown): Promise<string | undefined> {
+/** The body as it goes over the line, and what it is when only the browser can tell (a form's boundary). */
+async function bodyBase64(body: unknown, type: (t: string) => void): Promise<string | undefined> {
   if (body == null) return undefined;
   if (typeof body === 'string') return Buffer.from(body).toString('base64');
-  if (body instanceof URLSearchParams) return Buffer.from(body.toString()).toString('base64');
+  if (body instanceof URLSearchParams) return type('application/x-www-form-urlencoded;charset=UTF-8'), Buffer.from(body.toString()).toString('base64');
   if (body instanceof ArrayBuffer) return Buffer.from(body).toString('base64');
   if (ArrayBuffer.isView(body)) return Buffer.from(body.buffer, body.byteOffset, body.byteLength).toString('base64');
   // FormData, Blob…: let a Request serialize it.
-  return Buffer.from(await new Request('http://x/', { method: 'POST', body: body as any }).arrayBuffer()).toString('base64');
+  const r = new Request('http://x/', { method: 'POST', body: body as any });
+  type(r.headers.get('content-type') ?? '');
+  return Buffer.from(await r.arrayBuffer()).toString('base64');
 }
 
 async function luminaFetch(url: string, init: any = {}): Promise<Response> {
   const headers: Record<string, string> = {};
   new Headers(init.headers ?? {}).forEach((v, k) => (headers[k] = v));
-  const req = { url, method: init.method ?? 'GET', headers, body: await bodyBase64(init.body) };
+  const body = await bodyBase64(init.body, (t) => t && (headers['content-type'] ??= t));
+  const req = { url, method: init.method ?? 'GET', headers, body };
   const id = ++cfSeq;
   const res: any = await new Promise((resolve, reject) => {
     cfWaiting.set(id, { resolve, reject });

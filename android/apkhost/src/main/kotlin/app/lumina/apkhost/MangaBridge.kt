@@ -174,7 +174,7 @@ private suspend fun pages(src: HttpSource, chapterUrl: String): JsonArray {
     val list = src.getPageList(ch)
     if (list.isEmpty()) error("This chapter has no pages")
     return buildJsonArray {
-        list.forEach { p -> add(buildJsonObject { put("url", ImageServer.register(src, p)) }) }
+        ImageServer.register(src, chapterUrl, list).forEach { u -> add(buildJsonObject { put("url", u) }) }
     }
 }
 
@@ -240,8 +240,9 @@ private fun applyMangaFilters(list: FilterList, values: JsonObject?) {
 // ───────────────────────── Image server ─────────────────────────
 
 /**
- * Serves manga page images on 127.0.0.1 through the extension's client. Each page gets a random,
- * unguessable path; the newest few thousand are kept. Requests from anything but loopback are refused.
+ * Serves manga page images on 127.0.0.1 through the extension's client. Each page gets an unguessable path that is
+ * the same every time (made with this installation's secret), so pages kept on disk are found again after a restart;
+ * the newest few thousand are known. Requests from anything but loopback are refused.
  */
 internal object ImageServer {
     private class Entry(val src: HttpSource, val page: Page)
@@ -251,9 +252,14 @@ internal object ImageServer {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Entry>?) = size > 4000
         },
     )
-    private val pool = Executors.newFixedThreadPool(8) { r -> Thread(r, "lumina-img").apply { isDaemon = true } }
+    /** Chapters whose pages are known: an unknown page of one of these doesn't exist (any more). */
+    private val chapters: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
 
-    private val port: Int by lazy {
+    /** This installation's secret, set at start. */
+    @Volatile var salt: String = UUID.randomUUID().toString()
+    private val pool = Executors.newFixedThreadPool(12) { r -> Thread(r, "lumina-img").apply { isDaemon = true } }
+
+    val port: Int by lazy {
         val server = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1")) // Android's loopback default is ::1; the URLs say 127.0.0.1
         Thread({
             while (true) {
@@ -264,10 +270,30 @@ internal object ImageServer {
         server.localPort
     }
 
-    fun register(src: HttpSource, page: Page): String {
-        val token = UUID.randomUUID().toString().replace("-", "")
-        entries[token] = Entry(src, page)
-        return "http://127.0.0.1:$port/img/$token"
+    private fun hash(s: String) = java.security.MessageDigest.getInstance("SHA-256").digest("$salt|$s".toByteArray()).joinToString("") { "%02x".format(it) }
+
+    fun register(src: HttpSource, chapterUrl: String, pages: List<Page>): List<String> {
+        val chapter = hash("${src.id}|$chapterUrl").take(16)
+        val urls = pages.mapIndexed { i, page ->
+            // Without the host: sites hand out another picture server every time.
+            val at = page.imageUrl?.substringAfter("://")?.substringAfter('/').orEmpty()
+            val token = chapter + hash("${src.id}|$chapterUrl|$i|${page.url}|$at").take(32)
+            entries[token] = Entry(src, page)
+            "http://127.0.0.1:$port/img/$token"
+        }
+        if (chapters.size > 500) chapters.clear()
+        chapters += chapter
+        return urls
+    }
+
+    /** The page behind an address. After a restart the reader can ask before the chapter's list is in: then it's waited for. */
+    private fun find(token: String): Entry? {
+        val end = System.currentTimeMillis() + 15_000
+        while (true) {
+            entries[token]?.let { return it }
+            if (token.length != 48 || token.take(16) in chapters || System.currentTimeMillis() > end) return entries[token]
+            Thread.sleep(60)
+        }
     }
 
     private fun readLine(input: InputStream): String? {
@@ -304,8 +330,8 @@ internal object ImageServer {
         }
         val parts = requestLine.split(' ')
         val token = parts.getOrNull(1)?.removePrefix("/img/")?.substringBefore('?')
-        val entry = token?.let { entries[it] }
-        if (parts.firstOrNull() != "GET" || entry == null) return fail(404, "Unknown page")
+        val entry = if (parts.firstOrNull() == "GET") token?.let { find(it) } else null
+        if (entry == null) return fail(404, "Unknown page")
         try {
             val page = entry.page
             runBlocking {

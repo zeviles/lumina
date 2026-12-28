@@ -1,7 +1,6 @@
 // Android implementation of window.lumina, backed by Capacitor and the LuminaNative plugin
 // (android/app/src/main/java/app/lumina/player/). Mirrors what electron/preload.ts + main.ts provide.
 import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
-import { Preferences } from '@capacitor/preferences';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
 import { foreignInstall, ownOrForeign, loneScript, readMark } from '../lib/foreign';
@@ -48,6 +47,9 @@ interface NativePlugin {
   updateInstall(o: { path: string }): Promise<void>;
   oldApp(o: { act: 'version' | 'open' | 'uninstall' }): Promise<{ version?: string }>;
   apk(o: { request: string }): Promise<{ response: string }>;
+  storeAll(): Promise<{ all: string }>;
+  storeGet(o: { key: string }): Promise<{ value?: string }>;
+  storeSet(o: { key: string; value?: string }): Promise<void>;
 }
 
 const Native = registerPlugin<NativePlugin>('LuminaNative');
@@ -56,21 +58,16 @@ const BUILTIN_REPO = 'builtin:sample-repo';
 // ───────────── Store ─────────────
 async function getAll() {
   const out: Record<string, unknown> = {};
-  const { keys } = await Preferences.keys();
-  // Read every saved value at once (one by one made startup slow with many keys).
-  await Promise.all(
-    keys
-      .filter((k) => !k.startsWith('extcode:') && k !== 'auth')
-      .map(async (k) => {
-        const { value } = await Preferences.get({ key: k });
-        if (value == null) return;
-        try {
-          out[k] = JSON.parse(value);
-        } catch {
-          /* ignore corrupt value */
-        }
-      }),
-  );
+  // Everything in one go (StoreFiles.java), each value as the text it was saved as.
+  const saved = JSON.parse((await Native.storeAll()).all) as Record<string, string>;
+  for (const [k, value] of Object.entries(saved)) {
+    if (k === 'auth') continue;
+    try {
+      out[k] = JSON.parse(value);
+    } catch {
+      /* ignore corrupt value */
+    }
+  }
   // The AniList login is kept encrypted with the Android Keystore.
   try {
     const { value } = await Native.secureGet({ key: 'auth' });
@@ -80,12 +77,12 @@ async function getAll() {
   }
   if (!out.auth) {
     // Older versions kept the login in plain preferences: move it into the keystore.
-    const { value } = await Preferences.get({ key: 'auth' });
+    const value = saved.auth;
     if (value && value !== 'null') {
       try {
         out.auth = JSON.parse(value);
         await Native.secureSet({ key: 'auth', value });
-        await Preferences.remove({ key: 'auth' });
+        await Native.storeSet({ key: 'auth' });
       } catch {
         /* ignore */
       }
@@ -93,7 +90,7 @@ async function getAll() {
   }
   if (!Array.isArray(out.repos)) {
     out.repos = [BUILTIN_REPO];
-    await Preferences.set({ key: 'repos', value: JSON.stringify(out.repos) });
+    await Native.storeSet({ key: 'repos', value: JSON.stringify(out.repos) });
   }
   return out;
 }
@@ -181,11 +178,18 @@ const mods = {}; const pend = {}; let fid = 0;
 function sfetch(input, init) {
   init = init || {};
   const url = typeof input === 'string' ? input : String((input && input.url) || input);
+  // A Request brings its own method and headers.
+  if (input && typeof input === 'object' && input.url && input.method) init = Object.assign({ method: input.method, headers: input.headers }, init);
   const headers = {};
-  if (init.headers) { if (typeof init.headers.forEach === 'function') init.headers.forEach((v, k) => (headers[k] = v)); else Object.assign(headers, init.headers); }
+  if (Array.isArray(init.headers)) for (const [k, v] of init.headers) headers[k] = v;
+  else if (init.headers) { if (typeof init.headers.forEach === 'function') init.headers.forEach((v, k) => (headers[k] = v)); else Object.assign(headers, init.headers); }
+  let body = init.body == null ? undefined : init.body;
+  // What a browser says by itself about a form.
+  if (body instanceof FormData) body = new URLSearchParams([...body].filter(([, v]) => typeof v === 'string'));
+  if (body instanceof URLSearchParams && !Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
   return new Promise((res, rej) => {
     const id = ++fid; pend[id] = { res, rej };
-    parent.postMessage({ t: 'fetch', id, url, method: init.method || 'GET', headers, body: init.body == null ? undefined : String(init.body) }, '*');
+    parent.postMessage({ t: 'fetch', id, url, method: init.method || 'GET', headers, body: body === undefined ? undefined : String(body) }, '*');
   });
 }
 addEventListener('message', async (e) => {
@@ -368,7 +372,7 @@ let runtimeSent = false;
 function extCode(id: string, key: string) {
   let p = codeCache.get(key);
   if (!p) {
-    p = Preferences.get({ key: `extcode:${id}` }).then((r) => r.value ?? null);
+    p = Native.storeGet({ key: `extcode:${id}` }).then((r) => r.value ?? null);
     codeCache.set(key, p);
     p.then((c) => !c && codeCache.delete(key), () => codeCache.delete(key));
   }
@@ -464,7 +468,7 @@ async function callExtensionOnce(id: string, method: string, args: unknown[], ct
 }
 
 async function setInstalled(next: Record<string, ExtMeta>) {
-  await Preferences.set({ key: 'installed', value: JSON.stringify(next) });
+  await Native.storeSet({ key: 'installed', value: JSON.stringify(next) });
   return next;
 }
 
@@ -524,10 +528,10 @@ export async function installAndroidBridge() {
       set: async (key, value) => {
         if (key === 'auth') {
           await Native.secureSet({ key: 'auth', value: value ? JSON.stringify(value) : '' });
-          await Preferences.remove({ key: 'auth' });
+          await Native.storeSet({ key: 'auth' });
           return;
         }
-        await Preferences.set({ key, value: JSON.stringify(value) });
+        await Native.storeSet({ key, value: JSON.stringify(value) });
       },
     },
     anilistRedirect: 'http://127.0.0.1:47561/callback',
@@ -588,7 +592,7 @@ export async function installAndroidBridge() {
           await check((code = await httpText(meta.script)));
           ({ meta, code } = await ownOrForeign(meta, code));
         }
-        await Preferences.set({ key: `extcode:${meta.id}`, value: code });
+        await Native.storeSet({ key: `extcode:${meta.id}`, value: code });
         forgetExtCode(meta.id);
         return setInstalled({ ...getState().installed, [meta.id]: { ...meta, installedAt: Date.now() } });
       },
@@ -599,7 +603,7 @@ export async function installAndroidBridge() {
       },
       uninstall: async (id) => {
         if (getState().installed[id]?.apk) await apkOp({ op: 'uninstall', id }).catch(() => {});
-        await Preferences.remove({ key: `extcode:${id}` });
+        await Native.storeSet({ key: `extcode:${id}` });
         forgetExtCode(id);
         const next = { ...getState().installed };
         delete next[id];
@@ -647,7 +651,7 @@ export async function installAndroidBridge() {
         }
         const { meta, code } = await loneScript(file.replace(/\.(js|ts)$/i, '') || 'extension', url, script!);
         const { id } = meta;
-        await Preferences.set({ key: `extcode:${id}`, value: code });
+        await Native.storeSet({ key: `extcode:${id}`, value: code });
         forgetExtCode(id);
         const installed = await setInstalled({ ...getState().installed, [id]: { ...meta, installedAt: Date.now() } });
         return { installed, meta };

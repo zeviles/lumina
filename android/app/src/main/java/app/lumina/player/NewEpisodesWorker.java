@@ -33,6 +33,8 @@ public class NewEpisodesWorker extends Worker {
     static final String PREFS = "lumina_watch";
     private static final String CHANNEL = "new_units";
     private static final String WORK = "lumina-new-episodes";
+    /** Between a title and its news: nothing a title can contain. */
+    private static final String SPLIT = "\u0001";
 
     public NewEpisodesWorker(@NonNull Context ctx, @NonNull WorkerParameters params) {
         super(ctx, params);
@@ -98,7 +100,7 @@ public class NewEpisodesWorker extends Worker {
                 if (count > knownCount || Math.floor(latest) > Math.floor(knownLatest)) {
                     String unit = manga ? "Chapter" : "Episode";
                     String n = latest == Math.floor(latest) ? String.valueOf((long) latest) : String.valueOf(latest);
-                    news.add(t.optString("title", "A title you follow") + "|" + unit + " " + n + " is out");
+                    news.add(t.optString("title", "A title you follow") + SPLIT + unit + " " + n + " is out");
                 }
                 seen.put(key, new JSONObject().put("count", Math.max(count, knownCount)).put("latest", Math.max(latest, knownLatest)));
             }
@@ -122,7 +124,7 @@ public class NewEpisodesWorker extends Worker {
         String title;
         String text;
         if (news.size() == 1) {
-            String[] parts = news.get(0).split("\\|", 2);
+            String[] parts = news.get(0).split(SPLIT, 2);
             title = parts[0];
             text = parts[1];
         } else {
@@ -130,7 +132,7 @@ public class NewEpisodesWorker extends Worker {
             StringBuilder b = new StringBuilder();
             for (String s : news) {
                 if (b.length() > 0) b.append('\n');
-                b.append(s.replace("|", ": "));
+                b.append(s.replace(SPLIT, ": "));
             }
             text = b.toString();
         }

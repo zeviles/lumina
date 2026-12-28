@@ -513,17 +513,25 @@ export const sourceChapters = (id: string, itemId: string): Promise<ExtChapter[]
 const pageCache = new Map<string, { at: number; p: Promise<ExtPageImage[]> }>();
 const PAGES_MEM_MS = 15 * 60_000;
 const PAGES_KEEP_MS = 8 * 3600_000;
+/** Which start of Lumina this is. An APK extension's pages come through its helper, which has to know the chapter first. */
+const RUN = Date.now();
+const throughHelper = (list: ExtPageImage[]) => list.some((p) => /^http:\/\/127\.0\.0\.1:\d+\/img\//.test(p.url));
 const pagesKey = (id: string, chapterId: string) => `pages:1:${id}\u0000${chapterId}`;
 export function sourcePages(id: string, chapterId: string): Promise<ExtPageImage[]> {
   [id, chapterId] = unmix(id, chapterId);
   const key = `${id}\u0000${chapterId}`;
   const hit = pageCache.get(key);
   if (hit && Date.now() - hit.at < PAGES_MEM_MS) return hit.p;
-  const p = idbGet<{ at: number; list: ExtPageImage[] }>(pagesKey(id, chapterId)).then(async (old) => {
-    if (old?.list?.length && Date.now() - old.at < PAGES_KEEP_MS) return old.list;
+  const ask = async () => {
     const list = await callExt<ExtPageImage[]>(id, 'getPages', [chapterId]);
-    if (list?.length) void idbSet(pagesKey(id, chapterId), { at: Date.now(), list });
+    if (list?.length) void idbSet(pagesKey(id, chapterId), { at: Date.now(), list, run: RUN });
     return list;
+  };
+  const p = idbGet<{ at: number; list: ExtPageImage[]; run?: number }>(pagesKey(id, chapterId)).then((old) => {
+    if (!old?.list?.length || Date.now() - old.at >= PAGES_KEEP_MS) return ask();
+    // From before a restart: pages kept on disk show at once, the others as soon as the helper has the list again.
+    if (old.run !== RUN && throughHelper(old.list)) void ask().catch(() => {});
+    return old.list;
   });
   pageCache.set(key, { at: Date.now(), p });
   p.catch(() => pageCache.delete(key));

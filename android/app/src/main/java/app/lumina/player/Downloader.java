@@ -39,30 +39,53 @@ final class Downloader {
     }
 
     private synchronized void load() {
-        try {
-            if (!stateFile.exists()) return;
-            JSONArray arr = new JSONArray(MediaServer.readAll(new FileInputStream(stateFile)));
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject t = arr.getJSONObject(i);
-                String st = t.optString("status");
-                if (st.equals("downloading") || st.equals("queued")) {
-                    t.put("status", "error");
-                    t.put("error", "Interrupted when the app closed");
+        // The new file is only swapped in when it's whole; a leftover of the swap is as good.
+        for (File f : new File[] {stateFile, new File(stateFile.getPath() + ".tmp")}) {
+            if (!f.exists()) continue;
+            try (InputStream in = new FileInputStream(f)) {
+                JSONArray arr = new JSONArray(MediaServer.readAll(in));
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject t = arr.getJSONObject(i);
+                    String st = t.optString("status");
+                    if (st.equals("downloading") || st.equals("queued")) {
+                        t.put("status", "error");
+                        t.put("error", "Interrupted when the app closed");
+                    }
+                    tasks.add(t);
                 }
-                tasks.add(t);
+                return;
+            } catch (Exception e) {
+                tasks.clear();
             }
-        } catch (Exception ignored) { }
+        }
     }
 
+    private long savedAt = 0;
+
+    /** The list on disk. Written next to the old one and swapped in: the app closing halfway used to lose every download. */
     private synchronized void save() {
-        try (OutputStream out = new FileOutputStream(stateFile)) {
+        savedAt = System.currentTimeMillis();
+        File tmp = new File(stateFile.getPath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(list().toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) { }
+            out.getFD().sync();
+        } catch (Exception e) {
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        tmp.renameTo(stateFile);
     }
 
+    private static JSONObject copyOf(JSONObject task) {
+        synchronized (task) {
+            try { return new JSONObject(task.toString()); } catch (Exception e) { return new JSONObject(); }
+        }
+    }
+
+    /** Copies: the running downloads change theirs at any moment. */
     synchronized JSONArray list() {
         JSONArray arr = new JSONArray();
-        for (JSONObject t : tasks) arr.put(t);
+        for (JSONObject t : tasks) arr.put(copyOf(t));
         return arr;
     }
 
@@ -71,12 +94,9 @@ final class Downloader {
         long now = System.currentTimeMillis();
         if (!force && now - lastSent.getOrDefault(id, 0L) < 300) return;
         lastSent.put(id, now);
-        save();
-        JSONObject copy;
-        synchronized (task) {
-            try { copy = new JSONObject(task.toString()); } catch (Exception e) { return; }
-        }
-        listener.onUpdate(copy);
+        // How far it is comes from the files themselves at the next start: a few seconds old is fine.
+        if (force || now - savedAt > 5000) save();
+        listener.onUpdate(copyOf(task));
     }
 
     /** The existing download of the same episode/chapter (or the one asked to retry), if any. */
@@ -102,7 +122,7 @@ final class Downloader {
             // now, and the old turn, when it comes, sees it was replaced and does nothing.
             AtomicBoolean was = cancels.get(prev.optString("id"));
             boolean pausedWaiting = was != null && was.get() && st.equals("canceled");
-            if (st.equals("done") || st.equals("queued") || st.equals("downloading") || (was != null && !pausedWaiting)) return prev;
+            if (st.equals("done") || st.equals("queued") || st.equals("downloading") || (was != null && !pausedWaiting)) return copyOf(prev);
             JSONObject stream = req.optJSONObject("stream");
             if (stream == null) stream = new JSONObject();
             if (req.has("others")) stream.put("__others", req.getJSONArray("others"));
@@ -126,7 +146,7 @@ final class Downloader {
             push(prev, true);
             final JSONObject st2 = stream;
             taskPool.execute(() -> run(prev, st2, cancel));
-            return prev;
+            return copyOf(prev);
         }
         JSONObject task = new JSONObject();
         String id = UUID.randomUUID().toString();
@@ -161,7 +181,7 @@ final class Downloader {
         push(task, true);
         final JSONObject st = stream;
         taskPool.execute(() -> run(task, st, cancel));
-        return task;
+        return copyOf(task);
     }
 
     void cancel(String id) {
@@ -513,7 +533,11 @@ final class Downloader {
         } finally {
             // Only its own entry: a turn that took over meanwhile keeps its own.
             cancels.remove(id, cancel);
-            push(task, true);
+            // Removed meanwhile: what it still wrote goes too.
+            boolean gone;
+            synchronized (this) { gone = !tasks.contains(task); }
+            if (gone) deleteRecursive(dir);
+            else push(task, true);
             DownloadService.update(ctx, active.decrementAndGet());
         }
     }

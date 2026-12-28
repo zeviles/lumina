@@ -228,7 +228,7 @@ final class Pictures {
         }
 
         private Request request(String referer) {
-            Request.Builder b = new Request.Builder().url(url);
+            Request.Builder b = new Request.Builder().url(app.lumina.apkhost.ApkHost.nowImage(url));
             boolean ua = false, cookie = false;
             for (Map.Entry<String, String> h : headers.entrySet()) {
                 String k = h.getKey();

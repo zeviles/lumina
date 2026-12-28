@@ -76,7 +76,7 @@ final class LoopbackAuth {
                         finished = true;
                         result.done(token, token != null ? null : (error == null ? "Login failed" : error));
                     }
-                } catch (IOException ignored) { }
+                } catch (IOException | RuntimeException ignored) { /* a request that makes no sense must not end the login */ }
             }
             try { ss.close(); } catch (IOException ignored) { }
         }, "lumina-auth");

@@ -49,7 +49,10 @@ final class MediaServer {
                 try {
                     Socket s = on.accept();
                     pool.execute(() -> handle(s));
-                } catch (IOException ignored) { }
+                } catch (IOException e) {
+                    // Out of open files for a moment, say: not round and round at full speed.
+                    try { Thread.sleep(50); } catch (InterruptedException x) { return; }
+                }
             }
         }, "lumina-media-server");
         t.setDaemon(true);
@@ -212,7 +215,9 @@ final class MediaServer {
         Map<String, String> headers = headerSets.get(key == null ? "0" : key);
         String pic = uri.getQueryParameter("pic");
         if (pic != null && !head) {
-            pictures.serve(pic.equals("cover"), (key == null ? "0" : key) + " " + target, target, headers, out, (status, type, length) -> {
+            // An APK extension's page: the port is another one after every start, the page is the same.
+            boolean helper = target.matches("http://127\\.0\\.0\\.1:\\d+/img/.*");
+            pictures.serve(pic.equals("cover"), helper ? "img " + target.substring(target.indexOf("/img/") + 5) : (key == null ? "0" : key) + " " + target, target, headers, out, (status, type, length) -> {
                 Map<String, String> h = cors();
                 h.put("Content-Type", type);
                 if (length >= 0) h.put("Content-Length", String.valueOf(length));
