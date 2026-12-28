@@ -991,6 +991,10 @@ const INVITE_MS = 24 * 3600_000;
  * keeps.
  */
 export async function createInvite(): Promise<string> {
+  // Without linked devices there is no connection yet (see `needed`), or it's only just being made.
+  pairUntil = Math.max(pairUntil, Date.now() + 10 * 60_000);
+  if (running && !relay && st().on) await begin(false);
+  for (let i = 0; relay && !gKey && i < 50; i++) await new Promise((r) => setTimeout(r, 100));
   if (!relay || !gKey || !(await relay.whenReady(8000, 4))) throw new Error('Couldn’t reach the sync relay. Check this device is online.');
   const old = st().invite;
   if (old) relay.clear(await inviteTopic(old.token));

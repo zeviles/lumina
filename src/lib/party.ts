@@ -12,7 +12,7 @@
 //   - The host is in charge: max 10 people, can lock the room and remove people. When the host leaves or vanishes,
 //     the next person to have joined leads the party; only "End party" ends it for everyone.
 //   - Each person's AniList is updated by their own Lumina (their own account), as with normal watching.
-import Peer from 'peerjs';
+import type Peer from 'peerjs';
 import { profilePic, safeAvatar } from './profile';
 import { useSyncExternalStore } from 'react';
 import { getState, isExtOff, subscribeState, updateSettings } from '../state';
@@ -700,6 +700,12 @@ function applyToPlayer(p: PartyPlayback, travelMs = rttMs / 2) {
 // change of leader raises `epoch`: if two devices both think they lead (the old one was only offline for a
 // while), the higher epoch wins and the other becomes a guest again.
 let peer: Peer | null = null;
+/**
+ * Only fetched for a party: the moment it loads, PeerJS tries out a WebRTC connection, and the first one of those
+ * holds everything up while Windows' network and sound devices are gone through. At every start of Lumina that was
+ * three quarters of the wait.
+ */
+const peerLib = () => import('peerjs').then((m) => m.default);
 let hostConn: Link | null = null; // guest → host
 interface GuestSeat {
   conn: Link;
@@ -1043,10 +1049,12 @@ function openDoor(onOpen?: () => void, onFail?: (e: unknown) => void) {
     }
     link?.receive(m);
   });
-  openPeer(gen, onOpen, onFail);
+  void openPeer(gen, onOpen, onFail);
 }
-function openPeer(gen: number, onOpen?: () => void, onFail?: (e: unknown) => void) {
-  const p = (peer = new Peer(directId(epoch), { debug: 0, config: RTC_CONFIG }));
+async function openPeer(gen: number, onOpen?: () => void, onFail?: (e: unknown) => void) {
+  const Lib = await peerLib().catch((e) => void onFail?.(e));
+  if (!Lib || gen !== linkGen) return;
+  const p = (peer = new Lib(directId(epoch), { debug: 0, config: RTC_CONFIG }));
   p.on('open', () => onOpen?.());
   p.on('error', (e) => gen === linkGen && snap.status !== 'live' && onFail?.(e));
   // The service that introduces people dropped us: sign in again (those already here don't notice).
@@ -1080,7 +1088,7 @@ function lead() {
     if ((!peer || peer.destroyed || peer.disconnected) && Date.now() - door > 30_000 && navigator.onLine !== false) {
       door = Date.now();
       if (peer && !peer.destroyed) peer.reconnect();
-      else openPeer(linkGen);
+      else void openPeer(linkGen);
     }
     // Offline: say so (the party waits for you, or goes on with the next person leading).
     const off = navigator.onLine === false || (!relay?.isUp() && ![...guests.values()].some((g) => g.conn.open));
@@ -1428,16 +1436,19 @@ function connectToHost(patient = false) {
     link.sendRaw('open');
   };
   // 1) Direct connection (fastest), when both networks allow it.
-  const p = (peer = new Peer({ debug: 0, config: RTC_CONFIG }));
-  p.on('error', (e: any) => {
-    if (String(e?.type ?? '') === 'peer-unavailable') noRoom = true;
-    void viaRelay(); // no use waiting for it
-  });
-  p.on('open', (id) => {
+  void peerLib().then((Lib) => {
     if (!current() || hostConn) return;
-    const conn = p.connect(directId(epoch), { reliable: true, serialization: 'json' });
-    conn.on('open', () => take(conn as unknown as Link, id));
-  });
+    const p = (peer = new Lib({ debug: 0, config: RTC_CONFIG }));
+    p.on('error', (e: any) => {
+      if (String(e?.type ?? '') === 'peer-unavailable') noRoom = true;
+      void viaRelay(); // no use waiting for it
+    });
+    p.on('open', (id) => {
+      if (!current() || hostConn) return;
+      const conn = p.connect(directId(epoch), { reliable: true, serialization: 'json' });
+      conn.on('open', () => take(conn as unknown as Link, id));
+    });
+  }).catch(() => void viaRelay());
   setTimeout(() => void viaRelay(), first ? DIRECT_WAIT_MS : 1500);
 }
 

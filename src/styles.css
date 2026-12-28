@@ -776,7 +776,6 @@ html.oled .modal-backdrop, html.oled .preview-sheet { backdrop-filter: none; bac
 .btn-link:hover { color: var(--text, #fff); text-decoration: underline; }
 .update-progress { display: flex; flex-direction: column; gap: 6px; }
 .update-progress.row-center { flex-direction: row; align-items: center; gap: 10px; }
-.update-feed { min-width: 260px; }
 
 /* ───────────── "Watch on" source picker ───────────── */
 .source-button { gap: 7px; max-width: 100%; }
@@ -2305,4 +2304,3 @@ html.bg-frost:not(.oled) .glass { background:
 .grid.updating, .disc-list.updating { opacity: 0.45; pointer-events: none; }
 .fp-done { display: flex; justify-content: flex-end; gap: 8px; position: sticky; bottom: 0; }
 @media (max-width: 760px) { .fp-done { bottom: 84px; } .fp-done .primary { flex: 1; } }
-.lib-chips { margin-top: 10px; }
