@@ -63,13 +63,27 @@ public class LuminaNativePlugin extends Plugin {
         if (base == null) base = getContext().getFilesDir();
         dlRoot = new File(base, "downloads");
         dlRoot.mkdirs();
-        server = new MediaServer(dlRoot, getContext().getCacheDir());
-        downloader = new Downloader(getContext(), dlRoot, task -> {
-            JSObject ev = new JSObject();
-            ev.put("task", task.toString());
-            notifyListeners("dlUpdate", ev);
-        });
+        // One of each for as long as the app runs. The screen can be closed and opened again while a download goes on:
+        // a second Downloader called that one interrupted, and the two wrote over each other's list.
+        current = this;
+        synchronized (LuminaNativePlugin.class) {
+            if (theDownloader == null) {
+                theServer = new MediaServer(dlRoot, getContext().getApplicationContext().getCacheDir());
+                theDownloader = new Downloader(getContext().getApplicationContext(), dlRoot, task -> {
+                    JSObject ev = new JSObject();
+                    ev.put("task", task.toString());
+                    LuminaNativePlugin now = current;
+                    if (now != null) now.notifyListeners("dlUpdate", ev);
+                });
+            }
+            server = theServer;
+            downloader = theDownloader;
+        }
     }
+    private static MediaServer theServer;
+    private static Downloader theDownloader;
+    /** The one belonging to the page that is open now. */
+    private static volatile LuminaNativePlugin current;
 
     // ───────────── What Lumina remembers (StoreFiles) ─────────────
     @PluginMethod

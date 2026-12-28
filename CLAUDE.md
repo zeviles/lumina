@@ -35,6 +35,8 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Not every relay keeps messages** (measured: both EMQX names take a retained message and forget it; HiveMQ and test.mosquitto.org hold it). A snapshot or invite only counts as left once `Relay.isKept` got it back from a relay; until then it is retried every minute and at the next start. `SyncWorker.java` checks the same way.
 - **What syncs**: every setting except those in `DEVICE_SETTINGS` (`state.ts`: text size, sidebar, background file, AniList client ID, update source), plus Auto/Manual per title. A changed switch goes out at once as a small `{t:'set'}` message. The newest change wins (stamps in `state.ts`), undoing included. 18+ isn't switched on from outside on a device with a PIN the sender doesn't know.
 - **Background**: Android `SyncWorker.java` (WorkManager, 15 min, plus once on leaving the app) only carries sealed bytes. Desktop: `closeToTray`, and closing waits up to 10 s (window hidden) until a relay holds the last copy (`app:closing`).
+- **Removals sync** (stamps in `state.ts`, `cloudSync.ts`): whatever is taken away (library, history, categories, repositories) must be stamped, or the other device brings it back.
+- **The place** goes out as a small message of its own (`…/n/<device>`), not with the whole library. **Without linked devices, an invite or the pairing page there is no relay connection** (`needed`): code that wants one calls `begin` first, as `createInvite` does.
 - **The pairing code never changes by itself** (updates, unlinking, being removed): only "New code" does it, after a question. Code, group and key also sit in the app's data file (`deviceLink`, `recoverDevices`) in case localStorage is lost. Never put that key in a backup file or in what syncs.
 - **localStorage is written late** (Chromium, seconds to a minute): an app killed soon after linking comes back with the old state. `at` in the device store says when the link last changed, and `recoverDevices` takes the newer of localStorage and `deviceLink`.
 - **Exact place** (`lib/spot.ts`): `WatchPos.t` and `ReadPos.page` + `y` (0 – 1 of the page, at the reading line a third of the way down). `noteSpot` writes it every second to a small file of its own (desktop `spot.json` through `store:spot`, Android the preference `spot`), `clearSpot` takes it away on a normal exit. One found by `takeSpot` at the start means an unexpected end: it's put in the store and `lib/lost.ts` offers to carry on. `carryOn(mediaId)` in `nav.ts` opens a title and starts it: `Units.tsx` picks it up with `takeCarry`.
@@ -50,6 +52,7 @@ Only when the owner says to release. One release covers Windows and Android; a r
 ## Downloads
 - **Engines**: `electron/main.ts` and `Downloader.java` (keep their rules the same) run two at a time; cancel and retry is pause and resume. The list lives in `src/lib/downloads.ts`.
 - **Errors**: a request carries every server of the episode (`stream` + `others`, order in `downloadOrder`). 429/503 means fewer requests at once and a pause; a server that stays refused is left for the next. Links that run out halfway stop the download, and `heal` in `downloads.ts` retries with fresh links, then from another source (not for a hand-picked one). `resumeSig` decides whether saved pieces still fit. Some servers label video pieces `text/html`: look at the bytes, not the label.
+- Android: one `Downloader` and `MediaServer` per process, not per screen (`LuminaNativePlugin.load`): the screen can be closed and opened again while downloads run. The list is written next to the old file and swapped in. `DownloadService` may only be stopped once its notification is up, and must stop in `onTimeout` (Android 15).
 - **Sub and Dub** of an episode can have the same length, quality and server, so `resumeSig` can't tell them apart: both `start`s make it invalid when the audio changes. Up to 1.0.13 the two were joined into one file.
 - **Whole series** (`src/lib/seriesDownload.ts`, dialog `SeriesDialog.tsx`, series listing `series.ts`): titles wait in `state.downloadQueue` (device only, not in backups). Video links expire, so an episode's links are only asked for when fewer than 4 downloads are active. Keeps 500 MB free.
 - **Size prediction** (`sizeEstimate.ts`): measured from a few pieces of a real stream, else from your own downloads, else usual sizes. `bestVariant` (`hls.ts` and `Hls.java`, keep both the same) applies the quality cap.
@@ -89,6 +92,13 @@ Only when the owner says to release. One release covers Windows and Android; a r
 
 ## AniList login between devices (`devices.ts`)
 - A linked device without a login asks (`ani?`); the one that has it needs your yes once per device, then answers (`ani!`) with the token sealed to a one-time ECDH key. Never put the token in a snapshot or any retained message. Logging out by hand sets `lumina.aniLoggedOut`, so it isn't fetched back.
+
+## Start and saving
+- **Never import `peerjs` at the top of a file**: loading it creates a WebRTC connection, and the first one blocks Windows for up to 4 s. Until 1.0.20 that was most of the start. `peerLib()` in `party.ts` loads it for a party. To find such things: CPU profile of the renderer from its first moment.
+- **Desktop data** (`lumina.json`): `writeStoreSoon` for ordinary saves (off the main thread's hands, `.bak` at most once a minute), `writeStoreNow` only when closing.
+- **Android data** (`StoreFiles.java`): one file per key in `files/store`, swapped in whole. Up to 1.0.20 it was Capacitor Preferences, one file rewritten for every change; `takeOver` moves that once and clears it after three days. Don't use `@capacitor/preferences` again.
+- **The page's process can end** (Android frees memory): `MainActivity` recreates the screen. Every other WebView needs `onRenderProcessGone` returning true, or Android closes the app.
+- **Pages of APK extensions** have addresses that stay the same (`ImageServer.register`, secret `img-salt`), only the port changes: both picture stores key them without it (`img <token>`).
 
 ## Watch parties (`src/lib/party.ts`)
 - People keep a `seat` and the join `order`. The leader leaving hands over to the next in order; a leader silent for 20 s is replaced by the next one that is provably online (its own relay messages come back). Every change of leader raises `epoch`; the higher epoch wins, so an old leader coming back becomes a guest. Only "End party" ends it.
@@ -149,6 +159,9 @@ Only when the owner says to release. One release covers Windows and Android; a r
 - **Loading order** (`pageLoader.ts`): the page on screen has the line to itself, then the next ones (1–4 at a time by speed). Don't add other preloading that competes with it. A page that failed is asked for again by itself (after 0.8 s, then every 4 s, 5 times at most). With a fast line the rest of the chapter goes into the picture store, only while nothing nearer is waiting.
 - **Back from the first page** opens the chapter before with `at: 'end'` (its last page, at the bottom); `settings.readerBackTo` changes that. Every way back goes through `step(-1)` / `pastStart`. The phone's or mouse's back button asks the reader first (`setReaderBack` in `nav.ts`).
 - Webtoon pages keep their room (`aspect-ratio`, the series' usual shape) before they load. Auto-next only starts after you moved in this chapter yourself, or going back would bounce forward.
+
+## Filters and lists
+- What you filtered, sorted and how far you scrolled belongs to the visit (`useKept`, `keptOf` in `nav.ts`): Back restores it, a new visit starts clean.
 
 ## Settings page (`src/pages/Settings.tsx`)
 

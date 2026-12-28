@@ -13,6 +13,7 @@ import com.getcapacitor.WebViewListener;
 public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        volumeKeys = null; // of the page before
         registerPlugin(LuminaNativePlugin.class);
         super.onCreate(savedInstanceState);
         // The phone's font size setting would otherwise stretch every label past the layout it was made for
@@ -26,7 +27,7 @@ public class MainActivity extends BridgeActivity {
                 // Right after starting: starting again would only go round in circles.
                 if (SystemClock.elapsedRealtime() - started < 10_000) return false;
                 pageGone = true;
-                if (inFront) startAgain();
+                if (inFront) recreate();
                 return true;
             }
         });
@@ -38,12 +39,6 @@ public class MainActivity extends BridgeActivity {
      * closes the whole app with it, running downloads too. Now those go on, and Lumina opens afresh when you come back.
      */
     private boolean pageGone = false;
-
-    private void startAgain() {
-        StoreFiles.get(this).flush(1500);
-        startActivity(Intent.makeRestartActivityTask(getComponentName()));
-        Runtime.getRuntime().exit(0);
-    }
 
     /** Lumina is on screen (the background new-episode check stays quiet then: the app checks itself). */
     static volatile boolean inFront = false;
@@ -85,7 +80,7 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         inFront = true;
-        if (pageGone) startAgain();
+        if (pageGone) getWindow().getDecorView().post(this::recreate);
     }
 
     /** Left the app or locked the screen: the system finishes syncing on its own. */
