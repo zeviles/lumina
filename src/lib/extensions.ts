@@ -60,7 +60,11 @@ function logError(id: string, method: string, args: unknown[], error: string) {
 }
 export function clearExtLog(id: string) {
   extLog = { ...extLog, [id]: [] };
-  localStorage.setItem(LOG_KEY, JSON.stringify(extLog));
+  try {
+    localStorage.setItem(LOG_KEY, JSON.stringify(extLog));
+  } catch {
+    /* storage full */
+  }
   logListeners.forEach((l) => l());
 }
 export const useExtLog = (id: string) =>
@@ -340,7 +344,7 @@ export function searchSource(id: string, query: string): Promise<ExtSearchItem[]
   const hit = searchCache.get(key);
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.p;
   const p = searchSourcePage(id, query).then((r) => r.items ?? []);
-  p.catch(() => searchCache.delete(key));
+  p.catch(() => searchCache.get(key)?.p === p && searchCache.delete(key));
   void p.then((l) => !l.length && setTimeout(() => searchCache.get(key)?.p === p && searchCache.delete(key), EMPTY_KEEP_MS), () => {});
   searchCache.set(key, { at: Date.now(), p });
   return p;
@@ -389,7 +393,7 @@ function shared<T>(key: string, ttl: number, run: () => Promise<T>, persist = fa
   if (hit && Date.now() - hit.at < ttl) return hit.p as Promise<T>;
   const p = run();
   memo.set(key, { at: Date.now(), p });
-  p.then((v) => persist && keep(key, v), () => memo.delete(key));
+  p.then((v) => persist && keep(key, v), () => memo.get(key)?.p === p && memo.delete(key));
   if (memo.size > 300) memo.delete(memo.keys().next().value!);
   return p;
 }
@@ -936,7 +940,7 @@ export async function measureStream(s: ExtStream, timeoutMs: number, given?: Abo
 const MEASURED_OK_MS = 90_000;
 const MEASURED_DEAD_MS = 45_000;
 const measured = new Map<string, { at: number; m: Measured | null }>();
-const measuring = new Map<string, Promise<Measured>>();
+const measuring = new Map<string, { p: Promise<Measured>; by?: AbortSignal }>();
 /** Checks still running for other things (the title's page, sources compared in the background). */
 const checks = new Set<AbortController>();
 /** An episode starts now: whatever is still being measured would take the connection from it. */
@@ -948,16 +952,24 @@ function measureOnce(s: ExtStream, timeoutMs: number, given?: AbortSignal): Prom
   const key = measureKey(s);
   const c = measured.get(key);
   if (c && Date.now() - c.at < (c.m ? MEASURED_OK_MS : MEASURED_DEAD_MS)) return c.m ? Promise.resolve(c.m) : Promise.reject(new Error('dead a moment ago'));
-  let p = measuring.get(key);
-  if (!p) {
-    p = measureStream(s, timeoutMs, given);
-    measuring.set(key, p);
+  const under = measuring.get(key);
+  // Whoever started it may stop it (an episode opens): that says nothing about the mirror, so it's measured for us then.
+  if (under)
+    return under.p.catch((e) => {
+      if (!under.by?.aborted || given?.aborted) throw e;
+      if (measuring.get(key) === under) measuring.delete(key);
+      return measureOnce(s, timeoutMs, given);
+    });
+  const p = measureStream(s, timeoutMs, given);
+  const mine = { p, by: given };
+  measuring.set(key, mine);
+  {
     p.then(
       (m) => measured.set(key, { at: Date.now(), m }),
       // Offline isn't the mirror's fault, nor is running out of time next to a video that takes the whole line: not
       // remembered as dead.
       (e) => navigator.onLine !== false && !given?.aborted && !(watching && e?.name === 'AbortError') && measured.set(key, { at: Date.now(), m: null }),
-    ).finally(() => measuring.delete(key));
+    ).finally(() => measuring.get(key) === mine && measuring.delete(key));
     if (measured.size > 300) measured.delete(measured.keys().next().value!);
   }
   return p;

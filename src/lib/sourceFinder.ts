@@ -365,7 +365,13 @@ const trials = (): string[] => {
     return [];
   }
 };
-const setTrials = (ids: string[]) => localStorage.setItem(TRIALS_KEY, JSON.stringify([...new Set(ids)]));
+const setTrials = (ids: string[]) => {
+  try {
+    localStorage.setItem(TRIALS_KEY, JSON.stringify([...new Set(ids)]));
+  } catch {
+    /* storage full: they're removed when their check ends */
+  }
+};
 /** About to be trial-installed: removed at the next start if the app closes before you decide. */
 export const addTrial = (id: string) => setTrials([...trials(), id]);
 /** Removes a trial extension (unless you've installed it for real since). */
@@ -417,6 +423,8 @@ async function tryOut(meta: ExtMeta, media: Media, kind: 'anime' | 'manga', aliv
   let over = false;
   const run = async (): Promise<RepoFind | null> => {
     const installed = (await window.lumina.ext.install(meta))[meta.id];
+    // It arrived after its time was up: gone again, or it stayed on the disk for good.
+    if (over && !getState().installed[meta.id]) void window.lumina.ext.uninstall(meta.id).catch(() => {});
     if (!installed || !alive() || over) return null;
     // By name, or (anime) cut out of an earlier season this extension lists, like the installed ones.
     const [named, slice] = await Promise.all([

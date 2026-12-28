@@ -30,7 +30,7 @@ function historyOf(kind: MediaKind): HistoryItem[] {
 
 // Titles watched straight from a source (Sources tab) have no AniList id. Find it by name, once, so they
 // count for recommendations too. Cached on the device: title → id (0 = not found).
-const LINK_KEY = 'lumina.titleLinks.v1';
+const LINK_KEY = 'lumina.titleLinks.v2';
 function linkCache(): Record<string, number> {
   try {
     return JSON.parse(localStorage.getItem(LINK_KEY) || '{}');
@@ -46,9 +46,11 @@ async function linkSourceTitles(kind: MediaKind): Promise<HistoryItem[]> {
   const todo = [...new Set(src.map((h) => h.title))].filter((t) => !(norm(t) in cache)).slice(0, 12);
   if (todo.length) {
     const type = kind === 'manga' ? 'MANGA' : 'ANIME';
-    const q = `query { ${todo.map((t, i) => `t${i}: Media(search: ${JSON.stringify(t)}, type: ${type}) { id }`).join(' ')} }`;
-    const data = await gql<Record<string, { id: number } | null>>(q).catch(() => ({}) as Record<string, { id: number } | null>);
-    todo.forEach((t, i) => (cache[norm(t)] = data[`t${i}`]?.id ?? 0));
+    // As lists: with `Media(search: …)` one unknown title makes AniList answer "Not Found" for all of them.
+    const q = `query { ${todo.map((t, i) => `t${i}: Page(perPage: 1) { media(search: ${JSON.stringify(t)}, type: ${type}) { id } }`).join(' ')} }`;
+    const data = await gql<Record<string, { media: { id: number }[] }>>(q).catch(() => null);
+    // No answer isn't "not found": asked again next time.
+    if (data) todo.forEach((t, i) => (cache[norm(t)] = data[`t${i}`]?.media[0]?.id ?? 0));
     try {
       localStorage.setItem(LINK_KEY, JSON.stringify(cache));
     } catch {
@@ -76,8 +78,13 @@ function keepMedia(list: Media[]) {
     const { id, idMal, title, coverImage, type, episodes, chapters, format, status, season, seasonYear, averageScore, genres, tags, isAdult, nextAiringEpisode, mediaListEntry } = m as any;
     all[id] = { id, idMal, title, coverImage, type, episodes, chapters, format, status, season, seasonYear, averageScore, genres, tags, isAdult, nextAiringEpisode, mediaListEntry } as Media;
   }
+  // Too many: the ones the row doesn't use go. (Object keys that are numbers come in number order, not oldest first.)
   const ids = Object.keys(all);
-  if (ids.length > 300) for (const k of ids.slice(0, ids.length - 300)) delete all[Number(k)];
+  if (ids.length > 300) {
+    const used = new Set([...list.map((m) => m.id), ...getState().history.slice(0, 80).map((h) => h.mediaId)]);
+    const spare = ids.filter((k) => !used.has(Number(k)));
+    for (const k of [...spare, ...ids.filter((k) => used.has(Number(k)))].slice(0, ids.length - 300)) delete all[Number(k)];
+  }
   try {
     localStorage.setItem(CONT_MEDIA, JSON.stringify(all));
   } catch {
@@ -333,20 +340,16 @@ export async function recommendFor(kind: MediaKind, fresh = false): Promise<Reco
   }
 
   const ids = [...seeds.map((s) => s.id), ...[...dropped].slice(0, 5)];
-  const q = `query { ${ids
-    .map(
-      (id, i) =>
-        `s${i}: Media(id: ${id}) { id genres recommendations(perPage: 14, sort: RATING_DESC) { nodes { rating mediaRecommendation { ${CARD_FIELDS} } } } }`,
-    )
-    .join('\n')} }`;
-  type R = { id: number; genres: string[]; recommendations: { nodes: { rating: number; mediaRecommendation: Media | null }[] } } | null;
-  const data = await gql<Record<string, R>>(q);
+  // As one list: a title AniList has taken out since would fail the whole question otherwise.
+  const q = `query ($ids: [Int]) { Page(perPage: 25) { media(id_in: $ids) { id genres recommendations(perPage: 14, sort: RATING_DESC) { nodes { rating mediaRecommendation { ${CARD_FIELDS} } } } } } }`;
+  type R = { id: number; genres: string[]; recommendations: { nodes: { rating: number; mediaRecommendation: Media | null }[] } };
+  const data = new Map((await gql<{ Page: { media: R[] } }>(q, { ids })).Page.media.map((r) => [r.id, r]));
 
   // Taste profile: genres of what you liked, minus genres of what you dropped.
   const genreW = new Map<string, number>();
   const seedW = new Map(seeds.map((s) => [s.id, s.weight]));
-  ids.forEach((id, i) => {
-    const r = data[`s${i}`];
+  ids.forEach((id) => {
+    const r = data.get(id);
     if (!r) return;
     const w = dropped.has(id) && !seedW.has(id) ? -0.6 : seedW.get(id) ?? 0;
     for (const g of r.genres ?? []) genreW.set(g, (genreW.get(g) ?? 0) + w);
@@ -354,8 +357,8 @@ export async function recommendFor(kind: MediaKind, fresh = false): Promise<Reco
   const maxG = Math.max(1, ...[...genreW.values()].map(Math.abs));
 
   const scored = new Map<number, { m: Media; score: number; from: Set<string> }>();
-  ids.forEach((id, i) => {
-    const r = data[`s${i}`];
+  ids.forEach((id) => {
+    const r = data.get(id);
     const w = seedW.get(id);
     if (!r || !w) return; // dropped titles only shape the genre profile
     const seedTitle = seeds.find((s) => s.id === id)?.title ?? '';

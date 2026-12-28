@@ -80,6 +80,7 @@ export function AnimePage({ id }: { id: number }) {
   useAppState((s) => s.settings.blockedTags);
   usePageKind(media ? (isManga(media) ? 'manga' : 'anime') : null);
 
+  const asked = useRef(0);
   const load = useCallback(
     (fresh = false) => {
       setError('');
@@ -88,10 +89,14 @@ export function AnimePage({ id }: { id: number }) {
         setEntry(m.mediaListEntry ?? null);
       };
       // A saved copy shows at once; AniList's fresh answer replaces it in place when it arrives.
-      fetchMedia(id, fresh, fill).then(fill, (e) => setError(e.message));
+      const mine = ++asked.current;
+      const now = (m: MediaDetail) => void (mine === asked.current && fill(m));
+      fetchMedia(id, fresh, now).then(now, (e) => mine === asked.current && setError(e.message));
     },
     [id],
   );
+  // Gone from this title: its late answer doesn't replace the next one's.
+  useEffect(() => () => void asked.current++, [id]);
   useEffect(() => {
     const on = (ev: Event) => {
       const d = (ev as CustomEvent<{ mediaId: number; entry: ListEntry | null }>).detail;
@@ -291,6 +296,28 @@ const fromInput = (s: string): FuzzyDate | null => {
   return { year: y, month: m, day: d };
 };
 
+/** Saved once a whole date is there: while a year is typed the box already says 0002, 0020 and 0202. */
+function DateInput({ value, disabled, onSave }: { value: string; disabled: boolean; onSave: (v: string) => void }) {
+  const [typed, setTyped] = useState<string | null>(null);
+  useEffect(() => setTyped(null), [value]);
+  return (
+    <input
+      type="date"
+      value={typed ?? value}
+      disabled={disabled}
+      onChange={(e) => {
+        const v = e.target.value;
+        setTyped(v);
+        if (v && Number(v.slice(0, 4)) >= 1900 && v !== value) onSave(v);
+      }}
+      onBlur={(e) => {
+        if (!e.target.value && !e.target.validity.badInput && value) onSave('');
+        setTyped(null);
+      }}
+    />
+  );
+}
+
 function Tracker({ media, entry, onChange, kind }: { media: MediaDetail; entry: ListEntry | null; onChange: (e: ListEntry | null) => void; kind: MediaKind }) {
   const [busy, setBusy] = useState(false);
   const total = unitCount(media);
@@ -308,6 +335,15 @@ function Tracker({ media, entry, onChange, kind }: { media: MediaDetail; entry: 
     }
   };
   const save = (patch: Parameters<typeof saveEntry>[1]) => run(() => saveEntry(media.id, patch, entry));
+  // What is being typed or slid, until it's saved. Only a change is sent: looking at a field must not add the title to a list.
+  const [progress, setTyped] = useState<string | null>(null);
+  const [repeat, setRepeat] = useState<string | null>(null);
+  const [score, setScore] = useState<number | null>(null);
+  const saveScore = () => {
+    if (score === null || busy) return;
+    if (score !== (entry?.score ?? 0)) void save({ score }).then(() => setScore(null));
+    else setScore(null);
+  };
   const setStatus = (v: string) => {
     if (v === 'NONE') {
       if (entry?.id) void run(async () => (await deleteEntry(entry.id), null));
@@ -355,9 +391,14 @@ function Tracker({ media, entry, onChange, kind }: { media: MediaDetail; entry: 
               type="number"
               min={0}
               max={total ?? undefined}
-              value={entry?.progress ?? 0}
-              onChange={(e) => onChange(entry ? { ...entry, progress: Number(e.target.value) } : entry)}
-              onBlur={(e) => setProgress(Number(e.target.value))}
+              value={progress ?? entry?.progress ?? 0}
+              disabled={busy}
+              onChange={(e) => setTyped(e.target.value)}
+              onBlur={() => {
+                if (progress !== null && Number(progress) !== (entry?.progress ?? 0)) setProgress(Math.floor(Number(progress) || 0));
+                setTyped(null);
+              }}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
             />
             <span className="muted">
               {unit}
@@ -374,32 +415,38 @@ function Tracker({ media, entry, onChange, kind }: { media: MediaDetail; entry: 
               min={0}
               max={10}
               step={0.5}
-              value={entry?.score ?? 0}
+              value={score ?? entry?.score ?? 0}
               disabled={busy}
-              onChange={(e) => onChange({ ...(entry ?? { id: 0, progress: 0, status: 'PLANNING' }), score: Number(e.target.value) })}
-              onPointerUp={(e) => void save({ score: Number((e.target as HTMLInputElement).value) })}
-              onKeyUp={(e) => void save({ score: Number((e.target as HTMLInputElement).value) })}
+              onChange={(e) => setScore(Number(e.target.value))}
+              onPointerUp={saveScore}
+              onKeyUp={saveScore}
+              onBlur={saveScore}
             />
-            <b>{entry?.score ? entry.score.toFixed(1) : '–'}</b>
+            <b>{(score ?? entry?.score) ? (score ?? entry?.score)!.toFixed(1) : '–'}</b>
             <span className="muted">/ 10</span>
           </div>
         </label>
         <label>
           Started
-          <input type="date" value={toInput(entry?.startedAt)} disabled={busy} onChange={(e) => void save({ startedAt: fromInput(e.target.value) })} />
+          <DateInput value={toInput(entry?.startedAt)} disabled={busy} onSave={(v) => void save({ startedAt: fromInput(v) })} />
         </label>
         <label>
           Finished
-          <input type="date" value={toInput(entry?.completedAt)} disabled={busy} onChange={(e) => void save({ completedAt: fromInput(e.target.value) })} />
+          <DateInput value={toInput(entry?.completedAt)} disabled={busy} onSave={(v) => void save({ completedAt: fromInput(v) })} />
         </label>
         <label>
           {kind === 'manga' ? 'Rereads' : 'Rewatches'}
           <input
             type="number"
             min={0}
-            value={entry?.repeat ?? 0}
+            value={repeat ?? entry?.repeat ?? 0}
             disabled={busy}
-            onChange={(e) => void save({ repeat: Math.max(0, Number(e.target.value)) })}
+            onChange={(e) => setRepeat(e.target.value)}
+            onBlur={() => {
+              if (repeat !== null && Number(repeat) !== (entry?.repeat ?? 0)) void save({ repeat: Math.max(0, Math.floor(Number(repeat) || 0)) });
+              setRepeat(null);
+            }}
+            onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
           />
         </label>
       </div>
@@ -783,10 +830,12 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
     if (recheck.current.has(tag)) return;
     recheck.current.add(tag);
     let alive = true;
+    let looked = false;
     const linked = mapping;
     void (k === 'manga' ? sourceChapters(extId, linked.itemId) : sourceEpisodes(extId, linked.itemId, audio)).then(
       async (list) => {
         if (!alive) return;
+        looked = !!list?.length || looked;
         if (list?.length) {
           if (k === 'manga' || linked.by === 'you' || (await rightEntry(media, linked, list as ExtEpisode[], extId, audio)) || !alive) return;
           if (dropLink(media.id, linked)) setAutoRound((n) => n + 1);
@@ -804,10 +853,11 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         tried.current.delete(media.id); // look on the other sources again too
         setState('mappings', all);
       },
-      () => {}, // an error isn't "empty": the list shows it, and Retry is there
+      () => void (looked = true), // an error isn't "empty": the list shows it, and Retry is there
     );
     return () => {
       alive = false;
+      if (!looked) recheck.current.delete(tag); // left before it answered
     };
   }, [kind, mapping, extId, media, audio]);
   // A link that doesn't line up with AniList is fixed up, for episodes and chapters alike: a split season
@@ -858,6 +908,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   };
   /** Titles already looked for on the other sources (once each, so a source you pick yourself stays picked). */
   const tried = useRef(new Set<number>());
+  const cutShort = useRef('');
   /** Manga no installed source had when they raced: looked for the thorough way. */
   const raced = useRef(new Set<number>());
   const [autoError, setAutoError] = useState('');
@@ -878,6 +929,10 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   useEffect(() => {
     if (!extId || mapping || cleared !== media.id) return;
     let alive = true;
+    const tag = `${media.id}|${extId}`;
+    // Cut short because more became known about the title (not because you chose another source): asked again in full.
+    if (cutShort.current === tag) tried.current.delete(media.id);
+    cutShort.current = '';
     setAutoState('searching');
     setAutoError('');
     setSuggest([]);
@@ -959,12 +1014,14 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
       // Not on this source: the other installed sources (already searching), then the extensions in your repositories.
       if (!tried.current.has(media.id)) {
         tried.current.add(media.id);
+        cutShort.current = tag;
         setAutoState('elsewhere');
         const s = getState();
         const kindKey = kind === 'manga' ? 'manga' : 'anime';
         // Already matched on another source: just use that.
         const known = sources.find((o) => o.id !== extId && findMapping(s.mappings, media.id, o.id, s.settings.audio, kindKey));
         if (known) {
+          cutShort.current = '';
           if (alive) setExtId(known.id);
           return;
         }
@@ -1001,11 +1058,13 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           return;
         }
         if (found) {
+          cutShort.current = '';
           setOffer(found);
           setAutoState('offer');
           return;
         }
       }
+      cutShort.current = '';
       // No sure match: offer the closest results to pick with one click.
       setSuggest(rankMatches([...pool.values()], media, getState().settings.audio).slice(0, 4).map((x) => x.item));
       setAutoState('failed');

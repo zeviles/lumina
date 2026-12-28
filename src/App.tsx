@@ -29,7 +29,6 @@ import { PartyPanel } from './components/PartyPanel';
 import { joinParty, lastParty, partyClosing, usePartyState } from './lib/party';
 import { beforeClose } from './lib/closing';
 import { Home } from './pages/Home';
-import { useDownloadTasks } from './lib/downloads';
 // Only Home is in the start-up bundle; every other page loads the first time it opens (and all of them are
 // fetched quietly a few seconds after start, so opening one later is still instant). The app opens faster,
 // most of all on slower phones.
@@ -69,7 +68,7 @@ setTimeout(() => void loadPlayer().then(loadReader).catch(() => {}), 2500);
 import { KindToggle, Spinner } from './components/ui';
 import { likelyFirst } from './lib/autoSource';
 import { setWatching, warmExtensions } from './lib/extensions';
-import { retryFailed } from './lib/downloads';
+import { retryFailed, useActiveDownloads } from './lib/downloads';
 import { startOfflineProgress } from './lib/offlineProgress';
 import { startDownloadCleanup } from './lib/downloadRules';
 import { startSeriesQueue } from './lib/seriesDownload';
@@ -270,8 +269,7 @@ export function App() {
   const contentRef = useRef<HTMLElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const [q, setQ] = useState('');
-  const tasks = useDownloadTasks();
-  const activeDownloads = tasks.filter((t) => t.status === 'downloading' || t.status === 'queued').length;
+  const activeDownloads = useActiveDownloads();
   const extUpd = extUpdates(installed, repoData).length;
   const bgColors = useAppearance();
   useBackgroundJobs();
@@ -417,7 +415,7 @@ export function App() {
             {pending} change{pending > 1 ? 's' : ''} waiting to sync
           </div>
         )}
-        <button className="account-chip" onClick={() => navigate(auth ? { name: 'library' } : { name: 'settings' })}>
+        <button className="account-chip" onClick={() => navigate(auth ? { name: 'library' } : { name: 'settings', tab: 'account' })}>
           {pic ? <img src={pic} alt="" referrerPolicy="no-referrer" /> : <span className="avatar-ph">AL</span>}
           <span className="account-text">
             <b>{auth ? auth.user.name : 'Log in'}</b>

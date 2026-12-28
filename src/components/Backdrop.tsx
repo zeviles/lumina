@@ -206,8 +206,8 @@ function MediaBackdrop({ moving, onMissing }: { moving: boolean; onMissing: () =
 
 export function Backdrop({ colors }: { colors: string[] }) {
   const s = useAppState((st) => st.settings);
-  const reading = usePlayer();
-  const watching = useReader();
+  const watching = usePlayer();
+  const reading = useReader();
   const covered = !!reading || !!watching;
   const [noGl, setNoGl] = useState(false);
   const [noMedia, setNoMedia] = useState(false);

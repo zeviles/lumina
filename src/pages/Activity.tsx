@@ -3,7 +3,7 @@ import { SourceImg } from '../components/Cover';
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
 import { navigate, useKept } from '../nav';
 import { useState } from 'react';
-import { setState, updateSettings, useAppState, type HistoryItem } from '../state';
+import { removeHistory, setState, updateSettings, useAppState, type HistoryItem } from '../state';
 import { cx } from '../lib/util';
 import { episodeLabel } from '../lib/episodeMeta';
 import { Empty, Spinner } from '../components/ui';
@@ -52,9 +52,9 @@ export function Updates() {
       ) : (
         <div className="activity-list">
           {updates.map((u) => {
-            const src = Object.values(local).find((e) => e.key === u.key);
+            const src = local[u.key];
             return (
-              <button key={`${u.mediaId}:${u.extId}`} className="activity glass" onClick={() => openTitle(u.mediaId, src?.extId, src?.itemId, u.title, u.cover)}>
+              <button key={`${u.mediaId}:${u.extId}`} className="activity glass" onClick={() => openTitle(u.mediaId, src?.extId ?? u.extId, src?.itemId ?? u.itemId, u.title, u.cover)}>
                 <SourceImg src={u.cover} wide={46} />
                 <div>
                   <b>{u.title}</b>
@@ -81,7 +81,7 @@ export function History() {
   const [only, setOnly] = useKept('only', '');
   const [text, setText] = useKept('text', '');
   const words = text.trim().toLowerCase();
-  const remove = (h: HistoryItem) => setState('history', history.filter((x) => x.key !== h.key));
+  const remove = (h: HistoryItem) => removeHistory((x) => x.key === h.key);
   const nameOf = (id?: string) => (id ? installed[id]?.name ?? id : 'Downloads / other');
 
   // History per source, for the "By source" panel.
@@ -92,7 +92,7 @@ export function History() {
 
   const clearSource = (id: string) => {
     if (!confirm(`Delete all history from ${nameOf(id)}?`)) return;
-    setState('history', history.filter((h) => (h.extId ?? '') !== id));
+    removeHistory((h) => (h.extId ?? '') === id);
     if (only === id) setOnly('');
   };
   const toggleHidden = (id: string) =>
@@ -117,7 +117,7 @@ export function History() {
             </button>
           )}
           {history.length > 0 && (
-            <button className="btn sm glass" onClick={() => confirm('Clear all history?') && setState('history', [])}>
+            <button className="btn sm glass" onClick={() => confirm('Clear all history?') && removeHistory(() => true)}>
               Clear all
             </button>
           )}

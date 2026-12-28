@@ -273,7 +273,13 @@ export async function applySort(plan: SortPlan, onProgress?: (done: number, of: 
       }
     }
   if (placed.size) setState('entryCategories', ec);
-  const save = () => localStorage.setItem(DONE_KEY, JSON.stringify(done));
+  const save = () => {
+    try {
+      localStorage.setItem(DONE_KEY, JSON.stringify(done));
+    } catch {
+      /* storage full */
+    }
+  };
   save();
   let n = 0;
   for (const [key, names] of remote) {

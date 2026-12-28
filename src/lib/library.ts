@@ -1,6 +1,6 @@
 // Local library, categories, update checks and backups.
 import { useSyncExternalStore } from 'react';
-import { BACKUP_KEYS, getState, isExtOff, setState, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
+import { BACKUP_KEYS, getState, isExtOff, setState, stampNow, withoutStamps, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
 import { findMapping, sourceChapters, sourceEpisodes, supports } from './extensions';
 import { toast } from './toast';
 
@@ -19,6 +19,7 @@ export function setLocalList(key: string, list: LocalEntry['list']) {
 export function removeFromLibrary(key: string) {
   const next = { ...getState().localLibrary };
   delete next[key];
+  stampNow('-l:' + key);
   setState('localLibrary', next);
 }
 
@@ -33,6 +34,7 @@ export function updateCategory(id: string, patch: Partial<Category>) {
 }
 export function deleteCategory(id: string) {
   const s = getState();
+  stampNow('-c:' + id);
   setState('categories', s.categories.filter((c) => c.id !== id));
   const ec: Record<string, string[]> = {};
   for (const [k, v] of Object.entries(s.entryCategories)) {
@@ -78,7 +80,7 @@ function trackedTitles(): Tracked[] {
       extId = s.preferredSource[e.mediaId];
       itemId = extId ? findMapping(s.mappings, e.mediaId, extId, s.settings.audio, e.kind === 'manga' ? 'manga' : 'anime')?.itemId : undefined;
     }
-    if (!extId || !itemId || !s.installed[extId]) continue;
+    if (!extId || !itemId || !s.installed[extId] || isExtOff(s, extId)) continue;
     out.set(`${e.mediaId}:${extId}`, { key: e.key, mediaId: e.mediaId, kind: e.kind, title: e.title, cover: e.cover, extId, itemId });
   }
   // Titles you are watching / reading from a source (picked a source on the title page).
@@ -87,7 +89,7 @@ function trackedTitles(): Tracked[] {
     const m = findMapping(s.mappings, mediaId, extId, s.settings.audio, hk === 'manga' ? 'manga' : 'anime');
     const meta = s.installed[extId];
     const k = `${mediaId}:${extId}`;
-    if (!m || !meta || out.has(k)) continue;
+    if (!m || !meta || out.has(k) || isExtOff(s, extId)) continue;
     const hist = s.history.find((h) => h.mediaId === Number(mediaId));
     if (!hist) continue; // only titles you've actually started
     out.set(k, {
@@ -175,7 +177,7 @@ export async function checkLibraryUpdates(notify = true): Promise<number> {
           const more = prev !== undefined ? count - prev : 0;
           const newer = prevLatest !== undefined ? Math.floor(latest) - Math.floor(prevLatest) : 0;
           if (more > 0 || newer > 0) {
-            found.push({ key: t.key, mediaId: t.mediaId, kind: t.kind, title: t.title, cover: t.cover, count: Math.max(more, newer), latest, extId: t.extId, at: Date.now() });
+            found.push({ key: t.key, mediaId: t.mediaId, kind: t.kind, title: t.title, cover: t.cover, count: Math.max(more, newer), latest, extId: t.extId, itemId: t.itemId, at: Date.now() });
           }
           if (count > 0) setState('knownCounts', { ...getState().knownCounts, [ck]: count, [`${ck}#n`]: latest });
         } catch {
@@ -274,6 +276,8 @@ export async function restoreBackup(text: string, password?: string): Promise<{ 
   for (const k of BACKUP_KEYS) {
     if (!(k in data) || k === 'installed') continue;
     if (k === 'settings') setState('settings', { ...keep.settings, ...data.settings, pinHash: keep.settings.pinHash });
+    // What the backup doesn't have wasn't removed by you: your other devices keep theirs.
+    else if (k === 'categories' || k === 'entryCategories') withoutStamps(() => setState(k, data[k]));
     else setState(k, data[k] as AppState[typeof k]);
   }
   // Reinstall the extensions (their code isn't in the backup).

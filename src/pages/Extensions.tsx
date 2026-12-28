@@ -23,9 +23,6 @@ type TypeFilter = 'all' | 'anime' | 'manga';
 const BUILTIN = 'builtin:sample-repo';
 const repoLabel = (url: string) => (url === BUILTIN ? 'Built-in sample repository' : url);
 const TYPE_LABEL: Record<ContentType, string> = { anime: 'Anime', manga: 'Manga', multi: 'Anime + Manga' };
-/** Aniyomi (anime) and Mihon (manga) APKs run on the desktop through the Java bridge; not on Android yet. */
-/** APK extensions run everywhere now: through the bridge on PC, natively on Android. */
-const runsApk = (e: ExtMeta) => !!e.apk;
 
 export function Extensions() {
   const installed = useAppState((s) => s.installed);
@@ -198,14 +195,6 @@ export function Extensions() {
                 )}
               </div>
             </>
-          ) : e.apk && runsApk(e) ? (
-            <button className="btn sm primary" onClick={() => install(e)}>
-              Install
-            </button>
-          ) : e.apk ? (
-            <button className="btn sm glass" title={`Download it to install in ${e.apk}.`} onClick={() => window.lumina.openExternal(e.script)}>
-              <IExternal size={14} /> Download
-            </button>
           ) : (
             <button className="btn sm primary" onClick={() => install(e)}>
               Install
@@ -289,7 +278,7 @@ export function Extensions() {
         <>
           {tab === 'available' && repoData?.some((r) => r.error) && (
             <div className="warn-box glass small">
-              <IWarn size={16} /> Some repositories couldn’t be loaded. See the Repositories tab for details.
+              <IWarn size={16} /> Some repositories couldn’t be loaded. See the Repos tab for details.
             </div>
           )}
           {(adult.length > 0 && showAdult) && (
@@ -577,7 +566,7 @@ function ExtSettings({ meta, onClose }: { meta: ExtMeta; onClose: () => void }) 
             <label key={f.key} className={cx('field', f.type === 'toggle' && 'row')}>
               <span>{f.label}</span>
               {f.type === 'toggle' ? (
-                <Toggle checked={!!values[f.key]} onChange={(v) => setValues({ ...values, [f.key]: v })} />
+                <Toggle checked={!!(values[f.key] ?? f.default)} onChange={(v) => setValues({ ...values, [f.key]: v })} />
               ) : (
                 <input
                   className="input glass"
@@ -707,7 +696,7 @@ function LazyList({ items, render }: { items: ExtMeta[]; render: (e: ExtMeta) =>
     }, { rootMargin: '600px' });
     io.observe(el);
     return () => io.disconnect();
-  }, [limit >= items.length]);
+  }, [limit, items.length]); // watched anew after each batch: on a big screen the end may still be in view
   return (
     <>
       <div className="ext-list">{items.slice(0, limit).map(render)}</div>
@@ -726,7 +715,7 @@ function SyncBar() {
     return (
       <div className="sync-bar glass">
         <span>Log in to AniList and your extensions follow you to your phone, PC and tablet.</span>
-        <button className="btn sm glass" onClick={() => navigate({ name: 'settings', tab: 'content' })}>
+        <button className="btn sm glass" onClick={() => navigate({ name: 'settings', tab: 'account' })}>
           Log in
         </button>
       </div>

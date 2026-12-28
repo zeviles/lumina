@@ -24,6 +24,9 @@ import { useVolumeData, volumeCover, volumeOf } from '../lib/volumes';
 
 const sortByNumber = <T extends { number: number }>(list: T[] | undefined | null) => (list ? [...list].sort((a, b) => a.number - b.number) : null);
 
+/** Watched or read by the count. A prologue numbered 0 isn't, before you have started. */
+const past = (n: number, progress: number) => progress > 0 && n <= progress;
+
 /** The download button of one episode/chapter: shows whether it's saved, saving, or failed (tap to retry). */
 function UnitDownload({ task, onClick }: { task?: DownloadTask; onClick: () => void }) {
   if (task?.status === 'done')
@@ -150,7 +153,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   useEffect(() => () => clearTimeout(warmTimer.current), []);
   useEffect(() => {
     if (!episodes?.length) return;
-    const next = episodes.find((e) => e.number > t.progress) ?? episodes[0];
+    const next = episodes.find((e) => !past(e.number, t.progress)) ?? episodes[0];
     // Its links, and (not on mobile data) which of its servers plays best right now, and the first piece of it.
     const timer = setTimeout(() => {
       if (!roomy()) return void sourceStreams(t.extId, next.id, audio).catch(() => {});
@@ -214,7 +217,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   if (!episodes) return <div className="center-pad"><Spinner /></div>;
   if (!episodes.length) return <div className="center-pad muted">This source has no episodes for this title.</div>;
 
-  const nextIdx = episodes.findIndex((e) => e.number > t.progress);
+  const nextIdx = episodes.findIndex((e) => !past(e.number, t.progress));
   // The episode you stopped part-way through most recently (same rule the player uses to resume).
   let resumeIdx = -1;
   let resumeAt = 0;
@@ -266,7 +269,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
       <div className="ep-grid">
         {(shown ?? episodes).map((ep, i) => {
           const w = watch[`${t.mediaId}:${ep.number}`];
-          const watched = ep.number <= t.progress || !!w?.c;
+          const watched = past(ep.number, t.progress) || !!w?.c;
           const missingAudio = ep.audio && !ep.audio.includes(audio);
           return (
             <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)} onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ep, 180)} onPointerLeave={() => clearTimeout(warmTimer.current)} onPointerDown={() => warm(ep)}>
@@ -362,14 +365,14 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
     chapters.forEach((c, i) => {
       const p = readPos[`${t.mediaId}:c${c.number}`];
       // One you had already read is only carried on with when you opened it again lately.
-      if (!p || p.at <= newest || (c.number <= t.progress && Date.now() - p.at > 14 * 86400_000)) return;
+      if (!p || p.at <= newest || (past(c.number, t.progress) && Date.now() - p.at > 14 * 86400_000)) return;
       newest = p.at;
       const over = p.page >= p.total - 1 && !(p.y != null && p.y < 0.9);
       part = over ? -1 : i;
       done = over ? i : -1;
     });
     if (part >= 0) return part;
-    return Math.max(chapters.findIndex((c) => c.number > t.progress), done >= 0 && done + 1 < chapters.length ? done + 1 : -1);
+    return Math.max(chapters.findIndex((c) => !past(c.number, t.progress)), done >= 0 && done + 1 < chapters.length ? done + 1 : -1);
   }, [chapters, readPos, t.mediaId, t.progress]);
 
   // The chapter you'll most likely open is got ready as soon as the list is here: its pages then show at once. Others when
@@ -425,10 +428,10 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
   if (!chapters) return <div className="center-pad"><Spinner /></div>;
   if (!chapters.length) return <div className="center-pad muted">This source has no chapters for this title.</div>;
 
-  const nextIdx = chapters.findIndex((c) => c.number > t.progress);
+  const nextIdx = chapters.findIndex((c) => !past(c.number, t.progress));
   const contPos = contAt >= 0 ? readPos[`${t.mediaId}:c${chapters[contAt].number}`] : undefined;
   const q = find.trim().toLowerCase();
-  const isRead = (c: ExtChapter) => c.number <= t.progress;
+  const isRead = (c: ExtChapter) => past(c.number, t.progress);
   const sorters: Record<ChSort, (x: ExtChapter, y: ExtChapter) => number> = {
     newest: (x, y) => y.number - x.number,
     oldest: (x, y) => x.number - y.number,

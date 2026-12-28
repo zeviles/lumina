@@ -192,7 +192,7 @@ export function Player(props: PlayerProps) {
   const hasPrev = online ? props.index > 0 : queueIdx > 0;
   // The next episode is the next *number*: sources that list an episode twice (two cuts, a re-upload) used to
   // send "next" back into the same episode, so the last one seemed to loop.
-  const nextIndex = online ? props.episodes.findIndex((e, i) => i > props.index && Math.floor(e.number) > Math.floor(epNumber)) : -1;
+  const nextIndex = online ? props.episodes.findIndex((e, i) => i > props.index && e.number > epNumber) : -1;
   const hasNext = online ? nextIndex >= 0 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
   /** The last episode of the season (AniList's count), even if the source lists more after it. */
   const seasonEnd = !!totalEpisodes && Math.floor(epNumber) >= totalEpisodes;
@@ -337,8 +337,10 @@ export function Player(props: PlayerProps) {
   /** Another source that has this episode and was seen playing well, kept ready for when this one fails. */
   const standby = useRef<{ key: string; at: number; found: FoundSource } | null>(null);
   /** The episode on screen now, for callbacks made once (they'd otherwise see the first episode's values). */
-  const nowRef = useRef<{ extId: string; epId: string } | null>(null);
-  nowRef.current = props.kind === 'online' && ep ? { extId: props.extId, epId: ep.id } : null;
+  const nowRef = useRef<{ extId: string; epId: string; src: string } | null>(null);
+  nowRef.current = props.kind === 'online' && ep ? { extId: props.extId, epId: ep.id, src: srcId } : null;
+  const nameRef = useRef('');
+  nameRef.current = `${title} ep ${epNumber}`;
   const subFileRef = useRef<HTMLInputElement>(null);
   const srcInfo = useRef<{ src: string; isHls: boolean } | null>(null);
   const [hover, setHover] = useState<{ x: number; t: number } | null>(null);
@@ -524,8 +526,8 @@ export function Player(props: PlayerProps) {
       if (props.kind === 'online') {
         let index = props.index + delta;
         // Skip entries with the same episode number (duplicates on the source).
-        const cur = Math.floor(props.episodes[props.index].number);
-        while (index > 0 && index < props.episodes.length - 1 && Math.floor(props.episodes[index].number) === cur) index += delta;
+        const cur = props.episodes[props.index].number;
+        while (index > 0 && index < props.episodes.length - 1 && props.episodes[index].number === cur) index += delta;
         if (index >= 0 && index < props.episodes.length && index !== props.index) openPlayer({ ...props, index });
       } else {
         const next = props.queue[queueIdx + delta];
@@ -568,7 +570,9 @@ export function Player(props: PlayerProps) {
       beginSwap();
       savePosition();
     } else {
-      swapRef.current = null; // another episode: nothing to carry over
+      // Another episode: nothing to carry over, also not from a swap that hadn't finished.
+      if (swapRef.current) pendingSeek.current = null;
+      swapRef.current = null;
     }
     streamFor.current = key;
     syncedRef.current = false;
@@ -816,8 +820,9 @@ export function Player(props: PlayerProps) {
   standbyRef.current = takeStandby;
   const failover = useCallback((reason: string) => {
     const { list, idx } = streamsRef.current;
-    if (props.kind === 'online' && reason && navigator.onLine && !slowLine() && list && idx >= list.length - 1) notePlayback(srcId, false);
-    logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${props.kind === 'online' ? ` on ${props.extId}` : ''} (${title} ep ${epNumber}):`, reason, list?.[idx]?.url ?? '');
+    const on = nowRef.current?.src;
+    if (on && reason && navigator.onLine && !slowLine() && list && idx >= list.length - 1) notePlayback(on, false);
+    logNote('warn', `Stream ${idx + 1}/${list?.length ?? 0} failed${on ? ` on ${on}` : ''} (${nameRef.current}):`, reason, list?.[idx]?.url ?? '');
     // Whatever it measured a moment ago, this mirror just failed: no other ranking puts it first again soon.
     if (list?.[idx] && reason) markMirrorDead(list[idx]);
     if (list && idx < list.length - 1) {
@@ -1134,6 +1139,8 @@ export function Player(props: PlayerProps) {
       }
       v.play().catch(() => {});
     })().catch((e) => {
+      if (!alive) return; // another one is playing already
+      if (online) return failover(e.message);
       setError(e.message);
       setLoading(false);
     });
@@ -1659,7 +1666,10 @@ export function Player(props: PlayerProps) {
     setTime(v.currentTime);
     updateBuffered();
     // Seeked back from the end screen: put it away.
-    if (finished && !v.ended && v.duration - v.currentTime > 3) setFinished(false);
+    if (!v.ended && v.duration - v.currentTime > 3) {
+      if (finished) setFinished(false);
+      if (upNext != null) setUpNext(null);
+    }
     // In between, every second: the exact spot, should Lumina be ended from outside.
     noteSpot(() => {
       if (v.paused || swapRef.current || !(v.duration > 0) || !Number.isFinite(v.duration) || v.currentTime < 5 || getParty().status === 'live') return null;
@@ -1947,13 +1957,14 @@ export function Player(props: PlayerProps) {
     const onKey = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' && (e.target as HTMLInputElement).type !== 'range') return;
       const v = videoRef.current;
-      if (!v) return;
-      if (/^[0-9]$/.test(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey && v.duration) {
+      if (!v || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (/^[0-9]$/.test(e.key) && v.duration) {
         seek((v.duration * Number(e.key)) / 10);
         poke();
         return;
       }
-      switch (e.key) {
+      // With Caps Lock on, too.
+      switch (e.key.length === 1 ? e.key.toLowerCase() : e.key) {
         case 'p':
           togglePip();
           break;
@@ -1963,9 +1974,11 @@ export function Player(props: PlayerProps) {
           togglePlay();
           break;
         case 'ArrowRight':
+          e.preventDefault(); // the seek bar, still focused from a click, would jump on top of this
           seek(v.currentTime + (e.shiftKey ? 30 : 5));
           break;
         case 'ArrowLeft':
+          e.preventDefault();
           seek(v.currentTime - (e.shiftKey ? 30 : 5));
           break;
         case 'ArrowUp':
@@ -2773,6 +2786,7 @@ function ScrubPreview({ info, t, x, enabled, visible }: { info: { src: string; i
   useEffect(() => {
     const v = ref.current;
     if (!v || !info || !enabled || !armed) return;
+    busy.current = false;
     let hls: Hls | null = null;
     if (info.isHls && Hls.isSupported()) {
       hls = new Hls({ loader: FetchLoader as any, startLevel: 0, capLevelToPlayerSize: true, maxBufferLength: 4, maxMaxBufferLength: 8 });

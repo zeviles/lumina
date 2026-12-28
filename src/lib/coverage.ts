@@ -142,7 +142,11 @@ function repoDue(key: string, note = false): boolean {
   if (note) {
     for (const k of Object.keys(all)) if (Date.now() - all[k] > REPO_MS) delete all[k];
     all[key] = Date.now();
-    localStorage.setItem(REPO_KEY, JSON.stringify(all));
+    try {
+      localStorage.setItem(REPO_KEY, JSON.stringify(all));
+    } catch {
+      /* storage full: asked again sooner */
+    }
   }
   return due;
 }

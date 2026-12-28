@@ -128,7 +128,17 @@ function varLen(n: number) {
   } while (n > 0);
   return out;
 }
-const packet = (head: number, body: number[] | Uint8Array) => new Uint8Array([head, ...varLen(body.length), ...body]);
+/** One MQTT packet. The pieces are copied in as they are: sync sends tens of kilobytes at a time. */
+function packet(head: number, ...body: (number[] | Uint8Array)[]) {
+  const start = [head, ...varLen(body.reduce((n, b) => n + b.length, 0))];
+  const out = new Uint8Array(start.length + body.reduce((n, b) => n + b.length, 0));
+  let i = 0;
+  for (const b of [start, ...body]) {
+    out.set(b, i);
+    i += b.length;
+  }
+  return out;
+}
 
 /** When each relay was last reported as down (once an hour is enough). */
 const saidDown = new Map<string, number>();
@@ -200,9 +210,12 @@ class Broker {
     setTimeout(() => this.ws === ws && !this.ws && this.connect(), Math.min(this.retry > 6 ? 60_000 : 15_000, 1000 * 2 ** this.retry++));
   }
   private feed(chunk: Uint8Array) {
-    const b = new Uint8Array(this.buf.length + chunk.length);
-    b.set(this.buf);
-    b.set(chunk, this.buf.length);
+    let b = chunk;
+    if (this.buf.length) {
+      b = new Uint8Array(this.buf.length + chunk.length);
+      b.set(this.buf);
+      b.set(chunk, this.buf.length);
+    }
     let i = 0;
     while (i + 2 <= b.length) {
       let len = 0;
@@ -293,7 +306,7 @@ class Broker {
   /** `keep`: the relay holds on to it (one per topic) and gives it to whoever subscribes later. */
   publish(topic: string, payload: Uint8Array, keep = false) {
     if (!this.ready || this.ws?.readyState !== 1 || this.stale()) return false;
-    this.ws.send(packet(keep ? 0x31 : 0x30, [...mstr(topic), ...payload]));
+    this.ws.send(packet(keep ? 0x31 : 0x30, mstr(topic), payload));
     return true;
   }
   close() {

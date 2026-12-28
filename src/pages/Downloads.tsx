@@ -618,7 +618,7 @@ function TitleView({ g, facts, picked, setPicked, toggle, setDialog, retryOne, r
       <div className={cx('dlx-units', manga && 'manga')}>
         {g.tasks.map((t) => {
           const f = facts.get(t.id)!;
-          const m = meta[Math.floor(t.episode)];
+          const m = meta[t.episode];
           const own = t.episodeTitle && !isGenericEpisodeTitle(t.episodeTitle, t.episode) && !/^(chapter|ch\.?)\s*[\d.]+$/i.test(t.episodeTitle.trim());
           const name = own ? t.episodeTitle : m?.title;
           const pct = Math.round(t.progress * 100);

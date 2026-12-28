@@ -56,23 +56,32 @@ const emit = () => listeners.forEach((l) => l());
 function ensure() {
   if (started) return;
   started = true;
-  void window.lumina.dl.list().then((l) => {
-    tasks = l.filter((t) => !removed.has(t.id));
-    emit();
-    loaded();
-    // Closed while downloading: carry on where they stopped. Ones you paused stay paused, unless you chose to
-    // have them continue by themselves.
-    for (const t of tasks) if (t.status === 'error' && /^Interrupted/.test(t.error ?? '')) heal(t, 6000);
-    if (autoResume()) setTimeout(() => void resumePaused(), 8000);
-  });
+  readList();
   window.lumina.dl.onUpdate((t) => {
     if (removed.has(t.id)) return;
     measure(t);
     const before = tasks.find((p) => p.id === t.id);
     if (t.status === 'done' || t.status === 'canceled') stopHealing(t.id);
     else if (t.status === 'error' && before?.status !== 'error') heal(t);
-    tasks = tasks.some((p) => p.id === t.id) ? tasks.map((p) => (p.id === t.id ? t : p)) : [t, ...tasks];
+    tasks = before ? tasks.map((p) => (p === before ? t : p)) : [t, ...tasks];
     emit();
+  });
+}
+/** Until it was read, nothing may take the list for empty (clean-ups, the queue): a failure is tried again. */
+function readList(wait = 1000) {
+  void window.lumina.dl.list().then((l) => {
+    // One started or changed meanwhile is newer than the list.
+    const newer = new Set(tasks.map((t) => t.id));
+    tasks = [...tasks, ...l.filter((t) => !removed.has(t.id) && !newer.has(t.id))];
+    emit();
+    loaded();
+    // Closed while downloading: carry on where they stopped. Ones you paused stay paused, unless you chose to
+    // have them continue by themselves.
+    for (const t of tasks) if (t.status === 'error' && /^Interrupted/.test(t.error ?? '')) heal(t, 6000);
+    if (autoResume()) setTimeout(() => void resumePaused(), 8000);
+  }, (e) => {
+    console.warn('[downloads] list', e);
+    setTimeout(() => readList(Math.min(wait * 2, 60_000)), wait);
   });
 }
 
@@ -81,6 +90,14 @@ export function useDownloadTasks(): DownloadTask[] {
   return useSyncExternalStore(
     (l) => (listeners.add(l), () => listeners.delete(l)),
     () => tasks,
+  );
+}
+/** How many are downloading or waiting: re-renders only when that changes, not at every bit of progress. */
+export function useActiveDownloads(): number {
+  ensure();
+  return useSyncExternalStore(
+    (l) => (listeners.add(l), () => listeners.delete(l)),
+    () => tasks.reduce((n, t) => n + (t.status === 'downloading' || t.status === 'queued' ? 1 : 0), 0),
   );
 }
 export const getDownloadTasks = () => (ensure(), tasks);

@@ -196,7 +196,7 @@ async function stillThere(id: string): Promise<string | null> {
 }
 /** Kitsu lists trailers too, often for titles AniList has none for. Found by the AniList id, so it's never a guess. */
 async function fromKitsu(media: Media): Promise<Trailer | null> {
-  const r = await fetch(`https://kitsu.io/api/edge/mappings?filter%5BexternalSite%5D=anilist%2Fanime&filter%5BexternalId%5D=${media.id}&include=item`, {
+  const r = await fetch(`https://kitsu.app/api/edge/mappings?filter%5BexternalSite%5D=anilist%2Fanime&filter%5BexternalId%5D=${media.id}&include=item`, {
     headers: { Accept: 'application/vnd.api+json' },
     signal: AbortSignal.timeout(7000),
   });

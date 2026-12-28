@@ -60,9 +60,16 @@ export function parseRepoIndex(data: any, indexUrl: string, repoUrl: string): Re
     throw new Error('No extensions found there: it isn’t a repository of any kind Lumina knows (Lumina, Aniyomi, Mihon, Mangayomi, Sora, Miru, Seanime, Stremio) and links to no .apk files.');
   }
   const name = String(data.name || repoUrl);
-  const abs = (u: unknown) => (u ? new URL(String(u), indexUrl).href : undefined);
+  // One entry with a broken link must not take the whole repository down.
+  const abs = (u: unknown) => {
+    try {
+      return u ? new URL(String(u), indexUrl).href : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const extensions: ExtMeta[] = data.extensions
-    .filter((x: any) => x && x.id && x.script && /^[\w.-]+$/.test(String(x.id)))
+    .filter((x: any) => x && x.id && abs(x.script) && /^[\w.-]+$/.test(String(x.id)))
     .map((x: any) => ({
       id: String(x.id),
       name: String(x.name || x.id),

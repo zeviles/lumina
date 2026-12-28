@@ -408,16 +408,12 @@ const STALL_LIMIT = 12;
 const STALL_WINDOW_MS = 10 * 60_000;
 const stallHistory = new Map<string, number[]>();
 const toldSlow = new Set<string>();
-/** Who has had which episode ready at all: `${id}|${key}`. */
-const loaded = new Set<string>();
 const curKey = () => {
   const i = player?.info();
   return i ? `${i.mediaId}:${i.ep}` : '';
 };
 function hostStall(id: string, name: string, key: string, at?: number) {
   if (snap.role !== 'host' || gate || key !== curKey() || !player) return;
-  // A stall means it played here before: its "ready" may have been lost or come before the host's episode key.
-  if (id !== 'host') loaded.add(`${id}|${key}`);
   // Only a connection that fails over and over is left to catch up by itself (the host's own stalls always wait).
   const now = Date.now();
   const past = (stallHistory.get(id) ?? []).filter((t) => now - t < STALL_WINDOW_MS);
@@ -1227,7 +1223,6 @@ function acceptGuest(conn: Link) {
     if (!firstTime(conn, m)) return;
     switch (m.t) {
       case 'ready':
-        loaded.add(`${conn.peer}|${str(m.key, 200)}`);
         if (gate && str(m.key, 200) === gate.key) gate.ready.add(conn.peer);
         return;
       case 'stall':

@@ -87,7 +87,7 @@ export function seanime(env: Env): Mod {
   const wantsDub = (c?: Ctx) => ((ctx = c ?? ctx), !manga && !!set.supportsDub && ctx.audio === 'dub');
   const plain = (id: string) => id.replace(/^(sub|dub)\|/, '');
   const mod: Mod = {
-    settings: (info.userConfig?.fields ?? []).map((f: any) => ({ key: f.name, label: String(f.label ?? f.name), type: f.type === 'switch' ? 'toggle' : 'text', placeholder: String(f.default ?? '') })),
+    settings: (info.userConfig?.fields ?? []).map((f: any) => ({ key: f.name, label: String(f.label ?? f.name), type: f.type === 'switch' ? 'toggle' : 'text', placeholder: String(f.default ?? ''), default: f.default === true || f.default === 'true' })),
     getPopular: async (p: number, c: Ctx) => ({ items: p > 1 ? [] : await wellKnown((q) => search(q, wantsDub(c))), hasNextPage: false }),
     search: async (q: string, p: number, _filters: any, c: Ctx) => ({ items: p > 1 ? [] : await search(q, wantsDub(c)), hasNextPage: false }),
     getDetails: async (id: string) => ({ id, title: '' }),

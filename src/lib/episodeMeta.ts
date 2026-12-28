@@ -7,6 +7,7 @@
 // Cached per show. A show that's still airing (or is missing titles for episodes the source already has)
 // is re-checked after 30 minutes, so new episodes get their title and thumbnail on their own.
 import { gql } from './anilist';
+import { idbGet, idbSet } from './idb';
 
 export interface EpisodeMeta {
   title?: string;
@@ -22,20 +23,32 @@ interface CacheEntry {
 
 const TTL = 24 * 3600_000;
 const SHORT_TTL = 30 * 60_000;
-const KEY = (mediaId: number) => `lumina.epmeta2.${mediaId}`;
+const KEY = (mediaId: number) => `epmeta:${mediaId}`;
+/** The shows looked at since Lumina started. */
+const memory = new Map<number, CacheEntry>();
+// Until 1.0.20 this was in localStorage, never cleaned up: long shows filled it (5 MB), and nothing else could be kept.
+try {
+  for (const k of Object.keys(localStorage)) if (k.startsWith('lumina.epmeta2.')) localStorage.removeItem(k);
+} catch {
+  /* nothing to clean */
+}
 const inflight = new Map<number, Promise<EpisodeMetaMap>>();
 
-function readCache(mediaId: number): CacheEntry | null {
-  try {
-    return JSON.parse(localStorage.getItem(KEY(mediaId)) ?? 'null');
-  } catch {
-    return null;
-  }
+async function readCache(mediaId: number): Promise<CacheEntry | null> {
+  const known = memory.get(mediaId);
+  if (known) return known;
+  const v = await idbGet<CacheEntry>(KEY(mediaId));
+  if (v?.map) note(mediaId, v);
+  return v?.map ? v : null;
+}
+function note(mediaId: number, v: CacheEntry) {
+  memory.set(mediaId, v);
+  if (memory.size > 40) memory.delete(memory.keys().next().value!);
 }
 
-/** Whatever is cached for the show right now (may be stale), for an instant first paint. */
+/** Whatever is known without waiting (may be stale), for an instant first paint. */
 export function peekEpisodeMeta(mediaId: number): EpisodeMetaMap {
-  return readCache(mediaId)?.map ?? {};
+  return memory.get(mediaId)?.map ?? {};
 }
 
 /** True when every episode up to `upTo` has a real title and a thumbnail. */
@@ -49,23 +62,21 @@ function complete(map: EpisodeMetaMap, upTo: number) {
  * @param upTo the highest episode number the source has; if any of them is missing a title or thumbnail,
  *   the cache is refreshed sooner, so a newly released episode fills in automatically.
  */
-export function episodeMeta(mediaId: number, malId?: number | null, upTo = 0): Promise<EpisodeMetaMap> {
-  const hit = readCache(mediaId);
+export async function episodeMeta(mediaId: number, malId?: number | null, upTo = 0): Promise<EpisodeMetaMap> {
+  const hit = await readCache(mediaId);
   if (hit) {
     const age = Date.now() - hit.at;
     const ttl = upTo && !complete(hit.map, upTo) ? SHORT_TTL : TTL;
-    if (age < ttl) return Promise.resolve(hit.map);
+    if (age < ttl) return hit.map;
   }
   if (!inflight.has(mediaId)) {
     const p = load(mediaId, malId)
       .then((map) => {
         // Keep anything we knew before that the new answer lacks (a source can be down for a moment).
         const merged = mergeInto(hit?.map ?? {}, map);
-        try {
-          localStorage.setItem(KEY(mediaId), JSON.stringify({ at: Date.now(), map: merged }));
-        } catch {
-          /* storage full */
-        }
+        const entry = { at: Date.now(), map: merged };
+        note(mediaId, entry);
+        void idbSet(KEY(mediaId), entry);
         return merged;
       })
       .finally(() => inflight.delete(mediaId));

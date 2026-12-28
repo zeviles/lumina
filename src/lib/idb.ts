@@ -51,10 +51,11 @@ export async function idbPrune(maxAge: number) {
     /* ignore */
   }
 }
+/** Forgets AniList's answers (their keys are the question as JSON). Your own subtitle files and the rest stay. */
 export async function idbClear() {
   try {
     const d = await db();
-    d.transaction(STORE, 'readwrite').objectStore(STORE).clear();
+    d.transaction(STORE, 'readwrite').objectStore(STORE).delete(IDBKeyRange.bound('[', '[\uffff'));
   } catch {
     /* ignore */
   }

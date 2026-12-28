@@ -646,10 +646,15 @@ export function LinkModal({ kind, initial, onPick, onClose }: { kind: 'anime' | 
   const [q, setQ] = useState(initial);
   const [results, setResults] = useState<Media[] | null>(null);
   const [error, setError] = useState('');
+  const turn = useRef(0);
   const run = (query: string) => {
     setResults(null);
     setError('');
-    searchMedia(query, kind).then(setResults, (e) => setError(e.message));
+    const mine = ++turn.current; // a slower, earlier search must not replace this one
+    searchMedia(query, kind).then(
+      (r) => mine === turn.current && setResults(r),
+      (e) => mine === turn.current && setError(e.message),
+    );
   };
   useEffect(() => run(initial), []); // eslint-disable-line react-hooks/exhaustive-deps
   const shown = useMemo(() => (results ?? []).filter(visible), [results]);

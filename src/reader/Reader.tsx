@@ -1,11 +1,11 @@
 // Manga / comic reader: vertical webtoon scroll, single pages (LTR / RTL) and two-page spreads,
 // with zoom (Ctrl+wheel / pinch / double-click / + -), drag to pan, fit modes and webtoon auto-scroll.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { closeReader, openReader, setReaderBack, type ReaderProps, type ReaderStart } from '../nav';
 import { forgetPages, pageUrl, sourcePages } from '../lib/extensions';
 import { chapterElsewhere } from '../lib/coverage';
 import { unmix } from '../lib/mix';
-import type { ExtPageImage } from '../types';
+import type { ExtChapter, ExtPageImage } from '../types';
 import { PageLoader, shapeOf } from '../lib/pageLoader';
 import { syncProgress } from '../lib/anilist';
 import { toast } from '../lib/toast';
@@ -112,8 +112,22 @@ function cropMargins(src: string): Promise<string> {
   return cropCache.get(src)!;
 }
 
+/** Every chapter to go to. Kept apart: a series can have a thousand, and the reader draws itself at every page. */
+const ChapterSelect = memo(function ChapterSelect({ chapters, index, onPick }: { chapters: ExtChapter[]; index: number; onPick: (i: number) => void }) {
+  return (
+    <select className="ch-select" value={index} onChange={(e) => onPick(Number(e.target.value))} title="Go to chapter">
+      {chapters.map((c, i) => (
+        <option key={c.id} value={i}>
+          Chapter {c.number}
+          {c.title && !/^(chapter|ch\.?)\s*[\d.]+$/i.test(c.title.trim()) ? ` · ${c.title}` : ''}
+        </option>
+      ))}
+    </select>
+  );
+});
+
 /** One page. Until its turn comes (`show`) or it arrives, it keeps its place in the right shape. */
-function PageImg({
+const PageImg = memo(function PageImg({
   src,
   crop,
   show = true,
@@ -129,7 +143,7 @@ function PageImg({
   show?: boolean;
   /** Webtoon: the shape to keep free (width / height). */
   ratio?: number;
-  onRatio: (r: number) => void;
+  onRatio: (index: number, r: number) => void;
   /** Didn't load after several tries: its link may have run out. */
   onDead?: () => void;
   className?: string;
@@ -189,7 +203,7 @@ function PageImg({
       alt={`Page ${index + 1}`}
       onLoad={(e) => {
         setLoaded(true);
-        onRatio(e.currentTarget.naturalWidth / Math.max(1, e.currentTarget.naturalHeight));
+        onRatio(index, e.currentTarget.naturalWidth / Math.max(1, e.currentTarget.naturalHeight));
       }}
       onError={() => {
         if (tries === 2) onDead?.();
@@ -197,7 +211,7 @@ function PageImg({
       }}
     />
   );
-}
+});
 
 /** The saved page in a copy of the chapter that may have another number of pages (another source, a credits page). */
 const spotIn = (pos: ReadPos | undefined, count: number) => {
@@ -217,6 +231,21 @@ function scrollToSpot(root: HTMLElement | null, page: number, y: number, end = f
   root.scrollTop += r.top + y * r.height - (root.getBoundingClientRect().top + root.clientHeight / 3);
 }
 
+/**
+ * The chapter after (1) or before (-1) this one, or -1. A plain source list can have one number several times, each by
+ * another group: that is the same chapter again, so it is passed over, and the group you are reading is kept.
+ */
+export function chapterBeside(list: ExtChapter[], index: number, dir: 1 | -1): number {
+  const here = list[index];
+  const again = (a: ExtChapter, b: ExtChapter) => a.number > 0 && a.number === b.number && !!a.group && !!b.group && a.group !== b.group;
+  let i = index + dir;
+  while (list[i] && again(here, list[i])) i += dir;
+  const first = list[i];
+  if (!first) return -1;
+  for (let j = i; list[j] && (j === i || again(first, list[j])); j += dir) if (list[j].group === here.group) return j;
+  return i;
+}
+
 export function Reader(props: ReaderProps) {
   const s = useAppState((st) => st.settings);
   const online = props.kind === 'online';
@@ -231,8 +260,10 @@ export function Reader(props: ReaderProps) {
   const rawTitle = online ? ch!.title : props.task.episodeTitle;
   const chTitle = rawTitle && !/^(chapter|ch\.?)\s*[\d.]+$/i.test(rawTitle.trim()) ? rawTitle : undefined;
   const queueIdx = online ? -1 : props.queue.findIndex((t) => t.id === props.task.id);
-  const hasPrev = online ? props.index > 0 : queueIdx > 0;
-  const hasNext = online ? props.index < props.chapters.length - 1 : queueIdx >= 0 && queueIdx < props.queue.length - 1;
+  const prevIdx = online ? chapterBeside(props.chapters, props.index, -1) : queueIdx - 1;
+  const nextIdx = online ? chapterBeside(props.chapters, props.index, 1) : queueIdx >= 0 && queueIdx < props.queue.length - 1 ? queueIdx + 1 : -1;
+  const hasPrev = prevIdx >= 0;
+  const hasNext = nextIdx >= 0;
   const posKey = `${mediaId}:c${number}`;
   /** The saved copy this chapter opened with, and this reader's own last save time (see progressMerge). */
   const readBase = useRef(0);
@@ -388,6 +419,9 @@ export function Reader(props: ReaderProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ch?.id, task?.id, attempt]);
 
+  // The same function every time: a page is only drawn again when something about it changed.
+  const onRatio = useCallback((i: number, r: number) => setRatios((prev) => (prev[i] === r ? prev : { ...prev, [i]: r })), []);
+
   // Page links run out after a while (a chapter left open, an old list): asked for again once, without losing the page.
   const renewed = useRef(0);
   const renew = () => {
@@ -400,6 +434,9 @@ export function Reader(props: ReaderProps) {
       .then((urls) => urls.length === pages.length && setPages(urls))
       .catch(() => {});
   };
+  const renewRef = useRef(renew);
+  renewRef.current = renew;
+  const onDead = useCallback(() => renewRef.current(), []);
 
   useEffect(() => {
     window.lumina.immersive?.(true);
@@ -530,7 +567,7 @@ export function Reader(props: ReaderProps) {
     if (!pages) return;
     const l = new PageLoader((url, r) => {
       const i = pages.indexOf(url);
-      if (i >= 0) onRatio(i)(r);
+      if (i >= 0) onRatio(i, r);
       if (getState().settings.readerCrop) void cropMargins(url);
       redraw((n) => n + 1);
     });
@@ -562,8 +599,9 @@ export function Reader(props: ReaderProps) {
 
   // The end of the chapter before, ready while you are on the first pages: going back a page is then instant.
   useEffect(() => {
-    if (props.kind !== 'online' || !pages || !hasPrev || page > 1 || s.readerBackTo !== 'page' || !loader.current?.has(pages[a])) return;
-    const prev = props.chapters[props.index - 1];
+    if (props.kind !== 'online' || !pages || !hasPrev || page > 1 || (s.readerBackTo ?? 'page') !== 'page' || !loader.current?.has(pages[a])) return;
+    const prev = props.chapters[prevIdx];
+    if (findDownload(mediaId, 'manga', prev.number)?.status === 'done') return;
     let alive = true;
     const t = setTimeout(() => {
       void sourcePages(props.extId, prev.id)
@@ -583,8 +621,8 @@ export function Reader(props: ReaderProps) {
   const nextFetched = useRef({ id: '', upTo: 0 });
   useEffect(() => {
     if (props.kind !== 'online' || !pages || !hasNext) return;
-    const next = props.chapters[props.index + 1];
-    if (!next) return;
+    const next = props.chapters[nextIdx];
+    if (!next || findDownload(mediaId, 'manga', next.number)?.status === 'done') return;
     if (nextFetched.current.id !== next.id) nextFetched.current = { id: next.id, upTo: 0 };
     const want = page >= lastIdx - 3 ? 8 : page >= lastIdx / 2 ? 4 : 0;
     const list = sourcePages(props.extId, next.id); // cached: asked once
@@ -609,7 +647,8 @@ export function Reader(props: ReaderProps) {
           Promise.resolve(),
         ),
       )
-      .catch(() => {});
+      // Asked again with the next page you turn.
+      .catch(() => nextFetched.current.id === next.id && (nextFetched.current.upTo = Math.min(nextFetched.current.upTo, from)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pages, hasNext, lastIdx]);
 
@@ -622,8 +661,11 @@ export function Reader(props: ReaderProps) {
     setState('readerSeries', all);
   };
   const setShift = (on: boolean) => {
-    const { shift: _, ...rest } = getState().readerSeries[mediaId] ?? {};
-    setState('readerSeries', { ...getState().readerSeries, [mediaId]: on ? { ...rest, shift: true } : rest });
+    const all = { ...getState().readerSeries };
+    const { shift: _, ...rest } = all[mediaId] ?? {};
+    if (on || rest.mode) all[mediaId] = on ? { ...rest, shift: true } : rest;
+    else delete all[mediaId];
+    setState('readerSeries', all);
   };
   /** Picking a mode in the reader keeps it for this series. */
   const setMode = (m: ReaderMode) => {
@@ -663,10 +705,10 @@ export function Reader(props: ReaderProps) {
   }, [ratios, pages, seriesMode, s.readerAutoDetect, s.readerMode]);
 
   const goChapter = useCallback(
-    (delta: number, at?: ReaderStart) => {
+    (delta: 1 | -1, at?: ReaderStart) => {
       const verb = delta > 0 ? 'Moving to' : 'Back to';
       if (props.kind === 'online') {
-        const index = props.index + delta;
+        const index = chapterBeside(props.chapters, props.index, delta);
         const c = props.chapters[index];
         if (c) {
           announce = `${verb} ${chapterLabel(c.number, c.title)}`;
@@ -1075,7 +1117,7 @@ export function Reader(props: ReaderProps) {
     });
   };
 
-  // Webtoon auto-continue: the end of the chapter in view starts a 3 s countdown to the next one.
+  // Webtoon auto-continue: the end of the chapter in view moves on to the next one a second later.
   useEffect(() => {
     const el = endRef.current;
     if (!el || paged || !hasNext || !s.readerAutoNext) return;
@@ -1099,7 +1141,8 @@ export function Reader(props: ReaderProps) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'SELECT' || (tag === 'BUTTON' && e.key === ' ')) return;
+      if (((tag === 'INPUT' || tag === 'SELECT') && e.key !== 'Escape') || (tag === 'BUTTON' && e.key === ' ')) return;
+      const key = e.key.toLowerCase(); // letters, with Caps Lock on too
       if (e.key === '+' || e.key === '=') {
         e.preventDefault();
         return zoomTo(zoomRef.current * 1.25);
@@ -1113,9 +1156,9 @@ export function Reader(props: ReaderProps) {
         return zoomTo(1);
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === 'a') return toggleAuto();
-      if (e.key === 'm') return cycleMode();
-      if (e.key === 'g') return setOverview((v) => !v);
+      if (key === 'a') return toggleAuto();
+      if (key === 'm') return cycleMode();
+      if (key === 'g') return setOverview((v) => !v);
       const fwd = rtl ? 'ArrowLeft' : 'ArrowRight';
       const back = rtl ? 'ArrowRight' : 'ArrowLeft';
       if (e.key === fwd || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey) || (paged && e.key === 'ArrowDown')) {
@@ -1136,9 +1179,9 @@ export function Reader(props: ReaderProps) {
         else if (menu) setMenu(false);
         else close();
       }
-      else if (e.key === 'f') toggleFs();
-      else if (e.key === 'n' && hasNext) goChapter(1);
-      else if (e.key === 'p' && hasPrev) goChapter(-1);
+      else if (key === 'f') toggleFs();
+      else if (key === 'n' && hasNext) goChapter(1);
+      else if (key === 'p' && hasPrev) goChapter(-1);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -1158,7 +1201,7 @@ export function Reader(props: ReaderProps) {
     if (dragged.current) return void (dragged.current = false);
     if (menu) return setMenu(false);
     if (modeMenu) return setModeMenu(false);
-    if (auto) setAuto(false);
+    if (auto) return setAuto(false); // a tap stops the scrolling, nothing else
     const zones = s.readerTapZones ?? 'normal';
     const pos = tapPos(e);
     // Middle: show / hide the controls. Right side: next page. Left side: back. Same in every layout
@@ -1192,10 +1235,14 @@ export function Reader(props: ReaderProps) {
     return rs.map((r) => ({ width: Math.round(h * r), height: Math.round(h) }));
   }, [spreads, spreadIdx, ratios, fit, vp, zoom]);
 
-  const onRatio = (i: number) => (r: number) => setRatios((prev) => (prev[i] === r ? prev : { ...prev, [i]: r }));
   const filter = `${(s.readerBright ?? 1) < 1 ? `brightness(${s.readerBright}) ` : ''}${s.readerColor === 'gray' ? 'grayscale(1) ' : s.readerColor === 'invert' ? 'invert(1) hue-rotate(180deg) ' : ''}contrast(${s.readerContrast}) ${s.readerNight ? `sepia(${s.readerNight * 0.55}) brightness(${1 - s.readerNight * 0.2})` : ''}`;
 
   const chapters = online ? props.chapters : null;
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  const onPick = useCallback((index: number) => {
+    if (propsRef.current.kind === 'online') openReader({ ...propsRef.current, index, at: undefined });
+  }, []);
   const pannable = zoom > 1.01 || (paged && fit !== 'screen');
   const zoomPct = `${Math.round(zoom * 100)}%`;
 
@@ -1236,7 +1283,7 @@ export function Reader(props: ReaderProps) {
         >
           <div className={cx('spread', rtl && 'rtl', spreads[spreadIdx]?.length === 2 && 'two')}>
             {(spreads[spreadIdx] ?? []).map((i, k) => (
-              <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} onDead={renew} className="rpage" style={pageSizes[k]} />
+              <PageImg key={`${i}|${pages[i]}`} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio} onDead={onDead} className="rpage" style={pageSizes[k]} />
             ))}
           </div>
           {/* keep neighbours decoded for instant turns */}
@@ -1245,7 +1292,7 @@ export function Reader(props: ReaderProps) {
               .flatMap((si) => spreads[si] ?? [])
               .filter(shows)
               .map((i) => (
-                <PageImg key={pages[i]} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio(i)} />
+                <PageImg key={`${i}|${pages[i]}`} src={pages[i]} index={i} crop={s.readerCrop} onRatio={onRatio} />
               ))}
           </div>
         </div>
@@ -1262,18 +1309,18 @@ export function Reader(props: ReaderProps) {
         >
           {hasPrev && (
             <button className="btn sm ghost chapter-start" onClick={(e) => (e.stopPropagation(), goChapter(-1, 'end'))}>
-              <IChevronL size={14} /> Chapter {props.kind === 'online' ? props.chapters[props.index - 1].number : props.queue[queueIdx - 1].episode}
+              <IChevronL size={14} /> Chapter {props.kind === 'online' ? props.chapters[prevIdx].number : props.queue[prevIdx].episode}
             </button>
           )}
           {pages.map((src, i) => (
-            <PageImg key={src} src={src} index={i} crop={s.readerCrop} show={shows(i)} ratio={ratios[i] ?? usual} onRatio={onRatio(i)} onDead={renew} className="rpage" />
+            <PageImg key={`${i}|${src}`} src={src} index={i} crop={s.readerCrop} show={shows(i)} ratio={ratios[i] ?? usual} onRatio={onRatio} onDead={onDead} className="rpage" />
           ))}
           <div className="chapter-end" ref={endRef}>
             <b>End of chapter {number}</b>
             {hasNext ? (
               <>
                 <button className="btn primary" onClick={(e) => (e.stopPropagation(), (carryAuto = auto || autoReachedEnd.current), goChapter(1))}>
-                  {nextIn != null ? `Moving to ${chapterLabel(props.kind === 'online' ? props.chapters[props.index + 1].number : props.queue[queueIdx + 1].episode)}…` : 'Next chapter'}
+                  {nextIn != null ? `Moving to ${chapterLabel(props.kind === 'online' ? props.chapters[nextIdx].number : props.queue[nextIdx].episode)}…` : 'Next chapter'}
                 </button>
                 {nextIn != null && (
                   <button className="btn sm ghost" onClick={(e) => (e.stopPropagation(), setNextIn(null))}>
@@ -1316,19 +1363,7 @@ export function Reader(props: ReaderProps) {
         <div className="player-title">
           <b>{title}</b>
           {chapters && chapters.length > 1 ? (
-            <select
-              className="ch-select"
-              value={(props as Extract<ReaderProps, { kind: 'online' }>).index}
-              onChange={(e) => openReader({ ...(props as Extract<ReaderProps, { kind: 'online' }>), index: Number(e.target.value), at: undefined })}
-              title="Go to chapter"
-            >
-              {chapters.map((c, i) => (
-                <option key={c.id} value={i}>
-                  Chapter {c.number}
-                  {c.title && !/^(chapter|ch\.?)\s*[\d.]+$/i.test(c.title.trim()) ? ` · ${c.title}` : ''}
-                </option>
-              ))}
-            </select>
+            <ChapterSelect chapters={chapters} index={(props as Extract<ReaderProps, { kind: 'online' }>).index} onPick={onPick} />
           ) : (
             <span>
               Chapter {number}
@@ -1575,7 +1610,7 @@ export function Reader(props: ReaderProps) {
           </div>
           <div className={cx('overview-grid', rtl && 'rtl')} onClick={(e) => e.stopPropagation()}>
             {pages.map((src, i) => (
-              <button key={src} className={cx('ov-page', (paged ? spreads[spreadIdx]?.includes(i) : i === page) && 'on')} onClick={() => jumpTo(i)}>
+              <button key={i} className={cx('ov-page', (paged ? spreads[spreadIdx]?.includes(i) : i === page) && 'on')} onClick={() => jumpTo(i)}>
                 <img src={src} loading="lazy" decoding="async" alt="" draggable={false} />
                 <span>{i + 1}</span>
               </button>

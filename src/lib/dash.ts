@@ -23,7 +23,7 @@ interface Track {
 const num = (v: string | null | undefined) => Number(v) || 0;
 /** "PT24M3.5S" → seconds. */
 function duration(v: string | null): number {
-  const m = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(v ?? '');
+  const m = /^P(?:0+Y)?(?:0+M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?)?$/.exec(v ?? '');
   return m ? num(m[1]) * 86400 + num(m[2]) * 3600 + num(m[3]) * 60 + num(m[4]) : 0;
 }
 const kids = (e: Element, name: string) => [...e.children].filter((c) => c.localName === name);

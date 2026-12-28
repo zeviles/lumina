@@ -352,5 +352,9 @@ export function rememberPick(mediaId: number, audio: Audio, f: Pick<FoundSource,
 export function forgetPick(mediaId: number, audio: Audio) {
   const all = picks();
   delete all[`${mediaId}:${audio}`];
-  localStorage.setItem(PICK_KEY, JSON.stringify(all));
+  try {
+    localStorage.setItem(PICK_KEY, JSON.stringify(all));
+  } catch {
+    /* storage full */
+  }
 }

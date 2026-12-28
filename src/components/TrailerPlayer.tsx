@@ -86,7 +86,7 @@ export function TrailerPlayer({ id, cover, onFail }: { id: string; cover?: strin
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.closest('input, textarea, select')) return;
+      if (e.ctrlKey || e.metaKey || e.altKey || (e.target as HTMLElement)?.closest('input, textarea, select')) return;
       if (e.key === ' ' || e.key === 'k') (e.preventDefault(), toggle());
       else if (e.key === 'm') muted ? cmd('unMute') : cmd('mute');
       else if (e.key === 'f') fullscreen();

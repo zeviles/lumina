@@ -10,6 +10,7 @@ import {
   leaveGroup,
   newPairingCode,
   pairWith,
+  pairingOpen,
   removeDevice,
   renameThisDevice,
   setDeviceSyncOn,
@@ -125,6 +126,8 @@ function BackgroundSync() {
 
 export function DeviceSync() {
   const d = useDevices();
+  // Its code works while this is open (and a while after): without linked devices nothing else needs the connection.
+  useEffect(() => pairingOpen(), []);
   const tray = useAppState((s) => s.settings.closeToTray);
   const withPc = useAppState((s) => s.settings.startWithPc);
   const auth = useAppState((s) => s.auth);
@@ -226,7 +229,7 @@ export function DeviceSync() {
                   </button>
                 </div>
               </div>
-              <span className="muted small">Type this on a new device to link it, while Lumina is open here.</span>
+              <span className="muted small">Type this on a new device to link it, while this page is open here.</span>
               {d.invite ? (
                 <div className="device-invite">
                   <span className="muted small">

@@ -368,6 +368,8 @@ export interface UpdateItem {
   count: number; // new items
   latest: number; // latest episode / chapter number
   extId: string;
+  /** The title on that source: opens one that isn't on AniList. Missing on updates found before 1.0.21. */
+  itemId?: string;
   at: number;
 }
 
@@ -466,7 +468,10 @@ export interface AppState {
   /**
    * When each synced setting / source match was last changed on this device or the one it came from
    * ("s:<setting>", "m:<mappingKey>", "p:<mediaId>", "a:<mediaId>" Auto / Manual, "r:<mediaId>" reading mode,
-   * "d:<extension>" turned off, "x:<extension>\n<setting>"). Device sync keeps the newest change.
+   * "d:<extension>" turned off, "x:<extension>\n<setting>", "c:<category>", "e:<libraryKey>" its categories,
+   * "o:<repo>" / "i:<extension>" added by hand). Device sync keeps the newest change.
+   * With "-" in front ("-l:<libraryKey>", "-h:<historyKey>", "-c:", "-o:", "-i:"): when it was removed by hand, so
+   * syncing doesn't bring it back.
    */
   syncStamps: Record<string, number>;
 }
@@ -534,6 +539,12 @@ export async function initState() {
     s.syncStamps = stamps;
     void window.lumina.store.set('syncStamps', stamps);
   }
+  // What was taken off History long ago: no device still has it.
+  const old = Object.entries(s.syncStamps as Record<string, number>).filter(([k, at]) => k.startsWith('-h:') && at < Date.now() - 90 * 24 * 3600_000);
+  if (old.length) {
+    s.syncStamps = { ...s.syncStamps };
+    for (const [k] of old) delete s.syncStamps[k];
+  }
   // 0.9.9: the PIN syncs too. Devices without one get it, so a switch it guards is guarded everywhere.
   if (s.settings.pinHash && !s.syncStamps['s:pinHash']) {
     s.syncStamps = { ...s.syncStamps, 's:pinHash': 1 };
@@ -583,10 +594,19 @@ function stampChanges(prefix: string, before: Record<string, unknown>, after: Re
   }
 }
 
+/** Notes when something was added or removed by hand ("-…" keys, see AppState.syncStamps). */
+export function stampNow(...keys: string[]) {
+  const stamps = { ...state.syncStamps };
+  for (const k of keys) stamps[k] = Math.max(Date.now(), (stamps[k] ?? 0) + 1);
+  state = { ...state, syncStamps: stamps };
+  void window.lumina.store.set('syncStamps', stamps);
+}
+const byId = (list: Category[] = []) => Object.fromEntries(list.map((c) => [c.id, c]));
+
 /** A list as { item: true }, so adding and removing one are both changes with a time. */
 export const asFlags = (list: string[] = []): Record<string, true> => Object.fromEntries(list.map((x) => [x, true as const]));
 /** Passwords and tokens in extension settings never leave the device. */
-export const isSecretSetting = (k: string) => /pass|token|secret|cookie|key/i.test(k);
+export const isSecretSetting = (k: string) => /pass|token|secret|cookie|key|session|auth/i.test(k);
 /** Extension settings as { "<extension>\n<setting>": value }. */
 export function flatExtSettings(all: AppState['extSettings'] = {}): Record<string, string | boolean> {
   const out: Record<string, string | boolean> = {};
@@ -602,6 +622,8 @@ export function setState<K extends keyof AppState>(key: K, value: AppState[K], p
     else if (key === 'manualSource') stampChanges('a:', state.manualSource, value as any);
     else if (key === 'readerSeries') stampChanges('r:', state.readerSeries, value as any);
     else if (key === 'disabledExts') stampChanges('d:', asFlags(state.disabledExts), asFlags(value as string[]));
+    else if (key === 'entryCategories') stampChanges('e:', state.entryCategories, value as any);
+    else if (key === 'categories') stampChanges('c:', byId(state.categories), byId(value as any));
     else if (key === 'extSettings') stampChanges('x:', flatExtSettings(state.extSettings), flatExtSettings(value as any));
   }
   state = { ...state, [key]: value };
@@ -676,6 +698,14 @@ export function sourceMediaId(extId: string, itemId: string): number {
 
 /** True while Incognito is on: watching and reading leave no trace. */
 export const isIncognito = () => !!state.settings.incognito;
+
+/** Takes titles off History, here and on your other devices. */
+export function removeHistory(which: (h: HistoryItem) => boolean) {
+  const gone = state.history.filter(which);
+  if (!gone.length) return;
+  stampNow(...gone.map((h) => '-h:' + h.key));
+  setState('history', state.history.filter((h) => !which(h)));
+}
 
 export function addHistory(item: Omit<HistoryItem, 'key' | 'at'>) {
   // Private sources never show up in History.

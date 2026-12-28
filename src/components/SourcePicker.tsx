@@ -70,11 +70,17 @@ function SourceSheet({
   onClose: () => void;
 }) {
   const list = useRef<HTMLDivElement>(null);
+  // The latest ones, without starting over (and moving the focus back) every time the page behind redraws.
+  const now = useRef({ sources, onPick, onClose });
+  now.current = { sources, onPick, onClose };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const { sources, onPick, onClose } = now.current;
       if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
+      } else if ((e.target as HTMLElement)?.closest?.('select, input')) {
+        return; // the language list has these keys
       } else if (/^[1-9]$/.test(e.key) && sources[Number(e.key) - 1]) {
         onPick(sources[Number(e.key) - 1].id);
       } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -88,7 +94,7 @@ function SourceSheet({
     window.addEventListener('keydown', onKey, true);
     (list.current?.querySelector<HTMLButtonElement>('.source-opt.on') ?? list.current?.querySelector<HTMLButtonElement>('.source-opt'))?.focus();
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [onClose, onPick, sources]);
+  }, []);
   // Rendered at the top level so the phone's floating nav bar can't cover it.
   return createPortal(
     <div className="modal-backdrop sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>

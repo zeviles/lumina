@@ -137,7 +137,8 @@ async function lookup(m: Media): Promise<string> {
   // An answer is as big as a cover: the covers on screen go first.
   await quiet(true);
   const titles = [m.title.english, m.title.romaji, ...(m.synonyms ?? []).slice(0, 1)].filter((t): t is string => !!t);
-  const mdId = await mangadexId(m).catch(() => '');
+  let down: unknown;
+  const mdId = await mangadexId(m).catch((e) => ((down = e), ''));
   await slot();
   try {
     if (mdId) {
@@ -145,7 +146,10 @@ async function lookup(m: Media): Promise<string> {
       const file = c.data?.[0]?.attributes?.fileName;
       if (file) return `https://uploads.mangadex.org/covers/${mdId}/${file}.512.jpg`;
     }
-    return await openLibrary(titles.slice(0, 2));
+    const other = await openLibrary(titles.slice(0, 2));
+    // MangaDex didn't answer: "none" isn't known, so it isn't remembered for days.
+    if (!other && down) throw down;
+    return other;
   } finally {
     release();
   }

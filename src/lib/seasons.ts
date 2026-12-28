@@ -2,6 +2,7 @@
 // and special as its own entry; one request gets the entry with two steps of links around it plus everything with
 // the same name, which is usually the whole series at once.
 import { gql, peekMedia, titleOf, type Media } from './anilist';
+import { getState } from '../state';
 import { buildStory, chainLinks, kindOf, nextInStory, parentOf, unlinked, type Season, type Story, type StoryNode, type StoryTitle } from './story';
 
 export type { Season, Story, StoryEntry } from './story';
@@ -54,7 +55,17 @@ function keep(k: Kept) {
 
 const name = (t: StoryTitle) => titleOf({ title: t } as Pick<Media, 'title'>);
 const recordOf = (id: number) => all().find((x) => x.ids.includes(id));
+const worked = new WeakMap<Kept, Map<string, Story | null>>();
+/** Worked out once for a loaded series: it's asked for dozens of times while a page opens. */
 function storyFrom(k: Kept, id: number): Story | null {
+  const key = `${id}|${getState().settings.titleLang}`;
+  let done = worked.get(k);
+  if (!done) worked.set(k, (done = new Map()));
+  let s = done.get(key);
+  if (s === undefined) done.set(key, (s = workOut(k, id)));
+  return s;
+}
+function workOut(k: Kept, id: number): Story | null {
   const bare = new Map(k.nodes.map((n) => [n.id, n]));
   const nodes = new Map<number, StoryNode>();
   for (const n of k.nodes) {

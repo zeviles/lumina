@@ -30,7 +30,7 @@ export function queueSeries(list: NewJob[]) {
     ...queue().filter((j) => !keys.has(j.key)),
     ...list.map((j) => ({ ...j, units: j.units && pending(j, j.units), count: j.units && pending(j, j.units).length, key: jobKey(j.mediaId, j.kind), failed: [] })),
   ]);
-  keys.forEach((k) => (waits.delete(k), strikes.delete(k)));
+  keys.forEach(freshStart);
   kick();
 }
 export const dropSeries = (keys: string[]) => save(queue().filter((j) => !keys.includes(j.key)));
@@ -39,7 +39,7 @@ export function pauseSeries(keys: string[] = queue().map((j) => j.key)) {
 }
 export function resumeSeries(keys: string[] = queue().map((j) => j.key)) {
   save(queue().map((j) => (keys.includes(j.key) ? { ...j, paused: undefined, note: undefined } : j)));
-  keys.forEach((k) => (waits.delete(k), strikes.delete(k)));
+  keys.forEach(freshStart);
   kick();
 }
 
@@ -112,6 +112,12 @@ const waits = new Map<string, number>();
 /** Failures in a row, per title. */
 const strikes = new Map<string, number>();
 const unitTries = new Map<string, number>();
+/** Queued or continued by you: earlier failures don't count any more. */
+function freshStart(key: string) {
+  waits.delete(key);
+  strikes.delete(key);
+  for (const k of [...unitTries.keys()]) if (k.startsWith(`${key}:`)) unitTries.delete(k);
+}
 
 function fail(j: SeriesJob, why: string) {
   const n = (strikes.get(j.key) ?? 0) + 1;

@@ -150,6 +150,8 @@ export interface ExtSettingField {
   label: string;
   type: 'text' | 'password' | 'toggle';
   placeholder?: string;
+  /** A switch the extension has on until you turn it off. */
+  default?: boolean;
 }
 
 export type DownloadStatus = 'queued' | 'downloading' | 'done' | 'error' | 'canceled';

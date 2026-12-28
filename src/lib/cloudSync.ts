@@ -9,7 +9,7 @@
 // all it does on your other devices is stop them from installing it again. A device that can't install an extension
 // (APK extensions on Android, a failed download) keeps it listed for the others.
 import { useSyncExternalStore } from 'react';
-import { getState, setState, type WatchPos } from '../state';
+import { getState, isSecretSetting, setState, stampNow, type AppState, type WatchPos } from '../state';
 import { toast } from './toast';
 import type { ExtMeta } from '../types';
 import { gql, SYNC_MEDIA_IDS } from './anilist';
@@ -129,18 +129,17 @@ function stamp(key: string, on: boolean) {
   }
 }
 /** Call when the user installs or uninstalls an extension by hand. */
-export const noteExtension = (id: string, on: boolean) => stamp('ext:' + id, on);
+export const noteExtension = (id: string, on: boolean) => (stamp('ext:' + id, on), stampNow((on ? 'i:' : '-i:') + id));
 /** Call when the user adds or removes a repository by hand. */
-export const noteRepo = (url: string, on: boolean) => stamp('repo:' + url, on);
+export const noteRepo = (url: string, on: boolean) => (stamp('repo:' + url, on), stampNow((on ? 'o:' : '-o:') + url));
 /** Call when the user saves an extension's settings. */
 export const noteExtSettings = (id: string) => stamp('set:' + id, true);
 
-const SECRET = /pass|token|cookie|secret|session|auth|key/i;
 /** Settings worth sharing: no secrets, nothing huge. */
 function shareable(v: ExtValues): ExtValues {
   const out: ExtValues = {};
   for (const [k, x] of Object.entries(v)) {
-    if (SECRET.test(k) || (typeof x === 'string' && x.length > 400)) continue;
+    if (isSecretSetting(k) || (typeof x === 'string' && x.length > 400)) continue;
     out[k] = x;
   }
   return out;
@@ -179,6 +178,8 @@ function mergeStamps(local: Snapshot, localStamps: Record<string, Stamp>, remote
   for (const [k, v] of Object.entries(localStamps)) put(k, v);
   return out;
 }
+/** The same content, whatever order it was put together in (two devices would keep rewriting each other's otherwise). */
+const plain = (o: object) => JSON.stringify(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : 1)));
 const same = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join('\n') === [...b].sort().join('\n');
 
 let running: Promise<string> | null = null;
@@ -284,9 +285,9 @@ async function doSync(): Promise<string> {
       !remote.stamps ||
       !same(remote.repos, cloudRepos) ||
       !same(Object.keys(remote.exts), Object.keys(exts)) ||
-      JSON.stringify(remote.stamps) !== JSON.stringify(stamps) ||
-      JSON.stringify(remote.settings ?? {}) !== JSON.stringify(settings) ||
-      JSON.stringify(remote.watch ?? {}) !== JSON.stringify(cloudWatch);
+      plain(remote.stamps) !== plain(stamps) ||
+      plain(remote.settings ?? {}) !== plain(settings) ||
+      plain(remote.watch ?? {}) !== plain(cloudWatch);
     if (changed) await writeSlot(slot.mediaId, await encode(merged));
     lastSig = signature();
     lastSyncedAt = Date.now();
@@ -315,11 +316,16 @@ const newestWatch = () => {
   for (const v of Object.values(getState().watch)) if (v.at > n) n = v.at;
   return n;
 };
+let sigOf: unknown[] = [];
+let sig = '';
 const signature = () => {
   const s = getState();
+  // Looked at every few seconds: only worked out again when one of these is another object.
+  const of: unknown[] = [s.auth, s.repos, s.installed, s.disabledExts, s.extSettings, s.watch] satisfies AppState[keyof AppState][];
+  if (of.every((x, i) => x === sigOf[i])) return sig;
+  sigOf = of;
   // Watch spots change every few seconds while playing: count them at most once every 2 minutes.
-  const newest = newestWatch();
-  return JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort(), s.extSettings, Math.floor(newest / 120_000)]);
+  return (sig = JSON.stringify([s.auth?.user.id ?? 0, [...s.repos].sort(), Object.keys(s.installed).sort(), [...s.disabledExts].sort(), s.extSettings, Math.floor(newestWatch() / 120_000)]));
 };
 const enabled = () => !!getState().auth && (getState().settings.aniCloudSync ?? true) && !getState().settings.incognito;
 
@@ -349,9 +355,9 @@ export function startCloudSync(): () => void {
   // Watch for local changes (checked every few seconds; cheap) and push them shortly after.
   let pending: number | undefined;
   const watch = setInterval(() => {
-    const sig = signature();
-    if (sig === lastSig || !enabled()) return;
-    lastSig = sig;
+    const now = signature();
+    if (now === lastSig || !enabled()) return;
+    lastSig = now;
     clearTimeout(pending);
     pending = window.setTimeout(quiet, 4000);
   }, 3000);

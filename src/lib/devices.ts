@@ -303,10 +303,17 @@ function switchPayload(): Full {
   const only = Object.fromEntries(Object.entries(stamps ?? {}).filter(([k]) => /^[sardx]:/.test(k)));
   return { settings, manualSource, disabledExts, extSettings, readerSeries, stamps: only };
 }
+let bigOf: unknown[] = [];
+let bigNow = '';
+/** Everything but progress, as one short value. Asked for every few seconds: worked out only when something changed. */
 const bigSig = () => {
   const s = getState();
-  const all = JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.manualSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings, s.readerSeries, sharedSettings()]);
-  return all.length + ':' + hashStr(all);
+  const of = [s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.manualSource, s.repos, s.installed, s.disabledExts, s.extSettings, s.readerSeries, s.settings, s.syncStamps];
+  if (of.every((x, i) => x === bigOf[i])) return bigNow;
+  bigOf = of;
+  const removed = Object.entries(s.syncStamps).filter(([k]) => k[0] === '-');
+  const all = JSON.stringify([s.localLibrary, s.categories, s.entryCategories, s.mappings, s.preferredSource, s.manualSource, s.repos, Object.keys(s.installed).sort(), s.disabledExts, s.extSettings, s.readerSeries, sharedSettings(), removed]);
+  return (bigNow = all.length + ':' + hashStr(all));
 };
 function hashStr(s: string) {
   let h = 2166136261;
@@ -342,7 +349,7 @@ function absorbProgress(p: Progress) {
     const map = new Map(s.history.map((h) => [h.key, h]));
     let changed = false;
     for (const h of p.history) {
-      if (!h?.key || typeof h.at !== 'number') continue;
+      if (!h?.key || typeof h.at !== 'number' || h.at <= (s.syncStamps['-h:' + h.key] ?? 0)) continue;
       const cur = map.get(h.key);
       const next = pickHistory(cur, h);
       if (next && JSON.stringify(next) !== JSON.stringify(cur)) ((map.set(h.key, next), (changed = true)));
@@ -351,34 +358,63 @@ function absorbProgress(p: Progress) {
   }
 }
 const union = (a: string[] = [], b: string[] = []) => [...new Set([...a, ...b])];
-/** Adds what another device has. Newest wins for times; nothing here is deleted by syncing. */
+/**
+ * Takes in what another device has. The newest change wins, and removing something by hand is a change too: it goes
+ * on your other devices as well. (Until 1.0.20 whatever you removed came back from them.) Extensions and repositories
+ * are only ever added, but one you removed here isn't put back.
+ */
 export async function absorbFull(f: Full) {
   const s = getState();
   absorbProgress(f);
+  const theirs = f.stamps && typeof f.stamps === 'object' ? f.stamps : {};
+  const mine = s.syncStamps ?? {};
+  const stamps = { ...mine };
+  const newer = (k: string) => (theirs[k] ?? 0) > (mine[k] ?? 0);
+  /** When it was last removed by hand, on either device. */
+  const removed = (k: string) => Math.max(theirs['-' + k] ?? 0, mine['-' + k] ?? 0);
+  for (const [k, at] of Object.entries(theirs)) if (/^-[lhcoi]:/.test(k) && typeof at === 'number' && newer(k)) stamps[k] = at;
+  /** Added by hand again after it was removed. */
+  const back = (k: string) => {
+    const at = Math.max(theirs[k] ?? 0, mine[k] ?? 0);
+    if (at > (stamps[k] ?? 0)) stamps[k] = at;
+    return !removed(k) || at > removed(k);
+  };
   const set = <K extends keyof AppState>(k: K, v: AppState[K]) => {
-    if (JSON.stringify(v) !== JSON.stringify(s[k])) setState(k, v);
+    if (JSON.stringify(v) !== JSON.stringify(getState()[k])) withoutStamps(() => setState(k, v));
   };
   if (f.localLibrary) {
     const lib = { ...s.localLibrary };
     const when = (e: any) => e?.changedAt ?? e?.addedAt ?? 0;
     for (const [k, v] of Object.entries(f.localLibrary)) if (v && (!lib[k] || when(v) > when(lib[k]))) lib[k] = v;
+    for (const k of Object.keys(lib)) if (removed('l:' + k) >= Math.max(1, when(lib[k]))) delete lib[k];
     set('localLibrary', lib);
   }
+  set('history', getState().history.filter((h) => !(removed('h:' + h.key) >= h.at)));
   if (f.categories) {
-    const cats = [...s.categories];
+    const cats = s.categories.map((c) => {
+      const other = newer('c:' + c.id) && f.categories!.find((x) => x?.id === c.id);
+      if (!other) return c;
+      stamps['c:' + c.id] = theirs['c:' + c.id];
+      return other;
+    });
     for (const c of f.categories) if (c?.id && !cats.some((x) => x.id === c.id)) cats.push(c);
-    set('categories', cats);
+    set('categories', cats.filter((c) => !removed('c:' + c.id)));
   }
   if (f.entryCategories) {
     const ec = { ...s.entryCategories };
-    for (const [k, v] of Object.entries(f.entryCategories)) ec[k] = union(ec[k], v);
+    for (const k of new Set([...Object.keys(ec), ...Object.keys(f.entryCategories)])) {
+      const a = mine['e:' + k];
+      const b = theirs['e:' + k];
+      // Changed since 1.0.21 on one of them: the newest choice. Before that there were no times: both.
+      const list = a || b ? ((b ?? 0) > (a ?? 0) ? f.entryCategories[k] : ec[k]) : union(ec[k], f.entryCategories[k]);
+      const left = list?.filter((id) => !removed('c:' + id));
+      if (left?.length) ec[k] = left;
+      else delete ec[k];
+      if ((b ?? 0) > (a ?? 0)) stamps['e:' + k] = b;
+    }
     set('entryCategories', ec);
   }
   // Settings and source matches: the newest change wins (a re-matched title, Sub ⇄ Dub, a new theme…).
-  const theirs = f.stamps && typeof f.stamps === 'object' ? f.stamps : {};
-  const mine = s.syncStamps ?? {};
-  const stamps = { ...mine };
-  const newer = (k: string) => (theirs[k] ?? 0) > (mine[k] ?? 0);
   const take = <T extends Record<string, any>>(cur: T, incoming: Record<string, any> | undefined, prefix: string, skip: string[] = []) => {
     if (!incoming || typeof incoming !== 'object') return cur;
     const out: Record<string, any> = { ...cur };
@@ -439,11 +475,12 @@ export async function absorbFull(f: Full) {
       }
       set('settings', next);
     }
+    if (f.repos) set('repos', union(s.repos, f.repos.filter((r) => back('o:' + r))));
+    for (const id of Object.keys(f.installed ?? {})) back('i:' + id);
     set('syncStamps', stamps);
   });
-  if (f.repos) set('repos', union(s.repos, f.repos));
   // Extensions this device is missing: install them from the repositories.
-  const missing = Object.values(f.installed ?? {}).filter((e: any) => e?.id && !getState().installed[e.id]) as ExtMeta[];
+  const missing = Object.values(f.installed ?? {}).filter((e: any) => e?.id && !getState().installed[e.id] && back('i:' + e.id)) as ExtMeta[];
   if (missing.length) {
     const avail = availableMap(await refreshRepos(true).catch(() => null));
     for (const m of missing) {
@@ -461,7 +498,7 @@ export async function absorbFull(f: Full) {
 // ───── relay link ─────
 let relay: Relay | null = null;
 let gKey: CryptoKey | null = null;
-let topics: { all: string; roster: string; inbox: (id: string) => string; snap: (id: string, i: number) => string } | null = null;
+let topics: { all: string; roster: string; inbox: (id: string) => string; now: (id: string) => string; snap: (id: string, i: number) => string } | null = null;
 let tick: number | undefined;
 let lastSent = 0;
 let lastBig = '';
@@ -767,6 +804,11 @@ function tickNow(): Promise<void> {
 }
 async function tickOnce() {
   if (!st().on || !gKey) return;
+  if (!Object.keys(st().peers).length) {
+    // Nobody to tell. The connection was for pairing: closed a while after that page was.
+    if (!needed()) stop();
+    return;
+  }
   const s = getState();
   const now = Date.now();
   // Changes since the last send go out, and the last minute's again (relay messages can be lost on the way;
@@ -860,7 +902,7 @@ async function onPairRequest(raw: any) {
   const mine = await newEcdh();
   const shared = await sharedKey(mine.privateKey, m.pub);
   const name = String(m.name || 'Device').slice(0, 30);
-  save({ ...s, peers: { ...s.peers, [id]: { name, seen: Date.now() } }, gone: s.gone?.filter((x) => x !== id) });
+  save({ ...st(), peers: { ...st().peers, [id]: { name, seen: Date.now() } }, gone: st().gone?.filter((x) => x !== id) });
   watchSnapshots();
   void pushRoster();
   void pushSnapshot();
@@ -912,7 +954,7 @@ export async function pairWith(input: string) {
       tmp.send(topic, { f: s.me, x: join });
       got = await Promise.race([answer, new Promise((r) => setTimeout(() => r(null), i < 6 ? 800 : 2500))]);
     }
-    if (!got) throw new Error('No answer. Check the code, and that Lumina is open on the other device. If it can’t be open now, make an invite there next time: that works while it’s off.');
+    if (!got) throw new Error('No answer. Check the code, and that Settings → Account is open on the other device. If it can’t be open now, make an invite there next time: that works while it’s off.');
     const shared = await sharedKey(mine.privateKey, got.pub);
     const grp = await unseal(shared, got.box);
     if (!grp || typeof grp.g !== 'string' || typeof grp.k !== 'string') throw new Error('The other device’s answer couldn’t be read.');
@@ -1057,7 +1099,8 @@ async function pushOnce(force: boolean) {
   const text = JSON.stringify(data);
   const sig = text.length + ':' + hashStr(text);
   const cur = snapState();
-  if (!force && sig === cur.sig && Date.now() - cur.at < SNAP_RENEW_MS) return;
+  const has = { big: bigSig(), rl: getState().readLocal, wl: getState().watchLocal };
+  if (!force && sig === cur.sig && Date.now() - cur.at < SNAP_RENEW_MS) return void (inSnap = has);
   const at = Date.now();
   const sealed = await seal(gKey, { t: 'snap', at, from: s.me, name: s.name, peers: s.peers, data });
   const id = randId(8);
@@ -1081,6 +1124,7 @@ async function pushOnce(force: boolean) {
   }
   if (st().g !== s.g || relay !== r) return;
   saveSnap({ sig, at, n, last: JSON.parse(last.text).i });
+  inSnap = has;
   snapChecked = at;
   emit();
 }
@@ -1100,8 +1144,44 @@ async function checkSnapshot() {
 /** Takes this device's snapshot off the relays (sync turned off, or it left the group). */
 function dropSnapshot() {
   const cur = snapState();
-  if (relay && topics) for (let i = 0; i < Math.max(1, cur.n); i++) relay.clear(topics.snap(st().me, i));
+  if (relay && topics) {
+    for (let i = 0; i < Math.max(1, cur.n); i++) relay.clear(topics.snap(st().me, i));
+    if (nowLeft) relay.clear(topics.now(st().me));
+  }
+  nowLeft = false;
+  inSnap = null;
   saveSnap({ sig: '', at: 0, n: 0 });
+}
+/** What the snapshot on the relays already has (this run). */
+let inSnap: { big: string; rl: Record<string, number>; wl: Record<string, number> } | null = null;
+let nowLeft = false;
+/**
+ * While you watch or read only your place changes. The whole library (hundreds of kilobytes, on every relay, twice a
+ * minute) isn't left again for that: a small message with what changed since the snapshot is, and the snapshot itself
+ * when you leave. False if the snapshot has to go instead.
+ */
+async function pushPlace(): Promise<boolean> {
+  const has = inSnap;
+  const since = snapState().at;
+  if (!has || !since || !gKey || !topics || !relay || !st().on || bigSig() !== has.big) return false;
+  const s = getState();
+  const later = <T extends { at: number }>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v.at > since - 5000));
+  const risen = (now: Record<string, number>, was: Record<string, number>) => (now === was ? {} : Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== was[k])));
+  const p: Progress = { watch: later(s.watch), readPos: later(s.readPos), history: s.history.filter((h) => h.at > since - 5000), readLocal: risen(s.readLocal, has.rl), watchLocal: risen(s.watchLocal, has.wl) };
+  const topic = topics.now(st().me);
+  const text = wrap({ f: st().me, x: await seal(gKey, { t: 'now', at: Date.now(), from: st().me, p }) });
+  if (text.length > CHUNK) return false;
+  nowLeft = true;
+  return relay?.keep(topic, text) ?? false;
+}
+const nowSeen = new Map<string, number>();
+async function onPlace(peer: string, raw: any) {
+  const text = collect(raw);
+  const m = gKey && text && st().on && !isGone(peer) ? await unseal(gKey, text) : null;
+  if (!m || m.t !== 'now' || m.from !== peer || typeof m.at !== 'number' || m.at <= (nowSeen.get(peer) ?? 0)) return;
+  nowSeen.set(peer, m.at);
+  absorbProgress(m.p ?? {});
+  markSynced(peer, m.at);
 }
 let snapTimer: number | undefined;
 let snapDue = 0;
@@ -1113,7 +1193,9 @@ function snapshotSoon() {
   snapTimer = window.setTimeout(
     () => {
       snapDue = 0;
-      void pushSnapshot();
+      void pushPlace()
+        .catch(() => false)
+        .then((ok) => (ok ? undefined : pushSnapshot()));
     },
     Math.max(0, Math.min(5000, snapDue - now)),
   );
@@ -1124,7 +1206,13 @@ let snapListening = new Set<string>();
 /** Listens for the snapshot of every device in the group (the relay sends the kept one straight away). */
 function watchSnapshots() {
   if (!relay || !topics) return;
-  for (const id of Object.keys(st().peers)) listenSnap(id, 0);
+  for (const id of Object.keys(st().peers)) {
+    listenSnap(id, 0);
+    const topic = topics.now(id);
+    if (snapListening.has(topic)) continue;
+    snapListening.add(topic);
+    relay.listen(topic, (raw) => void onPlace(id, raw).catch((e) => console.error('[devices] place failed', e)));
+  }
 }
 function listenSnap(id: string, i: number) {
   if (!relay || !topics) return;
@@ -1149,12 +1237,18 @@ async function onSnapshot(peer: string, raw: any) {
   snapParts.delete(key);
   const m = await unseal(gKey, p.got.join(''));
   if (!m || m.t !== 'snap' || m.from !== peer || typeof m.at !== 'number' || m.at <= (snapState().seen[peer] ?? 0)) return;
+  const before = snapState().seen[peer] ?? 0;
   saveSnap({ seen: { ...snapState().seen, [peer]: m.at } });
   const known = st().peers[peer];
   const name = String(m.name || 'Device').slice(0, 30);
   if (known && known.name !== name) save({ ...st(), peers: { ...st().peers, [peer]: { ...known, name } } });
   mergeRoster(m.peers, undefined, { [peer]: { name: String(m.name || 'Device').slice(0, 30), seen: 0 } });
-  await absorbFull(m.data ?? {});
+  try {
+    await absorbFull(m.data ?? {});
+  } catch (e) {
+    saveSnap({ seen: { ...snapState().seen, [peer]: before } }); // taken in again next time
+    throw e;
+  }
   markSynced(peer, m.at);
 }
 
@@ -1211,7 +1305,7 @@ function handToSystem(send: { topic: string; text: string }[] = []) {
     on: ids.length > 0,
     relays: relay?.urls() ?? [],
     // The first pieces are enough for nearly every library; the rest is fetched when the app opens.
-    fetch: topics ? [topics.roster, ...ids.flatMap((id) => [0, 1, 2, 3, 4, 5].map((i) => topics!.snap(id, i)))].slice(0, 60) : [],
+    fetch: topics ? [topics.roster, ...ids.map((id) => topics!.now(id)), ...ids.flatMap((id) => [0, 1, 2, 3, 4, 5].map((i) => topics!.snap(id, i)))].slice(0, 60) : [],
     send,
     now: send.length > 0 && document.visibilityState === 'hidden',
   }).catch(() => {});
@@ -1246,7 +1340,10 @@ export function removeDevice(id: string) {
   const s = st();
   const peers = { ...s.peers };
   delete peers[id];
-  if (relay && topics) for (let i = 0; i < 6; i++) relay.clear(topics.snap(id, i));
+  if (relay && topics) {
+    for (let i = 0; i < 6; i++) relay.clear(topics.snap(id, i));
+    relay.clear(topics.now(id));
+  }
   save({ ...withGone(s, id), peers });
   void pushRoster();
 }
@@ -1276,9 +1373,19 @@ export async function syncDevicesNow(): Promise<boolean> {
 }
 
 // ───── lifecycle ─────
+/** Until when this device answers to its pairing code. */
+let pairUntil = 0;
+/** Without linked devices nothing is sent and the relays aren't used at all: most people have one device. */
+const needed = () => Object.keys(st().peers).length > 0 || (st().invite?.exp ?? 0) > Date.now() || Date.now() < pairUntil;
+/** The page with this device's code is open (call the result when it closes): the code works until 10 minutes after. */
+export function pairingOpen(): () => void {
+  pairUntil = Infinity;
+  if (running && !relay && st().on) void begin(false);
+  return () => void (pairUntil = Date.now() + 10 * 60_000);
+}
 async function begin(announce: boolean, reuse: Relay | null = null) {
   const s = st();
-  if (!s.on) {
+  if (!s.on || !needed()) {
     reuse?.close();
     if (relay === reuse) relay = null;
     return;
@@ -1301,7 +1408,7 @@ async function begin(announce: boolean, reuse: Relay | null = null) {
   gKey = await aesKey(unb64u(s.k));
   pairKey = await codeKey(s.code);
   const base = await groupBase(s.g);
-  topics = { all: `${base}/a`, roster: `${base}/r`, inbox: (id) => `${base}/i/${id}`, snap: (id, i) => `${base}/s/${id}/${i}` };
+  topics = { all: `${base}/a`, roster: `${base}/r`, inbox: (id) => `${base}/i/${id}`, now: (id) => `${base}/n/${id}`, snap: (id, i) => `${base}/s/${id}/${i}` };
   r.listen(topics.all, (m) => void onGroup(m));
   r.listen(topics.inbox(s.me), (m) => void onGroup(m));
   r.listen(topics.roster, (m) => void onRoster(m));

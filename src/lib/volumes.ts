@@ -39,7 +39,8 @@ async function load(m: Media): Promise<VolumeData | null> {
   const mdId = await mangadexId(m);
   if (!mdId) return null;
   const [agg, covers] = await Promise.all([
-    queuedJson(`${API}/manga/${mdId}/aggregate?`).catch(() => null),
+    // Not answered: thrown, or "no volumes" would be remembered for a week.
+    queuedJson(`${API}/manga/${mdId}/aggregate`),
     (async () => {
       const out: any[] = [];
       for (let offset = 0; offset < 500; offset += 100) {

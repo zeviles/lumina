@@ -109,7 +109,7 @@ export function mangayomi(env: Env): Mod {
       .map((p) => {
         const text = p.editTextPreference;
         const t = text ?? p.switchPreferenceCompat ?? p.checkBoxPreference;
-        return { key: p.key, label: String(t.title ?? p.key), type: text ? (/passw|token|secret/i.test(p.key) ? 'password' : 'text') : 'toggle', placeholder: text ? String(text.value ?? '') : undefined };
+        return { key: p.key, label: String(t.title ?? p.key), type: text ? (/passw|token|secret/i.test(p.key) ? 'password' : 'text') : 'toggle', placeholder: text ? String(text.value ?? '') : undefined, default: text ? undefined : !!t.value };
       }),
     getPopular: withCtx(1, async (p) => list(await ext.getPopular(p))),
     getLatest: withCtx(1, async (p) => list(await ext.getLatestUpdates(p))),

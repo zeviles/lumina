@@ -111,7 +111,7 @@ export function miru(env: Env): Mod {
   const mod: Mod = {
     settings: async () => {
       await ready;
-      return fields.map((f) => ({ key: f.key, label: String(f.title ?? f.key), type: /toggle|switch/i.test(String(f.type)) ? 'toggle' : /passw|token/i.test(f.key) ? 'password' : 'text', placeholder: String(f.defaultValue ?? '') }));
+      return fields.map((f) => ({ key: f.key, label: String(f.title ?? f.key), type: /toggle|switch/i.test(String(f.type)) ? 'toggle' : /passw|token/i.test(f.key) ? 'password' : 'text', placeholder: String(f.defaultValue ?? ''), default: f.defaultValue === true || f.defaultValue === 'true' }));
     },
     getPopular: withCtx(1, async (p) => list(await ext.latest(p))),
     getLatest: withCtx(1, async (p) => list(await ext.latest(p))),
