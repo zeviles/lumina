@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { useCallback, useState, useSyncExternalStore } from 'react';
 import type { DownloadTask, ExtChapter, ExtEpisode } from './types';
 
 export type Route =
@@ -73,14 +73,57 @@ export function takeCarry(mediaId: number): { number?: number } | null {
   return Date.now() - c.at < 120_000 ? c : null;
 }
 
+/**
+ * What a page remembers for as long as you can go back to it: its filters, loaded results, scroll place. Opening a
+ * title and coming back used to clear every filter and jump to the top.
+ */
+const kept = new WeakMap<Route, Map<string, unknown>>();
+export function keptOf(r: Route): Map<string, unknown> {
+  let m = kept.get(r);
+  if (!m) kept.set(r, (m = new Map()));
+  return m;
+}
+/** useState that is still there when you come back to this page. */
+export function useKept<T>(key: string, initial: T | (() => T)) {
+  const [store] = useState(() => keptOf(stack[stack.length - 1]));
+  const [value, setValue] = useState<T>(() => (store.has(key) ? (store.get(key) as T) : typeof initial === 'function' ? (initial as () => T)() : initial));
+  const set = useCallback(
+    (v: T | ((prev: T) => T)) =>
+      setValue((prev) => {
+        const next = typeof v === 'function' ? (v as (p: T) => T)(prev) : v;
+        store.set(key, next);
+        return next;
+      }),
+    [store, key],
+  );
+  return [value, set] as const;
+}
+/** A new number for every page opened, the same one again on coming back to it. */
+let routeIds = 0;
+export function routeId(r: Route): number {
+  const m = keptOf(r);
+  if (!m.has('#id')) m.set('#id', ++routeIds);
+  return m.get('#id') as number;
+}
+
+/** The page on screen was reached with Back: it opens at the place you left it. */
+let wentBack = false;
+export const cameBack = () => wentBack;
+/** Runs just before the page changes, while the old one is still there (App notes how far it was scrolled). */
+let leaving: ((from: Route) => void) | null = null;
+export const onLeave = (fn: typeof leaving) => void (leaving = fn);
 export function navigate(r: Route, replace = false) {
   carry = null;
+  leaving?.(stack[stack.length - 1]);
+  wentBack = false;
   stack = replace ? [...stack.slice(0, -1), r] : [...stack, r].slice(-50);
   emit();
 }
 export function goBack() {
   carry = null;
   if (stack.length > 1) {
+    leaving?.(stack[stack.length - 1]);
+    wentBack = true;
     stack = stack.slice(0, -1);
     emit();
   }

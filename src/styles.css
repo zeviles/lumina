@@ -2300,3 +2300,9 @@ html.bg-frost:not(.oled) .glass { background:
   .incog-pill { width: 38px; min-height: 38px; padding: 0; justify-content: center; }
   .incog-pill span { display: none; }
 }
+
+/* Filters: the titles from before fade while the new ones load; the panel's own button stays in reach. */
+.grid.updating, .disc-list.updating { opacity: 0.45; pointer-events: none; }
+.fp-done { display: flex; justify-content: flex-end; gap: 8px; position: sticky; bottom: 0; }
+@media (max-width: 760px) { .fp-done { bottom: 84px; } .fp-done .primary { flex: 1; } }
+.lib-chips { margin-top: 10px; }

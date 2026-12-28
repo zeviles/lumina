@@ -5,7 +5,7 @@ import { availableMap, extUpdates, refreshRepos, useRepoData, useReposLoading } 
 import { setShowAdult } from '../lib/pin';
 import { normalizeRepoInput } from '../lib/repoParse';
 import { noteExtSettings, noteExtension, noteRepo, syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
-import { navigate } from '../nav';
+import { navigate, useKept } from '../nav';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { getState, setState, useAppState } from '../state';
@@ -37,8 +37,8 @@ export function Extensions() {
   const loading = useReposLoading();
   const [tab, setTab] = useState<Tab>(Object.keys(installed).length ? 'installed' : 'available');
   const [type, setType] = usePersisted<TypeFilter>('extensions.type', 'all');
-  const [q, setQ] = useState('');
-  const [lang, setLang] = useState('');
+  const [q, setQ] = useKept('q', '');
+  const [lang, setLang] = useKept('lang', '');
   const [busy, setBusy] = useState<string | null>(null);
   const [settingsFor, setSettingsFor] = useState<ExtMeta | null>(null);
   const [logFor, setLogFor] = useState<ExtMeta | null>(null);
@@ -102,7 +102,8 @@ export function Extensions() {
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const haystack = (e: ExtMeta) => `${e.name} ${e.id} ${e.lang} ${e.description ?? ''} ${e.repoName ?? ''}`.toLowerCase();
   const filterFn = (e: ExtMeta) =>
-    (!lang || e.lang === lang) &&
+    // One for all languages has yours too.
+    (!lang || e.lang === lang || /^(all|multi)$/i.test(e.lang)) &&
     (type === 'all' || (e.type ?? 'anime') === type || e.type === 'multi') &&
     (!words.length || words.every((w) => haystack(e).includes(w)));
   // Best matches first: names that start with the query, then names that contain it, then the rest.

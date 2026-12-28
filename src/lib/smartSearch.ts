@@ -244,6 +244,37 @@ export function localMatches(q: string, kind: 'anime' | 'manga', adult: BrowseOp
   return out.sort((a, b) => b.score - a.score || b.start - a.start).slice(0, 8);
 }
 
+/** Whether a title matches every filter. */
+export function fitsFilters(o: BrowseOptions, m: Media): boolean {
+  const allowAdult = adultFilter(o.adult);
+  return (
+    (!o.genre || m.genres?.includes(o.genre)) &&
+    (!o.format || m.format === o.format) &&
+    (!o.status || (m.liveStatus ?? m.status) === o.status) &&
+    (!o.released || m.status !== 'NOT_YET_RELEASED') &&
+    (!o.startYear || m.startDate?.year === o.startYear) &&
+    (o.tags ?? []).every((t) => m.tags?.some((x) => x.name === t)) &&
+    !(o.excludeTags ?? []).some((t) => m.tags?.some((x) => x.name === t)) &&
+    (!o.season || m.season === o.season) &&
+    (!o.seasonYear || m.seasonYear === o.seasonYear) &&
+    (!o.country || m.countryOfOrigin === o.country) &&
+    (o.genres ?? []).every((g) => m.genres?.includes(g)) &&
+    !(o.excludeGenres ?? []).some((g) => m.genres?.includes(g)) &&
+    (!o.minScore || (m.averageScore ?? 0) >= o.minScore) &&
+    (!o.notOnList || !m.mediaListEntry) &&
+    (allowAdult === null || !!m.isAdult === allowAdult)
+  );
+}
+/** Titles already seen on this device that match the filters, best first: shown while AniList is slow or taking a break. */
+export function knownMatches(o: BrowseOptions): Media[] {
+  const type = o.kind === 'manga' ? 'MANGA' : 'ANIME';
+  const by = (m: Media) => (o.sort === 'SCORE_DESC' ? m.averageScore : o.sort === 'START_DATE_DESC' ? m.startDate?.year : o.sort === 'ID_DESC' ? m.id : m.popularity) ?? 0;
+  return seenMedia()
+    .filter((m) => m.type === type && fitsFilters(o, m))
+    .sort((a, b) => by(b) - by(a) || (b.popularity ?? 0) - (a.popularity ?? 0))
+    .slice(0, 42);
+}
+
 /** The query names a season, part, film or number itself, so a sequel may well be what's meant. */
 const ASKS_SEQUEL = /\b(season|part|cour|movie|film|ova|final|s\d+|\d+(st|nd|rd|th)?|ii|iii|iv)\b/;
 
@@ -263,23 +294,15 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   const allowAdult = adultFilter(o.adult);
   // Every title shown must match every filter, wherever it came from (titles added by id from the other
   // catalogues or the local index are checked here too).
-  const passes = (m: Media) =>
-    (!o.genre || m.genres?.includes(o.genre)) &&
-    (!o.format || m.format === o.format) &&
-    (!o.status || m.status === o.status) &&
-    (!o.season || m.season === o.season) &&
-    (!o.seasonYear || m.seasonYear === o.seasonYear) &&
-    (!o.country || m.countryOfOrigin === o.country) &&
-    (o.genres ?? []).every((g) => m.genres?.includes(g)) &&
-    !(o.excludeGenres ?? []).some((g) => m.genres?.includes(g)) &&
-    (!o.minScore || (m.averageScore ?? 0) >= o.minScore) &&
-    (!o.notOnList || !m.mediaListEntry) &&
-    (allowAdult === null || !!m.isAdult === allowAdult);
+  const passes = (m: Media) => fitsFilters(o, m);
   const lc = (x: string) => x.toLowerCase();
   const extraPasses = (t: CatalogTitle) =>
     (!o.genre || (t.genres ?? []).map(lc).includes(lc(o.genre))) &&
     (!o.format || t.format === o.format) &&
     (!o.status || t.status === o.status) &&
+    (!o.startYear || t.year === o.startYear) &&
+    (o.tags ?? []).every((g) => (t.genres ?? []).map(lc).includes(lc(g))) &&
+    !(o.excludeTags ?? []).some((g) => (t.genres ?? []).map(lc).includes(lc(g))) &&
     (!o.season || t.season === o.season) &&
     (!o.seasonYear || t.year === o.seasonYear) &&
     (!o.country || t.country === o.country) &&
@@ -289,7 +312,7 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
     (allowAdult === null || !!t.adult === allowAdult);
   // AniList's search drops some matches when filters are added (e.g. "hunter" + Manhwa + Action + Releasing
   // misses Metro Hunter), so with filters on, the plain search is fetched too and filtered here.
-  const filtered = !!(o.genre || o.format || o.status || o.season || o.seasonYear || o.country);
+  const filtered = !!(o.genre || o.genres?.length || o.excludeGenres?.length || o.tags?.length || o.excludeTags?.length || o.minScore || o.format || o.status || o.season || o.seasonYear || o.startYear || o.country);
   const plain: BrowseOptions = { kind, search: o.search, adult: o.adult, sort: 'SEARCH_MATCH' };
   const broad: Promise<Media[]> = filtered
     ? Promise.all([1, 2].map((page) => withTimeout(browse({ ...plain, page }).then((r) => r.media), 6000, [] as Media[]))).then((p) => p.flat())

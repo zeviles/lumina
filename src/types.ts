@@ -82,6 +82,8 @@ export interface ExtFilter {
   label: string;
   type: 'select' | 'toggle' | 'text';
   options?: { value: string; label: string }[];
+  /** What the source itself starts with, when that isn't its first choice or "off". */
+  default?: string | boolean;
 }
 
 export interface ExtEpisode {

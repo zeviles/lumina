@@ -22,7 +22,7 @@ import { searchMedia, titleOf, visible, formatLabel, type Media } from '../lib/a
 import { addToLibrary, removeFromLibrary, srcKey } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cleanSourceDescription, cx } from '../lib/util';
-import { navigate, openBrowser } from '../nav';
+import { navigate, openBrowser, useKept } from '../nav';
 import { getState, setState, sourceMediaId, updateSettings, useAppState, watchedUpTo } from '../state';
 import type { ExtDetails, ExtFilter, ExtMeta, ExtPage, ExtSearchItem } from '../types';
 import { SourceCard } from '../components/AnimeCard';
@@ -33,7 +33,7 @@ import { ChapterList, EpisodeList } from '../components/Units';
 import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
 import { ReplaceSource } from '../components/ReplaceSource';
 import { openSourceSite } from '../lib/siteBrowser';
-import { ICompass, IGlobe, ILibrary, ILink, IPuzzle, ISearch, IShield } from '../components/icons';
+import { ICompass, IGlobe, ILibrary, ILink, IPuzzle, ISearch, IShield, ISliders } from '../components/icons';
 import { setShowAdult } from '../lib/pin';
 
 /** All / General / 18+ switch for the Sources pages. While 18+ is off only general things show. */
@@ -178,47 +178,80 @@ export function SourceCatalog({ extId, initialQuery = '' }: { extId: string; ini
 
 function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }) {
   const [methods, setMethods] = useState<string[] | null>(null);
-  const [mode, setMode] = useState<Mode>(initialQuery ? 'search' : 'popular');
-  const [q, setQ] = useState(initialQuery);
-  const [submitted, setSubmitted] = useState(initialQuery);
-  const [filters, setFilters] = useState<ExtFilter[]>([]);
-  const [fv, setFv] = useState<Record<string, unknown>>({});
-  const [items, setItems] = useState<ExtSearchItem[]>([]);
-  const [page, setPage] = useState(1);
-  const [hasNext, setHasNext] = useState(false);
+  const [mode, setMode] = useKept<Mode>('mode', initialQuery ? 'search' : 'popular');
+  const [q, setQ] = useKept('q', initialQuery);
+  const [submitted, setSubmitted] = useKept('submitted', initialQuery);
+  const [filters, setFilters] = useKept<ExtFilter[]>('filters', []);
+  const [fv, setFv] = useKept<Record<string, unknown>>('fv', {});
+  const [open, setOpen] = useKept('open', false);
+  /** The same choices a moment later: a text filter doesn't ask the site at every letter. */
+  const [asked, setAsked] = useKept('asked', fv);
+  useEffect(() => {
+    if (asked === fv) return;
+    const t = setTimeout(() => setAsked(fv), 450);
+    return () => clearTimeout(t);
+  }, [fv, asked]);
+  /** Sets a filter, or takes it off when it is what the source starts with. */
+  const pick = (f: ExtFilter, v: string | boolean) => {
+    const next = { ...fv };
+    if (v === (f.default ?? (f.type === 'toggle' ? false : f.type === 'text' ? '' : f.options?.[0]?.value ?? ''))) delete next[f.key];
+    else next[f.key] = v;
+    setFv(next);
+    setMode('search');
+  };
+  const picked = Object.keys(fv).length;
+  const [items, setItems] = useKept<ExtSearchItem[]>('items', []);
+  const [page, setPage] = useKept('page', 1);
+  const [hasNext, setHasNext] = useKept('hasNext', false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [visits, setVisits] = useState(0);
   const [replacing, setReplacing] = useState(false);
+  const [loaded, setLoaded] = useKept('loaded', '');
   const req = useRef(0);
   const showAdult = useAppState((s) => s.settings.showAdult);
   const adultFilter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
 
+  const chosen = useRef(false);
+  chosen.current = picked > 0;
   useEffect(() => {
     void extMethods(meta).then((m) => {
       setMethods(m);
-      if (!initialQuery && !m.includes('getPopular')) setMode(m.includes('getLatest') ? 'latest' : 'search');
+      setMode((now) => (now === 'popular' && !m.includes('getPopular') ? (m.includes('getLatest') ? 'latest' : 'search') : now));
     });
-    void sourceFilters(meta.id).then((f) => setFilters(Array.isArray(f) ? f : []));
-  }, [meta, initialQuery]);
+    let alive = true;
+    void sourceFilters(meta.id).then((f) => alive && f.length && setFilters(f));
+    // Asked again once the source had time to fetch its genres. Not after you chose something: the list may have moved.
+    const t = setTimeout(() => {
+      if (chosen.current) return;
+      void sourceFilters(meta.id, true).then((f) => alive && !chosen.current && f.length && setFilters(f));
+    }, 5000);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [meta]);
 
+  const want = JSON.stringify([mode, mode === 'search' ? [submitted, asked] : '', visits]);
   const load = (p: number) => {
     const id = ++req.current;
     setLoading(true);
     setError('');
     // Page 1 of Popular / Latest: show last time's page at once; the fresh one replaces it.
+    if (p === 1 && mode === 'search') setItems([]);
     if (p === 1 && mode !== 'search') {
       const old = peekSaved<ExtPage>(mode === 'popular' ? cacheKeys.popular(meta.id, 1) : cacheKeys.latest(meta.id, 1));
       setItems(old?.items ?? []);
     }
     const call =
-      mode === 'popular' ? popularPage(meta.id, p) : mode === 'latest' ? latestPage(meta.id, p) : searchSourcePage(meta.id, submitted, p, fv);
+      mode === 'popular' ? popularPage(meta.id, p) : mode === 'latest' ? latestPage(meta.id, p) : searchSourcePage(meta.id, submitted, p, asked);
     call
       .then((r) => {
         if (id !== req.current) return;
         setItems((prev) => (p === 1 ? r.items : [...prev, ...r.items.filter((x) => !prev.some((y) => y.id === x.id))]));
         setHasNext(r.hasNextPage);
         setPage(p);
+        setLoaded(want);
       })
       .catch((e) => id === req.current && setError(e.message))
       .finally(() => id === req.current && setLoading(false));
@@ -226,14 +259,17 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
 
   useEffect(() => {
     if (!methods) return;
-    if (mode === 'search' && !submitted && !Object.keys(fv).length) {
+    if (mode === 'search' && !submitted && !Object.keys(asked).length) {
+      req.current++;
+      setLoading(false);
       setItems([]);
       setHasNext(false);
       return;
     }
+    if (loaded === want && items.length) return; // back on this page: it's all still here
     load(1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [methods, mode, submitted, fv, visits]);
+  }, [methods, mode, submitted, asked, visits]);
 
   // The site may work after a visit (a check, a login): load the list again.
   const visit = () => void openSourceSite(meta, () => setVisits((n) => n + 1));
@@ -244,7 +280,7 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
     const el = sentinel.current;
     if (!el) return;
     const io = new IntersectionObserver((es) => {
-      if (es[0].isIntersecting && hasNext && !loading) load(page + 1);
+      if (es[0].isIntersecting && hasNext && !loading && !error && loaded === want) load(page + 1);
     });
     io.observe(el);
     return () => io.disconnect();
@@ -289,13 +325,25 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
           <button className="btn primary">Search</button>
         </form>
       </div>
-      {mode === 'search' && filters.length > 0 && (
+      {filters.length > 0 && (
+        <div className="row-actions src-filters-head">
+          <button className={cx('btn sm', open || picked ? 'primary' : 'glass')} onClick={() => setOpen(!open)} aria-expanded={open}>
+            <ISliders size={14} /> Filters{picked > 0 && ` (${picked})`}
+          </button>
+          {picked > 0 && (
+            <button className="btn sm glass" onClick={() => setFv({})}>
+              Clear filters
+            </button>
+          )}
+        </div>
+      )}
+      {open && filters.length > 0 && (
         <div className="filters glass">
           {filters.map((f) => (
             <label key={f.key}>
               {f.label}
               {f.type === 'select' ? (
-                <select value={String(fv[f.key] ?? '')} onChange={(e) => setFv({ ...fv, [f.key]: e.target.value || undefined })}>
+                <select value={String(fv[f.key] ?? f.default ?? f.options?.[0]?.value ?? '')} onChange={(e) => pick(f, e.target.value)}>
                   {(f.options ?? []).map((o) => (
                     <option key={o.value} value={o.value}>
                       {o.label}
@@ -303,9 +351,9 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
                   ))}
                 </select>
               ) : f.type === 'toggle' ? (
-                <Toggle checked={!!fv[f.key]} onChange={(v) => setFv({ ...fv, [f.key]: v || undefined })} />
+                <Toggle checked={!!(fv[f.key] ?? f.default)} onChange={(v) => pick(f, v)} />
               ) : (
-                <input className="input glass" value={String(fv[f.key] ?? '')} onChange={(e) => setFv({ ...fv, [f.key]: e.target.value || undefined })} />
+                <input className="input glass" value={String(fv[f.key] ?? f.default ?? '')} onChange={(e) => pick(f, e.target.value)} />
               )}
             </label>
           ))}
@@ -316,7 +364,7 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
           error={error}
           onRetry={() => {
             clearSourceDown(meta.id, error);
-            load(page);
+            load(loaded === want ? page + 1 : 1);
           }}
           onSite={visit}
           onReplace={() => setReplacing(true)}
@@ -336,31 +384,37 @@ function Catalog({ meta, initialQuery }: { meta: ExtMeta; initialQuery: string }
       <div ref={sentinel} />
       {loading && (shown.length ? <div className="center-pad"><Spinner /></div> : <SkeletonCards count={12} />)}
       {!loading && !shown.length && !error && !hiddenAdult && (
-        <div className="center-pad muted">{mode === 'search' && !submitted ? 'Type something to search this source.' : 'Nothing found.'}</div>
+        <div className="center-pad muted">{mode === 'search' && !submitted && !picked ? 'Type something to search this source.' : 'Nothing found.'}</div>
       )}
     </div>
   );
 }
 
 function GlobalSearch({ query, sources }: { query: string; sources: ExtMeta[] }) {
-  const [q, setQ] = useState(query);
-  const [submitted, setSubmitted] = useState(query);
-  const [results, setResults] = useState<Record<string, { items?: ExtSearchItem[]; error?: string }>>({});
+  const [q, setQ] = useKept('q', query);
+  const [submitted, setSubmitted] = useKept('submitted', query);
+  const [done, setDone] = useKept('done', '');
+  const [results, setResults] = useKept<Record<string, { items?: ExtSearchItem[]; error?: string }>>('results', {});
+  const round = useRef(0);
   const showAdult = useAppState((s) => s.settings.showAdult);
   const adultFilter = useAppState((s) => s.settings.sourceAdultFilter ?? 'all');
   // "18+" also searches general sources: their 18+ titles are kept, the rest filtered out below.
   const list = sources.filter((s) => adultFilter === 'adult' || passesAdult(s.nsfw, showAdult, adultFilter));
   const ids = list.map((s) => s.id).join();
-  const run = (s: ExtMeta) =>
+  // Answers to the words before these are dropped: a slow source used to put them under the new search.
+  const run = (s: ExtMeta, n = round.current) =>
     searchSourcePage(s.id, submitted, 1).then(
-      (r) => setResults((prev) => ({ ...prev, [s.id]: { items: markAdult(r.items, s) } })),
-      (e) => setResults((prev) => ({ ...prev, [s.id]: { error: e.message } })),
+      (r) => n === round.current && setResults((prev) => ({ ...prev, [s.id]: { items: markAdult(r.items, s) } })),
+      (e) => n === round.current && setResults((prev) => ({ ...prev, [s.id]: { error: e.message } })),
     );
   useEffect(() => {
-    if (!submitted) return;
+    const want = `${submitted}|${ids}`;
+    if (!submitted || (done === want && list.every((s) => results[s.id]))) return;
+    const n = ++round.current;
+    setDone(want);
     setResults({});
     // On a slow connection a few at a time: all at once made every one of them slow.
-    void inParallel([...list].sort((a, b) => fitsLang(a.lang) - fitsLang(b.lang)), slowLine() ? 4 : 12, run);
+    void inParallel([...list].sort((a, b) => fitsLang(a.lang) - fitsLang(b.lang)), slowLine() ? 4 : 12, (s) => (n === round.current ? run(s, n) : Promise.resolve()));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [submitted, ids]);
   return (

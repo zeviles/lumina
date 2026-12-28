@@ -185,24 +185,26 @@ private fun describeMangaFilters(list: FilterList): JsonArray = buildJsonArray {
         put("value", value)
         put("label", label)
     }
-    fun field(key: String, label: String, type: String, options: List<JsonObject>? = null) = buildJsonObject {
+    fun field(key: String, label: String, type: String, start: Any?, options: List<JsonObject>? = null) = buildJsonObject {
         put("key", key)
         put("label", label)
         put("type", type)
+        if (start is Boolean) put("default", start) else put("default", "${start ?: ""}")
         options?.let { put("options", JsonArray(it)) }
     }
     fun one(key: String, f: Filter<*>, prefix: String) {
         val label = if (prefix.isEmpty()) f.name else "$prefix: ${f.name}"
         when (f) {
-            is Filter.Select<*> -> add(field(key, label, "select", f.values.mapIndexed { i, v -> opt("$i", v.toString()) }))
-            is Filter.Text -> add(field(key, label, "text"))
-            is Filter.CheckBox -> add(field(key, label, "toggle"))
-            is Filter.TriState -> add(field(key, label, "select", listOf(opt("", "Any"), opt("1", "Include"), opt("2", "Exclude"))))
+            is Filter.Select<*> -> add(field(key, label, "select", f.state, f.values.mapIndexed { i, v -> opt("$i", v.toString()) }))
+            is Filter.Text -> add(field(key, label, "text", f.state))
+            is Filter.CheckBox -> add(field(key, label, "toggle", f.state))
+            is Filter.TriState -> add(field(key, label, "select", if (f.state == 0) "" else f.state, listOf(opt("", "Any"), opt("1", "Include"), opt("2", "Exclude"))))
             is Filter.Sort -> add(
                 field(
                     key,
                     label,
                     "select",
+                    f.state?.let { "${it.index}:${if (it.ascending) "a" else "d"}" },
                     listOf(opt("", "Default")) + f.values.flatMapIndexed { i, v -> listOf(opt("$i:d", "$v ↓"), opt("$i:a", "$v ↑")) },
                 ),
             )

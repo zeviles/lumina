@@ -18,6 +18,8 @@ export interface Media {
   duration?: number | null;
   format?: string | null;
   status?: string | null;
+  /** The same, but it also says HIATUS (AniList's plain status calls those RELEASING). */
+  liveStatus?: string | null;
   season?: string | null;
   seasonYear?: number | null;
   averageScore?: number | null;
@@ -73,7 +75,7 @@ export const MEDIA_FIELDS = `
   coverImage { extraLarge large color }
   bannerImage
   description(asHtml: false)
-  type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
+  type episodes chapters volumes duration format status liveStatus: status(version: 2) season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
   tags { name isAdult rank }
   startDate { year }
   nextAiringEpisode { episode airingAt }
@@ -90,7 +92,7 @@ export const CARD_FIELDS = `
   id idMal
   title { romaji english native userPreferred }
   coverImage { extraLarge large color }
-  type episodes chapters volumes duration format status season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
+  type episodes chapters volumes duration format status liveStatus: status(version: 2) season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
   tags { name isAdult rank }
   startDate { year }
   nextAiringEpisode { episode airingAt }
@@ -456,6 +458,14 @@ export interface BrowseOptions {
   country?: string;
   /** Every one of these genres (on top of `genre`). */
   genres?: string[];
+  /** The year it started (manga has no season year). */
+  startYear?: number;
+  /** Every one of these themes (AniList tags). */
+  tags?: string[];
+  /** None of these themes. */
+  excludeTags?: string[];
+  /** Only what is already out. */
+  released?: boolean;
   /** None of these genres. */
   excludeGenres?: string[];
   /** Average score above this (0–100). */
@@ -465,13 +475,18 @@ export interface BrowseOptions {
 }
 
 /** The extra Discover filters, as GraphQL variable definitions, arguments and values. */
-const EXTRA_DEFS = '$genres: [String], $notGenres: [String], $score: Int, $onList: Boolean';
-const EXTRA_ARGS = 'genre_in: $genres, genre_not_in: $notGenres, averageScore_greater: $score, onList: $onList';
+const EXTRA_DEFS = '$genres: [String], $notGenres: [String], $score: Int, $onList: Boolean, $from: FuzzyDateInt, $to: FuzzyDateInt, $tags: [String], $notTags: [String], $notStatus: MediaStatus';
+const EXTRA_ARGS = 'genre_in: $genres, genre_not_in: $notGenres, averageScore_greater: $score, onList: $onList, startDate_greater: $from, startDate_lesser: $to, tag_in: $tags, tag_not_in: $notTags, status_not: $notStatus';
 function extraVars(o: BrowseOptions) {
   const genres = [...new Set([...(o.genre ? [o.genre] : []), ...(o.genres ?? [])])];
   return {
     genres: genres.length > 1 || (genres.length === 1 && !o.genre) ? genres : null,
     notGenres: o.excludeGenres?.length ? o.excludeGenres : null,
+    from: o.startYear ? o.startYear * 10_000 - 1 : null,
+    to: o.startYear ? (o.startYear + 1) * 10_000 : null,
+    tags: o.tags?.length ? o.tags : null,
+    notTags: o.excludeTags?.length ? o.excludeTags : null,
+    notStatus: o.released && !o.status ? 'NOT_YET_RELEASED' : null,
     score: o.minScore || null, // AniList's "greater" includes the number itself
     // Only with the login, which 18+ searches don't send (see gql).
     onList: o.notOnList && getState().auth && adultFilter(o.adult) === false ? false : null,
@@ -893,6 +908,11 @@ export const GENRES = [
   'Mystery', 'Psychological', 'Romance', 'Sci-Fi', 'Slice of Life', 'Sports', 'Supernatural', 'Thriller',
 ];
 export const ADULT_GENRES = ['Hentai'];
+/** The themes people look for most, by AniList's tag names. */
+export const THEMES: Record<MediaKind, string[]> = {
+  anime: ['Isekai', 'School', 'Magic', 'Super Power', 'Martial Arts', 'Time Manipulation', 'Reincarnation', 'Vampire', 'Demons', 'Military', 'Historical', 'Samurai', 'Survival', 'Video Games', 'Iyashikei', 'Found Family', 'Love Triangle', 'Tragedy'],
+  manga: ['Isekai', 'Cultivation', 'Reincarnation', 'Villainess', 'Dungeon', 'Magic', 'Super Power', 'Martial Arts', 'Revenge', 'Time Manipulation', 'School', 'Survival', 'Historical', 'Samurai', 'Demons', 'Video Games', 'Love Triangle', 'Full Color'],
+};
 
 export const STATUS_LABEL: Record<ListStatus, string> = {
   CURRENT: 'Watching',

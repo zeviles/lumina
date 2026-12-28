@@ -745,6 +745,7 @@ private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
                     put("label", label)
                     put("type", "select")
                     put("options", JsonArray(f.values.mapIndexed { i, v -> opt("$i", v.toString()) }))
+                    put("default", "${f.state}")
                 },
             )
             is AnimeFilter.Text -> add(
@@ -752,6 +753,7 @@ private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
                     put("key", key)
                     put("label", label)
                     put("type", "text")
+                    put("default", f.state)
                 },
             )
             is AnimeFilter.CheckBox -> add(
@@ -759,6 +761,7 @@ private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
                     put("key", key)
                     put("label", label)
                     put("type", "toggle")
+                    put("default", f.state)
                 },
             )
             is AnimeFilter.TriState -> add(
@@ -767,6 +770,7 @@ private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
                     put("label", label)
                     put("type", "select")
                     put("options", JsonArray(listOf(opt("", "Any"), opt("1", "Include"), opt("2", "Exclude"))))
+                    put("default", if (f.state == 0) "" else "${f.state}")
                 },
             )
             is AnimeFilter.Sort -> add(
@@ -780,6 +784,7 @@ private fun describeFilters(list: AnimeFilterList): JsonArray = buildJsonArray {
                             listOf(opt("", "Default")) + f.values.flatMapIndexed { i, v -> listOf(opt("$i:d", "$v ↓"), opt("$i:a", "$v ↑")) },
                         ),
                     )
+                    put("default", f.state?.let { "${it.index}:${if (it.ascending) "a" else "d"}" } ?: "")
                 },
             )
             is AnimeFilter.Group<*> -> f.state.forEachIndexed { j, child ->

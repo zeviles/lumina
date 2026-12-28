@@ -1,7 +1,7 @@
 import { SourceImg } from '../components/Cover';
 // Updates (new episodes / chapters on your sources) and History (recently watched / read).
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
-import { navigate } from '../nav';
+import { navigate, useKept } from '../nav';
 import { useState } from 'react';
 import { setState, updateSettings, useAppState, type HistoryItem } from '../state';
 import { cx } from '../lib/util';
@@ -78,7 +78,9 @@ export function History() {
   const installed = useAppState((s) => s.installed);
   const hidden = useAppState((s) => s.settings.historyHiddenExts) ?? [];
   const [manage, setManage] = useState(false);
-  const [only, setOnly] = useState('');
+  const [only, setOnly] = useKept('only', '');
+  const [text, setText] = useKept('text', '');
+  const words = text.trim().toLowerCase();
   const remove = (h: HistoryItem) => setState('history', history.filter((x) => x.key !== h.key));
   const nameOf = (id?: string) => (id ? installed[id]?.name ?? id : 'Downloads / other');
 
@@ -96,7 +98,7 @@ export function History() {
   const toggleHidden = (id: string) =>
     updateSettings({ historyHiddenExts: hidden.includes(id) ? hidden.filter((x) => x !== id) : [...hidden, id] });
 
-  const shown = history.filter((h) => !(h.extId && hidden.includes(h.extId)) && (!only || (h.extId ?? '') === only));
+  const shown = history.filter((h) => !(h.extId && hidden.includes(h.extId)) && (!only || (h.extId ?? '') === only) && (!words || h.title.toLowerCase().includes(words)));
   const groups = new Map<string, HistoryItem[]>();
   for (const h of shown) {
     const d = new Date(h.at);
@@ -108,6 +110,7 @@ export function History() {
       <div className="page-head">
         <h1>History</h1>
         <div className="row-actions">
+          {history.length > 0 && <input className="input glass" placeholder="Find a title…" value={text} onChange={(e) => setText(e.target.value)} />}
           {sources.length > 0 && (
             <button className={cx('btn sm', manage ? 'primary' : 'glass')} onClick={() => setManage(!manage)}>
               <IEye size={14} /> By source
@@ -160,7 +163,7 @@ export function History() {
       )}
       {!shown.length && (
         <Empty title={history.length ? 'Nothing to show' : 'Nothing watched or read yet'} icon={<IClock size={34} />}>
-          {history.length ? 'Everything here is from private sources or filtered out.' : 'Episodes you watch and chapters you read show up here.'}
+          {history.length ? words ? 'No title in your history matches that.' : 'Everything here is from private sources or filtered out.' : 'Episodes you watch and chapters you read show up here.'}
         </Empty>
       )}
       {[...groups.entries()].map(([label, items]) => (

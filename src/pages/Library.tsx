@@ -1,13 +1,13 @@
 import { SourceImg } from '../components/Cover';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from '../lib/toast';
-import { fetchLibrary, loginAniList, statusLabel, titleOf, visible, type LibraryEntry, type ListStatus } from '../lib/anilist';
+import { fetchLibrary, GENRES, loginAniList, unitCount, statusLabel, titleOf, visible, type LibraryEntry, type ListStatus } from '../lib/anilist';
 import { deleteCategory, moveCategory, createCategory, updateCategory } from '../lib/library';
 import { requirePin, usePinUnlocked, lockNow, pinEnabled } from '../lib/pin';
 import { AnimeCard } from '../components/AnimeCard';
 import { ErrorBox, Modal, Segmented, SkeletonCards, Toggle } from '../components/ui';
 import { IChevronL, IChevronR, ILock, IPlus, IRefresh, ISettings, ITrash } from '../components/icons';
-import { navigate } from '../nav';
+import { navigate, useKept } from '../nav';
 import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind } from '../state';
 import { cx } from '../lib/util';
 import { useDownloads } from './Downloads';
@@ -16,6 +16,7 @@ import { applySort, autoSort, planSort, type SortPlan } from '../lib/autoSort';
 
 const ORDER: ListStatus[] = ['CURRENT', 'REPEATING', 'PLANNING', 'PAUSED', 'COMPLETED', 'DROPPED'];
 type Filter = 'all' | 'downloaded' | 'ongoing' | 'completed' | 'tracked';
+type Order = 'recent' | 'title' | 'score' | 'mine' | 'left';
 
 /** Tab ids: 'st:<STATUS>', 'list:<custom list>', 'saved', 'cat:<id>' */
 export function Library() {
@@ -30,18 +31,29 @@ export function Library() {
   const [entries, setEntries] = useState<LibraryEntry[] | null>(null);
   const [error, setError] = useState('');
   const hiddenTabs = useAppState((s) => s.settings.hiddenLibraryTabs) ?? [];
-  const [tab, setTab] = useState(() => (getState().settings.hiddenLibraryTabs ?? []).includes('st:CURRENT') ? 'saved' : 'st:CURRENT');
-  const [text, setText] = useState('');
-  const [filter, setFilter] = usePersisted<Filter>('library.filter', 'all');
+  const [tab, setTab] = useKept('tab', () => (getState().settings.hiddenLibraryTabs ?? []).includes('st:CURRENT') ? 'saved' : 'st:CURRENT');
+  const [text, setText] = useKept('text', '');
+  const [order, setOrder] = usePersisted<Order>('library.order', 'recent');
+  const [genre, setGenre] = useKept('genre', '');
+  const [filter, setFilter] = useKept<Filter>('filter', 'all');
   const [manage, setManage] = useState(false);
   const [tasks] = useDownloads();
 
+  const asked = useRef(0);
   const load = useCallback(
     (fresh = false) => {
-      if (!auth) return setEntries([]);
+      if (!auth) {
+        asked.current++;
+        return setEntries([]);
+      }
       setError('');
       setEntries(null);
-      fetchLibrary(kind, undefined, fresh).then(setEntries, (e) => setError(e.message));
+      // Switched between anime and manga meanwhile: that answer is for the other one.
+      const n = ++asked.current;
+      fetchLibrary(kind, undefined, fresh).then(
+        (l) => n === asked.current && setEntries(l),
+        (e) => n === asked.current && setError(e.message),
+      );
     },
     [auth, kind],
   );
@@ -73,8 +85,10 @@ export function Library() {
     if (isHiddenKey(x.key)) return false;
     if (x.ani && !visible(x.ani.media)) return false;
     if (!x.ani && x.local?.nsfw && !settingsNow().showAdult) return false;
-    const title = x.ani ? titleOf(x.ani.media) : x.local?.title ?? '';
-    if (f && !title.toLowerCase().includes(f)) return false;
+    // Any of its names: "shingeki" finds Attack on Titan.
+    const t = x.ani?.media.title;
+    if (f && ![nameOf(x), t?.english, t?.romaji, t?.native, ...(x.ani?.media.synonyms ?? [])].some((n) => n?.toLowerCase().includes(f))) return false;
+    if (genre && !(x.ani?.media.genres ?? []).includes(genre)) return false;
     const mediaId = x.ani?.media.id ?? x.local?.mediaId ?? 0;
     const status = x.ani?.media.status ?? x.local?.status;
     if (filter === 'downloaded' && !downloaded.has(mediaId)) return false;
@@ -92,6 +106,13 @@ export function Library() {
     return false;
   });
   const shown = list.filter(pass);
+  const left = (x: { ani?: LibraryEntry }) => ((x.ani && unitCount(x.ani.media)) || Infinity) - (x.ani?.progress ?? 0);
+  if (order === 'title') shown.sort((a, b) => nameOf(a).localeCompare(nameOf(b)));
+  if (order === 'score') shown.sort((a, b) => (b.ani?.media.averageScore ?? 0) - (a.ani?.media.averageScore ?? 0));
+  if (order === 'mine') shown.sort((a, b) => (b.ani?.score ?? 0) - (a.ani?.score ?? 0));
+  if (order === 'left') shown.sort((a, b) => (left(a) === left(b) ? 0 : left(a) - left(b)));
+  const filtered = !!f || filter !== 'all' || !!genre;
+  const clear = () => (setText(''), setFilter('all'), setGenre(''));
 
   const count = (pred: (x: { key: string; ani?: LibraryEntry; local?: LocalEntry }) => boolean) => [...all.values()].filter((x) => pred(x) && pass(x)).length;
 
@@ -120,6 +141,19 @@ export function Library() {
             <option value="ongoing">{kind === 'manga' ? 'Publishing' : 'Airing'}</option>
             <option value="completed">Finished</option>
             <option value="tracked">Tracked on AniList</option>
+          </select>
+          <select className="input glass" value={genre} onChange={(e) => setGenre(e.target.value)} aria-label="Genre">
+            <option value="">Any genre</option>
+            {GENRES.map((g) => (
+              <option key={g}>{g}</option>
+            ))}
+          </select>
+          <select className="input glass" value={order} onChange={(e) => setOrder(e.target.value as Order)} aria-label="Sort">
+            <option value="recent">Recently updated</option>
+            <option value="title">A–Z</option>
+            <option value="score">Top rated</option>
+            <option value="mine">Your score</option>
+            <option value="left">Least left</option>
           </select>
           {pinEnabled() && unlocked && hiddenCats.size > 0 && (
             <button className="icon-btn glass" onClick={() => (lockNow(), tab.startsWith('cat:') && hiddenCats.has(tab.slice(4)) && setTab('saved'))} title="Lock hidden categories">
@@ -185,7 +219,14 @@ export function Library() {
         </div>
       ) : (
         <div className="center-pad muted">
-          {f ? 'Nothing matches that filter.' : <>Nothing here yet. Use “Add to library” on any title to put it in a list.</>}
+          {filtered ? (
+            <>
+              Nothing in this list matches your filters.{' '}
+              <button className="link-btn" onClick={clear}>
+                Clear filters
+              </button>
+            </>
+          ) : <>Nothing here yet. Use “Add to library” on any title to put it in a list.</>}
         </div>
       )}
       {manage && <ManageCategories onClose={() => setManage(false)} />}
@@ -252,6 +293,7 @@ function AutoSort({ kind, entries, onClose }: { kind: MediaKind; entries: Librar
   );
 }
 
+const nameOf = (x: { ani?: LibraryEntry; local?: LocalEntry }) => (x.ani ? titleOf(x.ani.media) : x.local?.title ?? '');
 /** The list a title is in: its AniList status, or the list picked on this device. */
 const listOf = (x: { ani?: LibraryEntry; local?: LocalEntry }): ListStatus | undefined => x.ani?.status ?? x.local?.list;
 

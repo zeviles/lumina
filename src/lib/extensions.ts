@@ -409,8 +409,15 @@ export const popularPage = (id: string, page = 1) =>
   shared(cacheKeys.popular(id, page), 10 * MIN, async () => toPage(await callExt(id, 'getPopular', [page])), page === 1);
 export const latestPage = (id: string, page = 1) =>
   shared(cacheKeys.latest(id, page), 5 * MIN, async () => toPage(await callExt(id, 'getLatest', [page])), page === 1);
-export const sourceFilters = (id: string) =>
-  shared(`flt:${id}:`, 60 * MIN, () => callExt<ExtFilter[]>(id, 'getFilters', []).catch(() => [] as ExtFilter[]));
+/** `again`: many sources load their genres from the site first and only then list them, so they are asked twice. */
+export const sourceFilters = (id: string, again = false) => {
+  const key = `flt:${id}:`;
+  if (again) memo.delete(key);
+  return shared(key, 60 * MIN, () => callExt<ExtFilter[]>(id, 'getFilters', [])).then(
+    (f) => (Array.isArray(f) ? f : []),
+    () => [] as ExtFilter[],
+  );
+};
 // ───────────── Linked entries that don't line up with AniList ─────────────
 // A source can list a show differently from AniList: one entry for a season AniList splits in parts, or two
 // entries ("… Part 2", "Season 2") for what AniList has as one. A link can therefore carry extra instructions

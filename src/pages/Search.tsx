@@ -2,12 +2,12 @@ import { fitsLang } from '../lib/lang';
 import { SourceImg } from '../components/Cover';
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
-import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, titleOf, visible, type Media } from '../lib/anilist';
+import { ADULT_GENRES, aniBreak, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, THEMES, titleOf, visible, type BrowseOptions, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { Cover } from '../components/Cover';
-import { rankByTitle, searchSourceLoose, smartBrowse } from '../lib/smartSearch';
+import { knownMatches, rankByTitle, searchSourceLoose, smartBrowse } from '../lib/smartSearch';
 import { usableExtensions } from '../lib/extensions';
-import { navigate } from '../nav';
+import { navigate, useKept } from '../nav';
 import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
 import { IGrid, IMenu, IShuffle, ISearch, ISliders, IStar, IX } from '../components/icons';
@@ -37,7 +37,10 @@ const STATUSES = (manga: boolean): [string, string][] => [
   ['RELEASING', manga ? 'Publishing' : 'Airing'],
   ['FINISHED', 'Finished'],
   ['NOT_YET_RELEASED', 'Upcoming'],
+  ['HIATUS', 'On hiatus'],
+  ['CANCELLED', 'Cancelled'],
 ];
+const NONE: string[] = [];
 const cap = (s: string) => s[0] + s.slice(1).toLowerCase();
 
 /** The list with a fresh first page: its titles first, then the rest of what was already loaded. */
@@ -58,7 +61,7 @@ const keptChoice = (key: string, initial: string): string => {
 export function warmDiscover() {
   const { showAdult, kind } = getState().settings;
   const adult = showAdult ? (keptChoice('discover.adult', 'safe') as 'safe' | 'all' | 'only') : 'safe';
-  void browse({ kind, sort: keptChoice('discover.sort', 'POPULARITY_DESC'), adult, country: kind === 'manga' ? keptChoice('discover.country', '') : '' }).then(
+  void browse({ kind, sort: keptChoice('discover.sort', 'POPULARITY_DESC'), released: keptChoice('discover.sort', '') === 'START_DATE_DESC', adult, country: kind === 'manga' ? keptChoice('discover.country', '') : '' }).then(
     // The first covers too, unless that would get in the way on a slow connection.
     (p) => !slowLine() && p.media.filter(visible).slice(0, 18).forEach((m) => (new Image().src = coverSteps(m.coverImage.extraLarge ?? '', 100)[0] ?? '')),
     () => {},
@@ -70,36 +73,38 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   const kind = useAppState((s) => s.settings.kind);
   const loggedIn = useAppState((s) => !!s.auth);
   useAppState((s) => s.settings.blockedTags);
-  const [q, setQ] = useState(initialQuery);
-  const [genres, setGenres] = useState<string[]>(initialGenre ? [initialGenre] : []);
-  const [notGenres, setNotGenres] = useState<string[]>([]);
-  const [format, setFormat] = useState('');
-  const [season, setSeason] = useState('');
-  const [year, setYear] = useState('');
-  const [status, setStatus] = useState('');
-  const [minScore, setMinScore] = useState(0);
+  // Kept while you can come back here: opening a title and going back leaves your filters and results as they were.
+  const [q, setQ] = useKept('q', initialQuery);
+  const [genres, setGenres] = useKept<string[]>('genres', initialGenre ? [initialGenre] : NONE);
+  const [notGenres, setNotGenres] = useKept<string[]>('notGenres', NONE);
+  const [tags, setTags] = useKept<string[]>('tags', NONE);
+  const [notTags, setNotTags] = useKept<string[]>('notTags', NONE);
+  const [format, setFormat] = useKept('format', '');
+  const [season, setSeason] = useKept('season', '');
+  const [year, setYear] = useKept('year', '');
+  const [status, setStatus] = useKept('status', '');
+  const [minScore, setMinScore] = useKept('minScore', 0);
   const [notOnList, setNotOnList] = usePersisted<boolean>('discover.notOnList', false);
   const [country, setCountry] = usePersisted<string>('discover.country', '');
   const [view, setView] = usePersisted<'grid' | 'list'>('discover.view', 'grid');
   const more = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [sort, setSort] = usePersisted<string>('discover.sort', 'POPULARITY_DESC');
-  const [showFilters, setShowFilters] = useState(false);
+  const [showFilters, setShowFilters] = useKept('open', false);
   const [adult, setAdult] = usePersisted<'safe' | 'all' | 'only'>('discover.adult', 'safe');
-  const [results, setResults] = useState<Media[]>([]);
-  const [extras, setExtras] = useState<CatalogTitle[]>([]);
-  const [page, setPage] = useState(1);
-  const [hasNext, setHasNext] = useState(false);
+  const [results, setResults] = useKept<Media[]>('results', []);
+  const [extras, setExtras] = useKept<CatalogTitle[]>('extras', []);
+  const [page, setPage] = useKept('page', 1);
+  const [hasNext, setHasNext] = useKept('hasNext', false);
+  /** What was asked for the titles on screen, and when the whole answer was in. */
+  const [shownFor, setShownFor] = useKept('shownFor', '');
+  const [loaded, setLoaded] = useKept('loaded', { key: '', at: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const reqId = useRef(0);
   /** The request that started the list on screen (its later pages have their own). */
   const listId = useRef(0);
 
-  useEffect(() => setQ(initialQuery), [initialQuery]);
-  useEffect(() => {
-    if (initialGenre) setGenres([initialGenre]);
-  }, [initialGenre]);
   useEffect(() => {
     if (!showAdult) setAdult('safe');
   }, [showAdult]);
@@ -115,31 +120,52 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     return () => window.removeEventListener('keydown', on);
   }, []);
 
+  const manga = kind === 'manga';
+  // Your list is only known to searches that go out with your login, which 18+ ones don't.
+  const hideMine = loggedIn && notOnList && adult === 'safe';
+  const asked = JSON.stringify([q.trim(), genres, notGenres, tags, notTags, format, season, year, status, minScore, hideMine, sort, adult, showAdult, kind, manga ? country : '']);
   const run = (p: number) => {
     const id = ++reqId.current;
     if (p === 1) listId.current = id;
     setLoading(true);
     setError('');
-    smartBrowse({
+    const o: BrowseOptions = {
       kind,
       search: q.trim(),
       genres,
       excludeGenres: notGenres,
+      tags,
+      excludeTags: notTags,
       format,
-      season,
-      seasonYear: year ? Number(year) : undefined,
+      season: manga ? '' : season,
+      seasonYear: year && !manga ? Number(year) : undefined,
+      startYear: year && manga ? Number(year) : undefined,
+      // "Newest" is what came out last, not titles announced for next year.
+      released: !q.trim() && sort === 'START_DATE_DESC',
       status,
       minScore: minScore || undefined,
-      notOnList: loggedIn && notOnList,
+      notOnList: hideMine,
       country: kind === 'manga' ? country : '',
       sort: q.trim() ? 'SEARCH_MATCH' : sort,
       adult,
       page: p,
-    }, (r) => {
+    };
+    // AniList takes its time (or a break): what this device already knows that fits, meanwhile.
+    if (p === 1 && !o.search)
+      setTimeout(() => {
+        const known = id === reqId.current && !settled ? knownMatches(o) : [];
+        if (!known.length) return;
+        setResults(known);
+        setHasNext(false);
+        setShownFor(asked);
+      }, 900);
+    let settled = false;
+    smartBrowse(o, (r) => {
       // AniList's answer, shown at once while the other catalogues are still looking.
       // Without a search: the fresh page, after the saved one was already up (later pages stay in place).
       if (p !== 1 || (q.trim() ? id !== reqId.current : id !== listId.current)) return;
       setResults((prev) => (q.trim() ? r.media : mergeFresh(prev, r.media)));
+      setShownFor(asked);
       if (q.trim()) setExtras([]);
     })
       .then((r) => {
@@ -151,23 +177,38 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         });
         setHasNext(r.pageInfo.hasNextPage);
         setPage(p);
-        if (p === 1) setExtras(q.trim() ? r.extras ?? [] : []);
+        if (p !== 1) return;
+        setExtras(q.trim() ? r.extras ?? [] : []);
+        setShownFor(asked);
+        setLoaded({ key: asked, at: Date.now() });
       })
       .catch((e) => id === reqId.current && setError(e.message))
-      .finally(() => id === reqId.current && setLoading(false));
+      .finally(() => {
+        settled = true;
+        if (id === reqId.current) setLoading(false);
+      });
   };
 
-  const filterKey = JSON.stringify([genres, notGenres, format, season, year, status, minScore, notOnList && loggedIn]);
   useEffect(() => {
-    const t = setTimeout(() => run(1), q ? 280 : 0);
+    // Back on this page (or a filter put on and off again): what's here is the answer already.
+    if (loaded.key === asked && shownFor === asked && Date.now() - loaded.at < 10 * 60_000) {
+      reqId.current++;
+      setLoading(false);
+      setError('');
+      return;
+    }
+    // Several chips in a row are one question: AniList takes 30 a minute.
+    const t = setTimeout(() => run(1), shownFor || q ? 300 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [q, filterKey, sort, adult, showAdult, kind, country]);
+  }, [asked]);
+  /** The titles on screen still belong to the filters from before. */
+  const updating = shownFor !== asked && !error;
 
   // Endless results: the next page loads as you near the bottom (no "Load more").
   const next = useRef(() => {});
   next.current = () => {
-    if (!loading && hasNext && !error) run(page + 1);
+    if (!loading && hasNext && !error && !updating) run(page + 1);
   };
   useEffect(() => {
     const el = more.current;
@@ -189,15 +230,12 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     return () => clearTimeout(t);
   }, [loading, hasNext, error, results]);
 
-  /** A genre you take off must stay off: the page's own address would bring it back when you return here. */
-  const changeGenres = (next: string[]) => {
-    setGenres(next);
-    if (initialGenre && !next.includes(initialGenre)) navigate({ name: 'search', q }, true);
-  };
   /** Everything that narrows the results, the remembered choices (origin, 18+ only) included. */
   const reset = () => {
-    changeGenres([]);
+    setGenres([]);
     setNotGenres([]);
+    setTags([]);
+    setNotTags([]);
     setFormat('');
     setSeason('');
     setYear('');
@@ -207,38 +245,49 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     setCountry('');
     if (adult === 'only') setAdult('safe');
   };
-  /** Genre chips: off → include → exclude → off. */
-  const cycleGenre = (g: string) => {
-    if (genres.includes(g)) {
-      changeGenres(genres.filter((x) => x !== g));
-      setNotGenres([...notGenres, g]);
-    } else if (notGenres.includes(g)) setNotGenres(notGenres.filter((x) => x !== g));
-    else setGenres([...genres, g]);
+  /** Genre and theme chips: off → include → exclude → off. */
+  const cycle = (g: string, on: string[], setOn: (v: string[]) => void, not: string[], setNot: (v: string[]) => void) => {
+    if (on.includes(g)) {
+      setOn(on.filter((x) => x !== g));
+      setNot([...not, g]);
+    } else if (not.includes(g)) setNot(not.filter((x) => x !== g));
+    else {
+      setOn([...on, g]);
+      // An 18+ genre finds nothing among safe titles.
+      if (ADULT_GENRES.includes(g) && adult === 'safe') setAdult('all');
+    }
   };
   const thisSeason = currentSeason();
   const isThisSeason = season === thisSeason.season && year === String(thisSeason.year);
 
-  const manga = kind === 'manga';
   const formats = manga ? MANGA_FORMAT_LABEL : FORMAT_LABEL;
   const years = Array.from({ length: thisSeason.year + 2 - 1940 }, (_, i) => thisSeason.year + 1 - i);
   const allGenres = showAdult ? [...GENRES, ...ADULT_GENRES] : GENRES;
   // What's narrowing the results, as removable chips.
   const chips: { key: string; label: string; off: () => void; neg?: boolean }[] = [
-    ...genres.map((g) => ({ key: 'g' + g, label: g, off: () => changeGenres(genres.filter((x) => x !== g)) })),
+    ...genres.map((g) => ({ key: 'g' + g, label: g, off: () => setGenres(genres.filter((x) => x !== g)) })),
+    ...tags.map((g) => ({ key: 't' + g, label: g, off: () => setTags(tags.filter((x) => x !== g)) })),
+    ...notTags.map((g) => ({ key: 'nt' + g, label: `No ${g}`, neg: true, off: () => setNotTags(notTags.filter((x) => x !== g)) })),
     ...notGenres.map((g) => ({ key: 'n' + g, label: `No ${g}`, neg: true, off: () => setNotGenres(notGenres.filter((x) => x !== g)) })),
     ...(format ? [{ key: 'f', label: (formats as Record<string, string>)[format] ?? format, off: () => setFormat('') }] : []),
     ...(status ? [{ key: 's', label: STATUSES(manga).find(([k]) => k === status)?.[1] ?? status, off: () => setStatus('') }] : []),
-    ...(season || year
-      ? [{ key: 'y', label: [season && cap(season), year].filter(Boolean).join(' '), off: () => (setSeason(''), setYear('')) }]
+    ...((season && !manga) || year
+      ? [{ key: 'y', label: [season && !manga && cap(season), year].filter(Boolean).join(' '), off: () => (setSeason(''), setYear('')) }]
       : []),
     ...(minScore ? [{ key: 'sc', label: `${minScore}%+`, off: () => setMinScore(0) }] : []),
-    ...(notOnList && loggedIn ? [{ key: 'l', label: 'Not on my list', off: () => setNotOnList(false) }] : []),
+    ...(hideMine ? [{ key: 'l', label: 'Not on my list', off: () => setNotOnList(false) }] : []),
     // These two are remembered between visits, so they must be seen: "Manga" alone hides every manhwa.
     ...(manga && country ? [{ key: 'c', label: `${ORIGINS.find(([k]) => k === country)?.[1] ?? country} only`, off: () => setCountry('') }] : []),
     ...(showAdult && adult === 'only' ? [{ key: 'a', label: '18+ only', off: () => setAdult('safe') }] : []),
   ];
+  const [wait, setWait] = useState(0);
+  useEffect(() => {
+    if (!loading) return setWait(0);
+    const t = setInterval(() => setWait(aniBreak()), 1000);
+    return () => clearInterval(t);
+  }, [loading]);
   const filtersOn = chips.length > 0;
-  const shown = results.filter((m) => visible(m) && (!manga || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
+  const shown = (error && shownFor !== asked ? [] : results).filter((m) => visible(m) && (!manga || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
   const sortLabel = SORTS.find(([k]) => k === sort)?.[1] ?? 'Popular';
   const noun = manga ? (country === 'KR' ? 'manhwa' : country === 'CN' ? 'manhua' : 'manga') : 'anime';
   const heading = q.trim() ? `Results for “${q.trim()}”` : `${sortLabel} ${noun}`;
@@ -272,7 +321,6 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
           onChange={(k) => {
             setFormat('');
             setSeason('');
-            setYear('');
             updateSettings({ kind: k });
           }}
           options={[
@@ -341,8 +389,19 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
             </div>
             <div className="chip-cloud">
               {allGenres.map((g) => (
-                <button key={g} className={cx('fchip', genres.includes(g) && 'on', notGenres.includes(g) && 'neg')} onClick={() => cycleGenre(g)}>
+                <button key={g} className={cx('fchip', genres.includes(g) && 'on', notGenres.includes(g) && 'neg')} onClick={() => cycle(g, genres, setGenres, notGenres, setNotGenres)}>
                   {notGenres.includes(g) && '− '}
+                  {g}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="fp-row">
+            <div className="fp-label">Themes</div>
+            <div className="chip-cloud">
+              {[...new Set([...THEMES[kind], ...tags, ...notTags])].map((g) => (
+                <button key={g} className={cx('fchip', tags.includes(g) && 'on', notTags.includes(g) && 'neg')} onClick={() => cycle(g, tags, setTags, notTags, setNotTags)}>
+                  {notTags.includes(g) && '− '}
                   {g}
                 </button>
               ))}
@@ -368,30 +427,32 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
               ))}
             </div>
           </div>
-          {!manga && (
-            <div className="fp-row">
-              <div className="fp-label">Season</div>
-              <div className="chip-cloud">
-                <button
-                  className={cx('fchip accent', isThisSeason && 'on')}
-                  onClick={() => (isThisSeason ? (setSeason(''), setYear('')) : (setSeason(thisSeason.season), setYear(String(thisSeason.year))))}
-                >
-                  This season
-                </button>
-                {SEASONS.map((s) => (
-                  <button key={s} className={cx('fchip', season === s && 'on')} onClick={() => setSeason(season === s ? '' : s)}>
-                    {cap(s)}
+          <div className="fp-row">
+            <div className="fp-label">{manga ? 'Started in' : 'Season'}</div>
+            <div className="chip-cloud">
+              {!manga && (
+                <>
+                  <button
+                    className={cx('fchip accent', isThisSeason && 'on')}
+                    onClick={() => (isThisSeason ? (setSeason(''), setYear('')) : (setSeason(thisSeason.season), setYear(String(thisSeason.year))))}
+                  >
+                    This season
                   </button>
-                ))}
+                  {SEASONS.map((s) => (
+                    <button key={s} className={cx('fchip', season === s && 'on')} onClick={() => setSeason(season === s ? '' : s)}>
+                      {cap(s)}
+                    </button>
+                  ))}
+                </>
+              )}
                 <select className="fchip-select" value={year} onChange={(e) => setYear(e.target.value)} aria-label="Year">
                   <option value="">Any year</option>
                   {years.map((y) => (
                     <option key={y}>{y}</option>
                   ))}
                 </select>
-              </div>
             </div>
-          )}
+          </div>
           <div className="fp-row">
             <div className="fp-label">Score</div>
             <div className="chip-cloud">
@@ -409,11 +470,10 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
             <div className="fp-row">
               <div className="fp-label">More</div>
               <div className="chip-cloud">
-                {loggedIn && (
+                {loggedIn && adult === 'safe' && (
                   <button
                     className={cx('fchip', notOnList && 'on')}
                     onClick={() => setNotOnList(!notOnList)}
-                    title={adult !== 'safe' ? 'Only for Safe searches (18+ searches go out without your login)' : undefined}
                   >
                     Hide titles on my list
                   </button>
@@ -433,29 +493,41 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
               </div>
             </div>
           )}
+          <div className="fp-done">
+            {filtersOn && (
+              <button className="btn glass sm" onClick={reset}>
+                Clear all
+              </button>
+            )}
+            <button className="btn primary sm" onClick={() => setShowFilters(false)}>
+              {updating || (loading && !shown.length) ? 'Searching…' : shown.length ? 'Show results' : 'No results: change a filter'}
+            </button>
+          </div>
         </div>
       )}
 
       <div className="results-head">
         <h2>{heading}</h2>
+        {(updating || (loading && loaded.key !== asked)) && results.length > 0 && <Spinner size={18} />}
+        {wait > 0 && <span className="muted small">AniList needs a short break: {wait} s</span>}
       </div>
 
       {error && <ErrorBox error={error} onRetry={() => run(1)} />}
       {view === 'grid' ? (
-        <div className="grid">
+        <div className={cx('grid', updating && 'updating')}>
           {shown.map((m) => (
             <AnimeCard key={m.id} media={m} />
           ))}
         </div>
       ) : (
-        <div className="disc-list">
+        <div className={cx('disc-list', updating && 'updating')}>
           {shown.map((m) => (
             <ListRow key={m.id} m={m} />
           ))}
         </div>
       )}
-      {loading && !shown.length && <SkeletonCards count={18} />}
-      {!loading && !hasNext && !shown.length && !error && (
+      {(loading || updating) && !shown.length && <SkeletonCards count={18} />}
+      {!loading && !updating && !hasNext && !shown.length && !error && (
         <div className="center-pad muted">
           {filtersOn ? 'No results with these filters.' : 'No results.'}{' '}
           {filtersOn && (
@@ -465,7 +537,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
           )}
         </div>
       )}
-      {!loading && extras.length > 0 && <MoreTitles items={extras} />}
+      {!loading && !updating && extras.length > 0 && <MoreTitles items={extras} />}
       {q.trim().length >= 2 &&
         (filtersOn ? (
           <div className="muted small pad">Results from your sources are hidden while filters are on (sources don't say a title's genre, format or year).</div>
@@ -485,7 +557,7 @@ function ListRow({ m }: { m: Media }) {
     m.format && ((manga ? MANGA_FORMAT_LABEL : FORMAT_LABEL) as Record<string, string>)[m.format],
     m.seasonYear ?? undefined,
     count ? `${count} ${manga ? 'ch' : 'ep'}` : undefined,
-    m.status === 'RELEASING' ? (manga ? 'Publishing' : 'Airing') : m.status === 'NOT_YET_RELEASED' ? 'Upcoming' : undefined,
+    m.liveStatus === 'HIATUS' ? 'On hiatus' : m.status === 'RELEASING' ? (manga ? 'Publishing' : 'Airing') : m.status === 'NOT_YET_RELEASED' ? 'Upcoming' : undefined,
   ].filter(Boolean);
   const entry = m.mediaListEntry;
   return (

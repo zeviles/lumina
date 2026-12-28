@@ -11,7 +11,7 @@ import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
 const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
-import { closePlayer, closeReader, goBack, handleBack, navigate, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
+import { cameBack, closePlayer, closeReader, goBack, handleBack, keptOf, navigate, onLeave, routeId, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
 import { toast, useToasts, dismissToast } from './lib/toast';
 import { cx } from './lib/util';
@@ -276,8 +276,28 @@ export function App() {
   const bgColors = useAppearance();
   useBackgroundJobs();
 
-  useEffect(() => {
-    contentRef.current?.scrollTo({ top: 0 });
+  // A page opens at its top, or where you left it when you come back to it (as soon as its list is long enough again).
+  useLayoutEffect(() => {
+    const el = contentRef.current;
+    if (!el) return;
+    const want = cameBack() ? ((keptOf(route).get('#scroll') as number) ?? 0) : 0;
+    const jump = () => el.scrollTo({ top: want, behavior: 'instant' });
+    jump();
+    onLeave((from) => keptOf(from).set('#scroll', el.scrollTop));
+    const until = Date.now() + 4000;
+    const timer = want
+      ? window.setInterval(() => {
+          if (Math.abs(el.scrollTop - want) > 2) jump();
+          if (Math.abs(el.scrollTop - want) <= 2 || Date.now() > until) stop();
+        }, 80)
+      : 0;
+    const stop = () => clearInterval(timer);
+    const own = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
+    own.forEach((e) => window.addEventListener(e, stop, { passive: true }));
+    return () => {
+      stop();
+      own.forEach((e) => window.removeEventListener(e, stop));
+    };
   }, [route]);
 
   useEffect(() => {
@@ -323,7 +343,7 @@ export function App() {
       page = <Home />;
       break;
     case 'search':
-      page = <Search initialQuery={route.q} initialGenre={route.genre} />;
+      page = <Search key={routeId(route)} initialQuery={route.q} initialGenre={route.genre} />;
       break;
     case 'library':
       page = <Library />;
