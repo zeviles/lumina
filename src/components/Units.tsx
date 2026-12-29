@@ -10,7 +10,7 @@ import { warmVideo } from '../lib/warmVideo';
 import { warmChapter } from '../lib/pageLoader';
 import { downloadChapter, downloadEpisode, downloadProblem, findDownload, isActive, isFailed, useDownloadTasks, type StartResult } from '../lib/downloads';
 import { takePartyJump } from '../lib/party';
-import { episodeLabel, episodeMeta, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
+import { episodeLabel, episodeMarks, episodeMeta, type EpisodeMarks, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
 import { useAppState } from '../state';
@@ -96,6 +96,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   const [dlOpen, setDlOpen] = useState<'all' | 'unseen' | null>(null);
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
+  const hideSpoilers = useAppState((s) => s.settings.hideSpoilers);
   // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
   const [episodes, setEpisodes] = useListOf(`${t.extId}|${t.itemId}|${audio}`, () => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
   const [error, setError] = useState('');
@@ -114,6 +115,17 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
       alive = false;
     };
   }, [t.mediaId, t.malId, maxEp]);
+
+  // Filler and recaps: a second list, for whenever it comes.
+  const [marks, setMarks] = useState<EpisodeMarks>({});
+  useEffect(() => {
+    let alive = true;
+    setMarks({});
+    if (t.malId) episodeMarks(t.malId).then((m) => alive && setMarks(m), () => {});
+    return () => {
+      alive = false;
+    };
+  }, [t.malId]);
 
   // The source's own title/thumbnail/summary wins; AniList/Kitsu fill in placeholders like "Episode 3".
   const shown = useMemo(
@@ -271,14 +283,15 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
           const w = watch[`${t.mediaId}:${ep.number}`];
           const watched = past(ep.number, t.progress) || !!w?.c;
           const missingAudio = ep.audio && !ep.audio.includes(audio);
+          const secret = hideSpoilers && !watched;
           return (
             <div key={ep.id} className={cx('ep glass', watched && 'watched', missingAudio && 'dim')} onClick={() => play(i)} onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ep, 180)} onPointerLeave={() => clearTimeout(warmTimer.current)} onPointerDown={() => warm(ep)}>
-              <EpThumb src={ep.thumbnail} art={t.art} n={ep.number} />
+              <EpThumb src={ep.thumbnail} art={t.art} n={ep.number} secret={secret} />
               <div className="ep-body">
-                <div className="ep-title" title={ep.title}>
-                  {episodeLabel(ep.title, ep.number)}
+                <div className="ep-title" title={secret ? undefined : ep.title}>
+                  {episodeLabel(secret ? undefined : ep.title, ep.number)}
                 </div>
-                {ep.summary && <div className="ep-summary">{ep.summary}</div>}
+                {ep.summary && !secret && <div className="ep-summary">{ep.summary}</div>}
                 <div className="ep-tags">
                   {(ep.audio ?? []).map((a) => (
                     <span key={a} className={cx('tag', a === audio && 'on')}>
@@ -286,7 +299,8 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
                     </span>
                   ))}
                   {ep.via && <span className="tag" title="Filled in from another source">{installed[ep.via]?.name ?? ep.via}</span>}
-                  {ep.filler && <span className="tag">Filler</span>}
+                  {(ep.filler || marks[ep.number] === 'filler') && <span className="tag" title="Not from the manga: can be skipped">Filler</span>}
+                  {marks[ep.number] === 'recap' && <span className="tag">Recap</span>}
                   {watched && (
                     <span className="tag ok">
                       <ICheck size={11} /> Watched
@@ -656,11 +670,11 @@ export function ChapterList({ t, media }: { t: UnitTarget; media?: Media }) {
 const VolCover = ({ url }: { url: string }) => <SourceImg src={url} wide={120} none={null} />;
 
 /** An episode's screenshot; until one exists, the series art stands in (dimmed, with the number on top). */
-function EpThumb({ src, art, n }: { src?: string; art?: string; n: number }) {
+function EpThumb({ src, art, n, secret }: { src?: string; art?: string; n: number; secret?: boolean }) {
   const stand = art ? <SourceImg src={art} wide={128} none={null} /> : null;
   if (!src && !art) return <div className="ep-num">{n}</div>;
   return (
-    <div className={cx('ep-thumb', !src && 'fallback')}>
+    <div className={cx('ep-thumb', !src && 'fallback', src && secret && 'secret')}>
       {src ? <SourceImg src={src} wide={128} none={stand} /> : stand}
       <span className="ep-thumb-num">{n}</span>
     </div>

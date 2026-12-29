@@ -1,7 +1,7 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
@@ -80,6 +80,7 @@
     "@capacitor/app": "^9.0.2",
     "@capacitor/core": "^9.1.0",
     "@capacitor/preferences": "^9.0.2",
+    "anime4k-webgpu": "1.0.0",
     "assjs": "^0.1.11",
     "cheerio": "^1.2.0",
     "crypto-js": "^4.2.0",

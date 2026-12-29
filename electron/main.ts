@@ -2947,6 +2947,14 @@ function registerIpc() {
     if (!r.ok) throw new Error(`Cover API answered ${r.status}`);
     return r.json();
   });
+  // The two public news feeds (lib/news.ts), by name: the page can't ask for any other address here.
+  ipcMain.handle('news:get', async (_e, from: string) => {
+    const feeds: Record<string, string> = { crunchyroll: 'https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss', mal: 'https://myanimelist.net/rss/news.xml' };
+    if (!Object.hasOwn(feeds, from)) throw new Error('Unknown news feed.');
+    const r = await net.fetch(feeds[from], { headers: { Accept: 'application/rss+xml, application/xml', 'User-Agent': `Lumina/${app.getVersion()}` }, signal: AbortSignal.timeout(20_000) });
+    if (!r.ok) throw new Error(`The news feed answered ${r.status}.`);
+    return r.text();
+  });
   ipcMain.handle('update:fetchJson', async (_e, url: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
     const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });

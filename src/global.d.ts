@@ -121,6 +121,8 @@ declare global {
       openExternal(url: string): Promise<void>;
       /** GET JSON from MangaDex or Open Library through the main process (for English manga covers). */
       coverApi?(url: string): Promise<any>;
+      /** A public anime news feed (RSS), by name. */
+      news?(from: 'crunchyroll' | 'mal'): Promise<string>;
       update: {
         /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
         target: string;

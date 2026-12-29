@@ -22,6 +22,8 @@ import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { SubLines } from './SubLines';
+import { nightSound, type NightSound } from './nightSound';
+import { canSharpen, SHARP_MAX, sharpen } from './sharp';
 import Signs from './Signs';
 import { checkClock, listenAhead, listenToHls, listenToVideo } from '../lib/subSound';
 import { Ears, namesIn, saidShare } from '../voice/listen';
@@ -370,6 +372,12 @@ export function Player(props: PlayerProps) {
   const [fullscreen, setFullscreen] = useState(() => window.lumina.platform === 'android');
   const hideTimer = useRef<number | undefined>(undefined);
   const pointerType = useRef('mouse');
+  /** Double speed while the picture is held down. */
+  const [fast, setFast] = useState(0);
+  /** The press now (or just) ending was a hold: it isn't a tap or a click. */
+  const held = useRef(false);
+  const endHold = useRef<(() => void) | null>(null);
+  useEffect(() => () => endHold.current?.(), []);
   const lastTap = useRef(0);
   const tapTimer = useRef<number | undefined>(undefined);
   const [seekFlash, setSeekFlash] = useState<{ dir: number; at: number } | null>(null);
@@ -1593,6 +1601,36 @@ export function Player(props: PlayerProps) {
       if (document.pictureInPictureElement === v) void document.exitPictureInPicture().catch(() => {});
     };
   }, []);
+  // Night sound: loud parts come down. Kept on this device.
+  const [night, setNight] = useState(() => localStorage.getItem('lumina.night') === '1');
+  const nightRef = useRef<NightSound | null>(null);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const n = (nightRef.current = nightSound(v));
+    return () => n.close();
+  }, []);
+  useEffect(() => {
+    localStorage.setItem('lumina.night', night ? '1' : '0');
+    nightRef.current?.set(night);
+  }, [night]);
+  // Sharper picture (Anime4K), drawn over the video. Kept on this device: another one may be too slow for it.
+  const [sharp, setSharp] = useState(() => canSharpen() && localStorage.getItem('lumina.sharp') === '1');
+  const sharpCanvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!sharp || !v || !sharpCanvas.current) return;
+    return sharpen(v, sharpCanvas.current, (why) => {
+      setSharp(false);
+      localStorage.setItem('lumina.sharp', '0');
+      toast(why === 'slow' ? "Sharper picture is off: it's too much work for this device" : "Sharper picture doesn't work on this device's graphics", 'info');
+    });
+  }, [sharp]);
+  const toggleSharp = () => {
+    localStorage.setItem('lumina.sharp', sharp ? '0' : '1');
+    setSharp(!sharp);
+    if (!sharp && (videoRef.current?.videoHeight ?? 0) > SHARP_MAX) toast('This video is sharp already. Lower qualities will be sharpened.', 'info');
+  };
   const togglePip = () => {
     const v = videoRef.current;
     if (!v || !document.pictureInPictureEnabled) return;
@@ -1971,7 +2009,7 @@ export function Player(props: PlayerProps) {
         case ' ':
         case 'k':
           e.preventDefault();
-          togglePlay();
+          if (!e.repeat) togglePlay(); // held down, it flickered between the two
           break;
         case 'ArrowRight':
           e.preventDefault(); // the seek bar, still focused from a click, would jump on top of this
@@ -2081,8 +2119,33 @@ export function Player(props: PlayerProps) {
 
   // Touch: tap shows/hides controls, double-tap left/right seeks 10s,
   // vertical swipe on the left half = brightness, right half = volume.
+  /** Held for half a second: faster until let go. Not in a watch party, where everyone shares one speed. */
+  const startHold = () => {
+    endHold.current?.();
+    held.current = false;
+    const v = videoRef.current;
+    if (!v || v.paused || getParty().status === 'live') return;
+    const timer = window.setTimeout(() => {
+      if (v.paused || drag.current?.moved) return;
+      held.current = true;
+      const to = v.playbackRate >= 2 ? 3 : 2;
+      v.playbackRate = to;
+      setFast(to);
+    }, 500);
+    const stop = () => {
+      clearTimeout(timer);
+      for (const n of ['pointerup', 'pointercancel', 'blur']) window.removeEventListener(n, stop);
+      endHold.current = null;
+      // The speed that is set, also when an episode or a server changed meanwhile.
+      if (held.current) v.playbackRate = v.defaultPlaybackRate;
+      setFast(0);
+    };
+    endHold.current = stop;
+    for (const n of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(n, stop);
+  };
   const onVideoDown = (e: React.PointerEvent<HTMLVideoElement>) => {
     pointerType.current = e.pointerType;
+    if (e.button === 0) startHold();
     if (e.pointerType === 'mouse') return;
     const r = e.currentTarget.getBoundingClientRect();
     const left = e.clientX < r.left + r.width / 2;
@@ -2102,9 +2165,10 @@ export function Player(props: PlayerProps) {
   };
   const onVideoMove = (e: React.PointerEvent<HTMLVideoElement>) => {
     const d = drag.current;
-    if (!d || e.pointerType === 'mouse') return;
+    if (!d || e.pointerType === 'mouse' || held.current) return;
     const dx = e.clientX - d.x;
     const dy = e.clientY - d.y;
+    if (Math.abs(dx) + Math.abs(dy) > 14) endHold.current?.(); // a swipe, not a hold
     if (!d.kind) {
       if (Math.abs(dy) < 14 || Math.abs(dy) < Math.abs(dx)) return;
       d.kind = (d as any).left ? 'bright' : 'vol';
@@ -2129,6 +2193,7 @@ export function Player(props: PlayerProps) {
     if (e.pointerType === 'mouse') return;
     const d = drag.current;
     drag.current = null;
+    if (held.current) return;
     if (d?.moved) {
       setTimeout(() => setGesture(null), 500);
       return;
@@ -2208,7 +2273,7 @@ export function Player(props: PlayerProps) {
         onPointerMove={onVideoMove}
         onPointerUp={onVideoTap}
         onPointerCancel={onVideoCancel}
-        onClick={() => pointerType.current === 'mouse' && togglePlay()}
+        onClick={() => pointerType.current === 'mouse' && !held.current && togglePlay()}
         onDoubleClick={() => pointerType.current === 'mouse' && toggleFullscreen()}
         onPlay={() => (setPlaying(true), poke())}
         onPause={() => (setPlaying(false), setShowControls(true), settleLoading(), !swapRef.current && savePosition())}
@@ -2235,6 +2300,7 @@ export function Player(props: PlayerProps) {
           failover('This video format could not be played.');
         }}
       />
+      <canvas ref={sharpCanvas} className="sharp" style={{ objectFit: fit, filter: brightness !== 1 && !window.lumina.screenBrightness ? `brightness(${brightness})` : undefined }} aria-hidden />
 
       {loading && !error && !duration && cover && <div className="player-backdrop" />}
       {loading && !error && (
@@ -2288,6 +2354,7 @@ export function Player(props: PlayerProps) {
                 ['S', 'Skip intro (or 85 s)'],
                 ['N', 'Next episode'],
                 ['[ / ]', 'Slower / faster'],
+                ['Hold the picture', 'Double speed'],
                 [', / .', 'Frame back / forward (paused)'],
                 ['Z / X', 'Subtitles earlier / later'],
                 ['A', 'Fit, Zoom, Stretch'],
@@ -2437,6 +2504,7 @@ export function Player(props: PlayerProps) {
           </div>
         </div>
       )}
+      {fast > 0 && <div className="fast-hud glass strong">{fast}× speed</div>}
       {activeSkip && (
         <button key={`${activeSkip.type}${activeSkip.start}`} className="skip-chip btn primary" onClick={() => seek(activeSkip.end)}>
           <ISkip size={16} /> {activeSkip.type === 'op' ? 'Skip intro' : activeSkip.type === 'recap' ? 'Skip recap' : 'Skip outro'}
@@ -2580,6 +2648,11 @@ export function Player(props: PlayerProps) {
           <button className="btn sm glass" onClick={() => setFit((f) => (f === 'contain' ? 'cover' : f === 'cover' ? 'fill' : 'contain'))} title="Aspect ratio (A)">
             <IFrame size={16} /> {FIT_LABEL[fit]}
           </button>
+          {canSharpen() && (
+            <button className={cx('btn sm glass', sharp && 'on')} onClick={toggleSharp} aria-pressed={sharp} title="Sharper lines for videos under 1080p (Anime4K). Uses more power.">
+              Sharper
+            </button>
+          )}
           <div className="menu-wrap">
             <button className={cx('icon-btn', activeSub >= 0 && 'active')} onClick={() => setMenu(menu === 'subs' ? 'none' : 'subs')} title="Subtitles">
               <ICC size={20} />
@@ -2699,9 +2772,9 @@ export function Player(props: PlayerProps) {
           )}
           <div className="menu-wrap">
             <button
-              className={cx('btn sm glass', sleep != null && 'on')}
+              className={cx('btn sm glass', (sleep != null || night) && 'on')}
               onClick={() => setMenu(menu === 'sleep' ? 'none' : 'sleep')}
-              title="Sleep timer"
+              title="Sleep timer and night sound"
             >
               <svg width={15} height={15} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
                 <path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z" />
@@ -2725,6 +2798,10 @@ export function Player(props: PlayerProps) {
                     {label}
                   </button>
                 ))}
+                <div className="menu-title">Sound</div>
+                <button className={cx(night && 'on')} aria-pressed={night} onClick={() => (setNight(!night), setMenu('none'))} title="Turns loud moments down and leaves voices as they are">
+                  Night sound
+                </button>
               </div>
             )}
           </div>

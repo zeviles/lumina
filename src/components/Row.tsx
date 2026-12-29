@@ -5,17 +5,28 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
  * wheel only ever scrolls the page up and down; rows move with the arrows, a mouse drag, or a touch / trackpad
  * swipe.
  */
-export function Row({ title, subtitle, action, children }: { title: string; subtitle?: string; action?: ReactNode; children: ReactNode }) {
+export function Row({ title, subtitle, action, fold, children }: { title: string; subtitle?: string; action?: ReactNode; /** Can be folded to its name. */ fold?: { on: boolean; toggle: () => void }; children: ReactNode }) {
   return (
-    <section className="row">
+    <section className={fold?.on ? 'row folded' : 'row'}>
       <div className="row-head">
         <div className="row-titles">
-          <h2>{title}</h2>
-          {subtitle && <div className="row-sub">{subtitle}</div>}
+          {fold ? (
+            <h2>
+              <button className="row-fold" onClick={fold.toggle} aria-expanded={!fold.on} title={fold.on ? 'Open this row' : 'Fold this row'}>
+                {title}
+                <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden>
+                  <path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </button>
+            </h2>
+          ) : (
+            <h2>{title}</h2>
+          )}
+          {subtitle && !fold?.on && <div className="row-sub">{subtitle}</div>}
         </div>
         {action && <div className="row-actions">{action}</div>}
       </div>
-      <RowScroller>{children}</RowScroller>
+      {!fold?.on && <RowScroller>{children}</RowScroller>}
     </section>
   );
 }

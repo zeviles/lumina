@@ -59,7 +59,8 @@ export function Coverage({ media, kind, extId, itemId, onUse }: Props) {
   const [places, setPlaces] = useState<Place[]>([]);
   useEffect(() => {
     setPlaces([]);
-    if (!lacks) return;
+    // An anime's official sites have a line of their own (FreeHere).
+    if (!lacks || kind === 'anime') return;
     let alive = true;
     officialPlaces(media).then((p) => alive && setPlaces(p), () => {});
     return () => {

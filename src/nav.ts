@@ -7,6 +7,11 @@ export type Route =
   | { name: 'library' }
   /** An AniList title (anime or manga). */
   | { name: 'anime'; id: number }
+  | { name: 'news' }
+  /** Everyone in a title; one character; one voice actor or other staff. */
+  | { name: 'cast'; id: number; title: string }
+  | { name: 'character'; id: number }
+  | { name: 'staff'; id: number }
   | { name: 'browse' }
   | { name: 'source'; extId: string; q?: string }
   /** A title on a source, opened from source browsing. */

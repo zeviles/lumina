@@ -515,6 +515,13 @@ export async function installAndroidBridge() {
       if (r.status >= 400) throw new Error(`Cover API answered ${r.status}`);
       return typeof r.data === 'string' ? JSON.parse(r.data) : r.data;
     },
+    news: async (from) => {
+      const url = ({ crunchyroll: 'https://cr-news-api-service.prd.crunchyrollsvc.com/v1/en-US/rss', mal: 'https://myanimelist.net/rss/news.xml' })[from];
+      if (!url) throw new Error('Unknown news feed.');
+      const r = await CapacitorHttp.get({ url, headers: { Accept: 'application/rss+xml, application/xml', 'User-Agent': 'Lumina' }, responseType: 'text', connectTimeout: 15_000, readTimeout: 20_000 });
+      if (r.status >= 400) throw new Error(`The news feed answered ${r.status}.`);
+      return String(r.data);
+    },
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),

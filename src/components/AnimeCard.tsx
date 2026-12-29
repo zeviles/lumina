@@ -5,7 +5,9 @@ import { aboutToOpen } from '../lib/ahead';
 import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
-import { IStar } from './icons';
+import { IMore, IStar } from './icons';
+import { alKey } from '../lib/library';
+import { TitleMenu } from './TitleMenu';
 import { Banner, Cover, SourceImg } from './Cover';
 import { useTrailers } from '../lib/trailers';
 import type { ExtSearchItem } from '../types';
@@ -33,13 +35,15 @@ function warmYouTube() {
 
 const trailersOn = () => getState().settings.trailerPreviews;
 
-/** Phones show cards about 110 px wide (see coverSteps for the size that gets loaded). */
+/** Phones show cards about 165 px wide (see coverSteps for the size that gets loaded). */
 const SMALL_SCREEN = typeof window !== 'undefined' && Math.min(window.screen?.width ?? 9999, window.innerWidth) < 600;
 
 export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; progress?: number; badge?: string; typeTag?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const [rect, setRect] = useState<DOMRect | null>(null);
   const [touchPreview, setTouchPreview] = useState(false);
+  const [menu, setMenu] = useState(false);
+  const openMenu = () => (leave(), setTouchPreview(false), setMenu(true));
   const timer = useRef<number | undefined>(undefined);
   const soon = useRef<number | undefined>(undefined);
   const pressTimer = useRef<number | undefined>(undefined);
@@ -90,7 +94,11 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       onPointerDown={pressStart}
       onPointerUp={pressEnd}
       onPointerCancel={pressEnd}
-      onContextMenu={(e) => e.preventDefault()}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        // A long press sends this too: that one shows the preview, with the same menu in it.
+        if ((e.nativeEvent as PointerEvent).pointerType !== 'touch' && !longPressed.current) openMenu();
+      }}
       onClick={() => {
         if (longPressed.current) {
           longPressed.current = false;
@@ -101,8 +109,16 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       }}
     >
       <div className={blur ? 'card-img blur-adult' : 'card-img'}>
-        <Cover media={media} wide={SMALL_SCREEN ? 112 : 175} />
+        <Cover media={media} wide={SMALL_SCREEN ? 165 : 205} />
         <div className="card-shine" />
+        <button
+          className="card-more"
+          aria-label={`More for ${titleOf(media)}`}
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={(e) => (e.stopPropagation(), openMenu())}
+        >
+          <IMore size={16} />
+        </button>
         {media.averageScore ? (
           <span className="chip score">
             <IStar size={12} /> {media.averageScore}%
@@ -127,7 +143,17 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
       {touchPreview &&
         createPortal(
           <div className="preview-sheet" onClick={(e) => (e.stopPropagation(), setTouchPreview(false))}>
-            <HoverPreview media={media} rect={null} onOpen={() => (setTouchPreview(false), navigate({ name: 'anime', id: media.id }))} />
+            <HoverPreview media={media} rect={null} onOpen={() => (setTouchPreview(false), navigate({ name: 'anime', id: media.id }))} onMenu={openMenu} />
+          </div>,
+          document.body,
+        )}
+      {menu &&
+        createPortal(
+          <div onClick={(e) => e.stopPropagation()} onPointerDown={(e) => e.stopPropagation()} onContextMenu={(e) => e.stopPropagation()}>
+            <TitleMenu
+              t={{ key: alKey(media.id), kind: isManga(media) ? 'manga' : 'anime', mediaId: media.id, title: titleOf(media), cover: media.coverImage.large ?? undefined, status: media.status ?? undefined, nsfw: media.isAdult, total, listed: !!media.mediaListEntry }}
+              onClose={() => setMenu(false)}
+            />
           </div>,
           document.body,
         )}
@@ -135,7 +161,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   );
 }
 
-function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRect | null; onOpen?: () => void }) {
+function HoverPreview({ media: card, rect, onOpen, onMenu }: { media: Media; rect: DOMRect | null; onOpen?: () => void; onMenu?: () => void }) {
   // Lists only carry what a card shows; the rest is fetched when the preview opens.
   const [full, setFull] = useState<Media | null>(null);
   useEffect(() => {
@@ -228,9 +254,14 @@ function HoverPreview({ media: card, rect, onOpen }: { media: Media; rect: DOMRe
         </div>
         {media.studios?.nodes?.[0] && <div className="hp-studio">{media.studios.nodes[0].name}</div>}
         {onOpen && (
-          <button className="btn primary" onClick={onOpen}>
-            Open
-          </button>
+          <div className="hp-acts">
+            <button className="btn primary" onClick={onOpen}>
+              Open
+            </button>
+            <button className="btn glass" onClick={onMenu}>
+              <IMore size={16} /> More
+            </button>
+          </div>
         )}
       </div>
     </div>

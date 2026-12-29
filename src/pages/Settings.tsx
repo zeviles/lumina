@@ -14,6 +14,7 @@ import { APP_VERSION, checkForAppUpdate, reopenUpdate, useAppUpdate } from '../l
 import { getState, READER_BACK_BUTTON, READER_BACK_TO, READER_COLORS, READER_MODES, setState, updateSettings, useAppState, type ReaderMode, type TitleLang } from '../state';
 import { AudioToggle, LangToggle, Modal, Segmented, Spinner, Toggle } from '../components/ui';
 import { syncCloudNow, useCloudSyncStatus } from '../lib/cloudSync';
+import { MihonRestore } from '../components/MihonRestore';
 import { DeviceSync } from '../components/DeviceSync';
 import { ProfileSection } from '../components/ProfilePicker';
 import { SubLines } from '../player/SubLines';
@@ -148,6 +149,7 @@ export function Settings({ tab: wanted }: { tab?: SettingsTab }) {
                 <Storage />
                 <Automatic />
                 <Backup />
+<MihonRestore />
               </>
             )}
             {show('about') && (
@@ -215,6 +217,9 @@ function Watching() {
         </SettingRow>
         <SettingRow title="Play the next episode by itself">
           <Toggle checked={s.autoNext} onChange={(v) => updateSettings({ autoNext: v })} />
+        </SettingRow>
+        <SettingRow title="Hide spoilers" desc="Blurs the pictures and hides the names of episodes you haven't watched.">
+          <Toggle checked={s.hideSpoilers} onChange={(v) => updateSettings({ hideSpoilers: v })} />
         </SettingRow>
         <More>
           <SettingRow title="Preview pictures on the seek bar">
@@ -1205,6 +1210,18 @@ function ThemePicker() {
           <Toggle checked={s.bgMotion !== false} onChange={(v) => updateSettings({ bgMotion: v })} />
         </SettingRow>
       )}
+      <SettingRow title="Cover size" desc="In rows and lists, on this device.">
+        <Segmented
+          size="sm"
+          value={s.coverSize ?? 'large'}
+          onChange={(v) => updateSettings({ coverSize: v })}
+          options={[
+            { value: 'normal', label: 'Normal' },
+            { value: 'large', label: 'Large' },
+            { value: 'huge', label: 'Huge' },
+          ]}
+        />
+      </SettingRow>
       <SettingRow title="Interface size" desc="Makes all text and controls larger or smaller.">
         <div className="range-wrap">
           <input type="range" min={0.85} max={1.2} step={0.05} value={s.uiScale ?? 1} onChange={(e) => updateSettings({ uiScale: Number(e.target.value) })} />

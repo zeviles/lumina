@@ -108,6 +108,48 @@ async function load(mediaId: number, malId?: number | null): Promise<EpisodeMeta
   return mergeInto(mergeInto(kitsu, aniZip), anilist);
 }
 
+export type EpisodeMarks = Record<number, 'filler' | 'recap'>;
+const marking = new Map<number, Promise<EpisodeMarks>>();
+/**
+ * Which episodes are filler or a recap, from Jikan (MyAnimeList's episode list). Asked on its own: Jikan is often slow
+ * or away, and titles and pictures must not wait for it. Kept for a week; a failed answer isn't kept.
+ */
+export function episodeMarks(malId: number): Promise<EpisodeMarks> {
+  let p = marking.get(malId);
+  if (!p) {
+    p = (async () => {
+      const key = `epmarks:${malId}`;
+      const hit = await idbGet<{ at: number; marks: EpisodeMarks }>(key);
+      if (hit && Date.now() - hit.at < 7 * TTL) return hit.marks;
+      try {
+        const marks = await fromJikan(malId);
+        void idbSet(key, { at: Date.now(), marks });
+        return marks;
+      } catch {
+        marking.delete(malId);
+        return hit?.marks ?? {};
+      }
+    })();
+    marking.set(malId, p);
+  }
+  return p;
+}
+
+async function fromJikan(malId: number): Promise<EpisodeMarks> {
+  const out: EpisodeMarks = {};
+  // 100 episodes a page.
+  for (let page = 1; page <= 15; page++) {
+    const r = await fetch(`https://api.jikan.moe/v4/anime/${malId}/episodes?page=${page}`, { signal: AbortSignal.timeout(15_000) });
+    if (!r.ok) throw new Error(`Jikan HTTP ${r.status}`);
+    const j = await r.json();
+    for (const e of j.data ?? []) if (e.filler || e.recap) out[Number(e.mal_id)] = e.filler ? 'filler' : 'recap';
+    if (!j.pagination?.has_next_page) break;
+    // It allows three questions a second.
+    await new Promise((done) => setTimeout(done, 400));
+  }
+  return out;
+}
+
 async function fromAniZip(mediaId: number): Promise<EpisodeMetaMap> {
   const r = await fetch(`https://api.ani.zip/mappings?anilist_id=${mediaId}`);
   if (!r.ok) throw new Error(`ani.zip HTTP ${r.status}`);

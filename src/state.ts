@@ -160,6 +160,16 @@ export interface Settings {
   /** Interface text size, 0.85 – 1.2. */
   uiScale?: number;
   scrubPreview: boolean;
+  /** Pictures, names and summaries of episodes you haven't watched stay hidden. */
+  hideSpoilers: boolean;
+  /** Home's rows: order, hidden, folded and added ones (lib/homeRows.ts). */
+  homeRows?: import('./lib/homeRows').HomeRowPrefs;
+  /** Titles Home doesn't show, and since when. */
+  notInterested?: Record<number, number>;
+  /** How big covers are in rows and lists. */
+  coverSize?: 'normal' | 'large' | 'huge';
+  /** Taken off Continue watching / reading: title and when. Watching or reading it again brings it back. */
+  contHidden?: Record<number, number>;
 
   // Reader
   readerMode: ReaderMode;
@@ -255,6 +265,7 @@ export const defaultSettings: Settings = {
   subScale: 1,
   subAutoSync: true,
   scrubPreview: true,
+  hideSpoilers: false,
   readerMode: 'webtoon',
   readerGap: 0,
   readerContrast: 1,
@@ -567,7 +578,7 @@ export const incognitoEnded = () => endedIncognito;
  * Settings that belong to one device and are never synced to the others: the text size and sidebar (screens
  * differ), your own background's file (it stays on the device), Incognito, what happens to this device's downloads, and what the app itself keeps track of.
  */
-export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality', 'dubSubs', 'dubSubsV2', 'incognito'];
+export const DEVICE_SETTINGS: (keyof Settings)[] = ['railCollapsed', 'uiScale', 'coverSize', 'anilistClientId', 'updateFeed', 'startWithPc', 'blurAdultV2', 'readerAutoNextV2', 'bgMedia', 'dlCleanDays', 'dlOriginalPages', 'dlMaxHeight', 'dlWifiOnly', 'dlAutoResume', 'dlSchedule', 'coverSpace', 'coverQuality', 'dubSubs', 'dubSubsV2', 'incognito'];
 /** Off while device sync writes what another device sent (that keeps its own times). */
 let stamping = true;
 export function withoutStamps(fn: () => void) {

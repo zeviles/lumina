@@ -6,7 +6,7 @@ export interface Place {
   url: string;
 }
 /** They play in their own apps only: a copy protection that Lumina's browser doesn't have. */
-const LOCKED = /crunchyroll|netflix|hulu|disney|amazon|prime|hidive|hbo|\bmax\b|apple|adn|wakanim|iqiyi|funimation|paramount|peacock/i;
+export const LOCKED = /crunchyroll|netflix|hulu|disney|amazon|prime|hidive|hbo|\bmax\b|apple|adn|wakanim|iqiyi|funimation|paramount|peacock|hoopla|star\+|criterion/i;
 const known = new Map<number, Promise<Place[]>>();
 
 export function officialPlaces(m: Media): Promise<Place[]> {

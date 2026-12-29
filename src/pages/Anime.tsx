@@ -1,4 +1,5 @@
 import { Coverage } from '../components/Coverage';
+import { FreeHere } from '../components/FreeAnime';
 import { fitsLang, langName } from '../lib/lang';
 import { Banner, SourceImg } from '../components/Cover';
 import { SourcePicker } from '../components/SourcePicker';
@@ -41,13 +42,15 @@ import { dropTrailer, useTrailers } from '../lib/trailers';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
 import { SeriesSection, useStory } from '../components/SeriesSection';
+import { TitleMenu } from '../components/TitleMenu';
+import { CastRow } from './People';
 import { SeriesDialog } from '../components/SeriesDialog';
 import { AudioToggle, ErrorBox, LangToggle, Modal, Segmented, Spinner, usePageKind } from '../components/ui';
 import { rankByTitle, searchSourceLoose } from '../lib/smartSearch';
 import { Cover } from '../components/Cover';
 import { askDevices } from '../lib/devices';
 import { SITE_MAY_HELP, openSourceSite } from '../lib/siteBrowser';
-import { ICheck, IDownload, IFilm, IGlobe, ILibrary, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
+import { ICheck, IDownload, IFilm, IGlobe, ILibrary, IMore, IPuzzle, IRefresh, ISearch, IStar, ITag, ITrash } from '../components/icons';
 
 const STATUSES: ListStatus[] = ['CURRENT', 'PLANNING', 'COMPLETED', 'PAUSED', 'DROPPED', 'REPEATING'];
 
@@ -61,6 +64,7 @@ export function AnimePage({ id }: { id: number }) {
   const [catOpen, setCatOpen] = useState(false);
   const [libOpen, setLibOpen] = useState(false);
   const [dlOpen, setDlOpen] = useState(false);
+  const [menu, setMenu] = useState(false);
   useEffect(() => setDlOpen(false), [id]);
   const trailers = useTrailers(media && media.description !== undefined ? media : null);
   const story = useStory(id);
@@ -205,15 +209,27 @@ export function AnimePage({ id }: { id: number }) {
                 <IDownload size={16} /> Download
               </button>
             )}
+            <button className="btn glass" onClick={() => setMenu(true)}>
+              <IMore size={16} /> More
+            </button>
           </div>
         </div>
       </div>
+      {menu && (
+        <TitleMenu
+          t={{ key, kind, mediaId: media.id, title: titleOf(media), cover: media.coverImage.large ?? undefined, status: media.status ?? undefined, nsfw: media.isAdult, total, listed: !!entry }}
+          onEntry={setEntry}
+          onClose={() => setMenu(false)}
+        />
+      )}
 
       {auth && <Tracker media={media} entry={entry} onChange={setEntry} kind={kind} />}
 
       <SeriesSection id={media.id} manga={manga} story={story} progress={progress} />
 
       <SourcesPanel media={media} kind={kind} progress={progress} />
+
+      <CastRow key={media.id} id={media.id} title={titleOf(media)} />
 
       {relations.length > 0 && (
         <Row title="Related">
@@ -1090,6 +1106,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
             Browse extensions
           </button>
         </div>
+        {kind === 'anime' && <FreeHere id={media.id} />}
       </section>
     );
   }
@@ -1189,6 +1206,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
           <ISearch size={14} /> {mapping ? 'Wrong match?' : 'Search manually'}
         </button>
       </div>
+      {kind === 'anime' && <FreeHere id={media.id} />}
       {!mapping && autoState === 'offer' && offer && (
         <div className="source-offer glass">
           <div>

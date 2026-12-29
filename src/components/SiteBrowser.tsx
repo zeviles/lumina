@@ -6,6 +6,7 @@ import { toast } from '../lib/toast';
 import { closeBrowser, useBrowser, type BrowserProps } from '../nav';
 import { useAppState } from '../state';
 import type { ExtMeta } from '../types';
+import { FreeAnime } from './FreeAnime';
 import { IBack, IChevronR, IGlobe, ILock, IRefresh, ITrash, IWarn, IX } from './icons';
 import { SourceIcon, extIconCandidates } from './SourceIcon';
 import { Spinner } from './ui';
@@ -78,6 +79,18 @@ function Browser({ url: first, extId: firstExt, title: name }: BrowserProps) {
       });
   };
 
+  /** Back from the first page: to the start page, if that's where it was opened. */
+  const toStart = () => {
+    void api?.close?.();
+    setStarted(false);
+    setPage(EMPTY);
+    setAddr('');
+    setTyping(false);
+    setBlocked('');
+    setNotice('');
+  };
+  const leavesPage = started && !first && !page.back;
+
   useEffect(() => {
     if (!api) return;
     const off = api.onState?.((s) => {
@@ -147,7 +160,7 @@ function Browser({ url: first, extId: firstExt, title: name }: BrowserProps) {
         </button>
         {!native && (
           <>
-            <button className="icon-btn" disabled={!page.back} onClick={() => api.do?.('back')} aria-label="Back" title="Back (Alt+←)">
+            <button className="icon-btn" disabled={!page.back && !leavesPage} onClick={() => (leavesPage ? toStart() : api.do?.('back'))} aria-label="Back" title="Back (Alt+←)">
               <IBack size={18} />
             </button>
             <button className="icon-btn" disabled={!page.forward} onClick={() => api.do?.('forward')} aria-label="Forward" title="Forward (Alt+→)">
@@ -243,6 +256,7 @@ function StartPage({ onOpen }: { onOpen: (url: string, extId?: string) => void }
 
   return (
     <div className="site-start">
+      <FreeAnime onOpen={onOpen} />
       <h2>Your sources' sites</h2>
       <p className="muted">If a source asks for a check or a login, open its site and do it there. The source uses it when you come back.</p>
       {!sources.length && <p className="muted">No sources installed yet.</p>}

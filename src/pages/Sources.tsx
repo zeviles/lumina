@@ -33,7 +33,8 @@ import { ChapterList, EpisodeList } from '../components/Units';
 import { Empty, ErrorBox, Modal, Segmented, SkeletonCards, Spinner, Toggle } from '../components/ui';
 import { ReplaceSource } from '../components/ReplaceSource';
 import { openSourceSite } from '../lib/siteBrowser';
-import { ICompass, IGlobe, ILibrary, ILink, IPuzzle, ISearch, IShield, ISliders } from '../components/icons';
+import { IMore, ICompass, IGlobe, ILibrary, ILink, IPuzzle, ISearch, IShield, ISliders } from '../components/icons';
+import { TitleMenu } from '../components/TitleMenu';
 import { setShowAdult } from '../lib/pin';
 
 /** All / General / 18+ switch for the Sources pages. While 18+ is off only general things show. */
@@ -102,6 +103,9 @@ export function Browse() {
         <div style={{ marginTop: 16 }}>
           <button className="btn primary" onClick={() => navigate({ name: 'extensions' })}>
             Open Extensions
+          </button>{' '}
+          <button className="btn glass" onClick={() => openBrowser()}>
+            <IGlobe size={15} /> Free anime sites
           </button>
         </div>
       </Empty>
@@ -112,8 +116,8 @@ export function Browse() {
       <div className="page-head">
         <h1>Sources</h1>
         <div className="row-actions">
-          <button className="btn sm glass" onClick={() => openBrowser()} title="Open a source's site, or any address, inside Lumina">
-            <IGlobe size={15} /> Browser
+          <button className="btn sm glass" onClick={() => openBrowser()} title="Free anime sites, your sources' sites, or any address, inside Lumina">
+            <IGlobe size={15} /> Free sites & browser
           </button>
           <button className="btn sm glass" onClick={() => navigate({ name: 'extensions' })} title="Install more sources from your repositories">
             <IPuzzle size={15} /> Get more
@@ -506,6 +510,7 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
   const [error, setError] = useState('');
   const [linking, setLinking] = useState(false);
   const [descOpen, setDescOpen] = useState(false);
+  const [menu, setMenu] = useState(false);
   const linked = linkedMediaId(extId, itemId);
   const description = useMemo(() => cleanSourceDescription(details?.description), [details?.description]);
 
@@ -605,6 +610,10 @@ export function SourceItemPage({ extId, itemId, title, cover }: { extId: string;
             >
               <ILibrary size={16} /> {inLib ? 'In library' : 'Add to library'}
             </button>
+            <button className="btn glass" onClick={() => setMenu(true)}>
+              <IMore size={16} /> More
+            </button>
+            {menu && <TitleMenu t={{ key, kind, mediaId, title: details.title, cover: details.cover, extId, itemId, nsfw: details.nsfw || meta.nsfw }} onClose={() => setMenu(false)} />}
           </div>
         </div>
       </div>

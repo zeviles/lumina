@@ -1,27 +1,88 @@
-import { useCallback, useEffect, useState } from 'react';
-import { fetchHome, fetchLibrary, peekHome, visible, type LibraryEntry } from '../lib/anilist';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { fetchHome, fetchLibrary, peekHome, visible, type LibraryEntry, type Media } from '../lib/anilist';
 import { AnimeCard } from '../components/AnimeCard';
 import { ContinueCard } from '../components/ContinueCard';
 import { Row } from '../components/Row';
 import { Spotlight } from '../components/Spotlight';
+import { HomeRowsDialog } from '../components/HomeRowsDialog';
+import { ISliders } from '../components/icons';
+import { genreRow, genreRows, knownTitles, pickRow, rowOrder, tasteOf, toggleFold } from '../lib/homeRows';
+import { homeTurn } from '../lib/homeTurn';
 import { ErrorBox, Segmented, SkeletonHome } from '../components/ui';
 import { updateSettings, useAppState, type MediaKind } from '../state';
 import { getReady } from '../lib/ahead';
 import { continueList, continueNow, findNext, peekRecommendations, recommendFor, type ContinueItem, type Recommendations } from '../lib/recommend';
 
+/** Highly rated, not hugely popular, and not a sequel (those need the earlier seasons first). */
+const SEQUEL = /\b(season|part|cour)\s*\d|\b\d+(st|nd|rd|th)\s+season|\bfinal\b|\b(ii|iii|iv)\b|\s\d+$|movie|:\s/i;
+interface HomeRow {
+  title: string;
+  subtitle?: string;
+  media: Media[];
+}
 type HomeData = Awaited<ReturnType<typeof fetchHome>>;
 
 export function Home() {
   const showAdult = useAppState((s) => s.settings.showAdult);
   const auth = useAppState((s) => s.auth);
   const kind = useAppState((s) => s.settings.kind);
-  useAppState((s) => s.settings.blockedTags);
   const [data, setData] = useState<HomeData | null>(null);
   const [current, setCurrent] = useState<LibraryEntry[]>([]);
-  const [cont, setCont] = useState<ContinueItem[]>([]);
+  const [allCont, setCont] = useState<ContinueItem[]>([]);
+  const contHidden = useAppState((s) => s.settings.contHidden);
+  const cont = allCont.filter((c) => !((contHidden?.[c.media.id] ?? -1) >= c.at));
   const [recs, setRecs] = useState<Recommendations | null>(null);
   const history = useAppState((s) => s.history);
   const [error, setError] = useState('');
+  const prefs = useAppState((s) => s.settings.homeRows);
+  const unwanted = useAppState((s) => s.settings.notInterested);
+  const blocked = useAppState((s) => s.settings.blockedTags);
+  const [editing, setEditing] = useState(false);
+  // The same titles while you look: the rows change with the next visit, not under your finger.
+  const [turn] = useState(() => homeTurn());
+  const [added, setAdded] = useState<{ kind: MediaKind; rows: Record<string, Media[]> } | null>(null);
+  const genres = (prefs?.genres ?? []).join('|');
+  useEffect(() => {
+    let alive = true;
+    if (genres) genreRows(kind, genres.split('|'), turn).then((rows) => alive && setAdded({ kind, rows }), () => {});
+    return () => void (alive = false);
+  }, [genres, kind, turn, showAdult]);
+
+  const rows = useMemo(() => {
+    if (!data) return null;
+    const manga = kind === 'manga';
+    const used = new Set<number>();
+    const known = knownTitles(kind);
+    const taste = tasteOf(recs);
+    const wanted = (list?: Media[]) => (list ?? []).filter((m) => visible(m) && !unwanted?.[m.id]);
+    const pick = (list?: Media[]) => pickRow(wanted(list), { turn, taste, used, known });
+    // Built in the order they show in, so a title is in the first row it fits.
+    const make: Record<string, () => HomeRow[]> = {
+      foryou: () => {
+        const media = wanted(recs?.media);
+        for (const m of media) used.add(m.id);
+        return [{ title: 'Recommended for you', subtitle: recs?.because.length ? `Because you ${manga ? 'read' : 'watched'} ${recs.because.join(', ')}` : undefined, media }];
+      },
+      // Really what's trending, in that order.
+      trending: () => [{ title: 'Trending now', media: wanted(data.trending.media) }],
+      genre1: () => (recs?.genres ?? []).slice(0, 1).map((g) => ({ title: `Top ${g.genre} for you`, subtitle: `You ${manga ? 'read' : 'watch'} a lot of ${g.genre}`, media: pick(g.media) })),
+      season: () => [{ title: manga ? 'Publishing now' : 'Popular this season', media: pick(data.season.media) }],
+      gems: () => {
+        const media = pick(data.gems?.media.filter((m) => !SEQUEL.test(m.title.romaji ?? '') && !SEQUEL.test(m.title.english ?? '')));
+        return [{ title: 'Hidden gems', subtitle: 'Loved by the people who found them', media: media.length >= 4 ? media : [] }];
+      },
+      genre2: () => (recs?.genres ?? []).slice(1).map((g) => ({ title: `More ${g.genre}`, media: pick(g.media) })),
+      upcoming: () => [{ title: 'Coming soon', media: pick(data.upcoming?.media) }],
+      popular: () => [{ title: 'All-time popular', media: pick(data.popular.media) }],
+      movies: () => [{ title: "Movies everyone's watching", media: pick(data.movies?.media) }],
+      top: () => [{ title: 'Top rated', media: pick(data.top.media) }],
+    };
+    for (const g of genres ? genres.split('|') : []) make[genreRow(g)] = () => [{ title: g, media: pick(added?.kind === kind ? added.rows[g] : []) }];
+    const out: Record<string, HomeRow[]> = {};
+    for (const id of rowOrder(prefs)) if (make[id] && !prefs?.off?.includes(id)) out[id] = make[id]().filter((r) => r.media.length);
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, recs, kind, turn, genres, added, unwanted, blocked, showAdult, prefs?.order, prefs?.off]);
 
   const load = useCallback(() => {
     let alive = true;
@@ -91,10 +152,15 @@ export function Home() {
           { value: 'manga', label: 'Manga' },
         ]}
       />
+      <button className="btn sm glass" onClick={() => setEditing(true)}>
+        <ISliders size={15} /> Rows
+      </button>
+      {editing && <HomeRowsDialog onClose={() => setEditing(false)} />}
     </div>
   );
-  const contRow = cont.length > 0 && (
-    <Row title={kind === 'manga' ? 'Continue reading' : 'Continue watching'}>
+  const foldOf = (id: string) => ({ on: !!prefs?.folded?.includes(id), toggle: () => toggleFold(id) });
+  const contRow = cont.length > 0 && !prefs?.off?.includes('continue') && (
+    <Row key="continue" title={kind === 'manga' ? 'Continue reading' : 'Continue watching'} fold={foldOf('continue')}>
       {cont.map((c) => (
         <ContinueCard key={c.media.id} c={c} />
       ))}
@@ -105,48 +171,19 @@ export function Home() {
   if (!data) return <div className="page home">{switcher}{contRow}<SkeletonHome /></div>;
 
   const heroes = data.trending.media.filter(visible).slice(0, 8);
-  const forYou = (recs?.media ?? []).filter(visible);
-  // Hidden gems: highly rated, not hugely popular, and not a sequel (those need the earlier seasons first).
-  const SEQUEL = /\b(season|part|cour)\s*\d|\b\d+(st|nd|rd|th)\s+season|\bfinal\b|\b(ii|iii|iv)\b|\s\d+$|movie|:\s/i;
-  const gems = (data.gems?.media ?? []).filter((m) => visible(m) && !SEQUEL.test(m.title.romaji ?? '') && !SEQUEL.test(m.title.english ?? ''));
-
   return (
     <div className="page home">
       {switcher}
       {heroes.length > 0 && <Spotlight key={kind} items={heroes} />}
-      {contRow}
-      {forYou.length > 0 && (
-        <Row title="Recommended for you" subtitle={recs?.because.length ? `Because you ${kind === 'manga' ? 'read' : 'watched'} ${recs.because.join(', ')}` : undefined}>
-          {forYou.map((m) => (
-            <AnimeCard key={m.id} media={m} />
-          ))}
-        </Row>
-      )}
-      <Row title="Trending now">{data.trending.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
-      {(recs?.genres ?? []).slice(0, 1).map((g) => (
-        <Row key={g.genre} title={`Top ${g.genre} for you`} subtitle={`You ${kind === 'manga' ? 'read' : 'watch'} a lot of ${g.genre}`}>
-          {g.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}
-        </Row>
-      ))}
-      <Row title={kind === 'manga' ? 'Publishing now' : 'Popular this season'}>{data.season.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
-      {gems.length >= 4 && (
-        <Row title="Hidden gems" subtitle="Loved by the people who found them">
-          {gems.map((m) => <AnimeCard key={m.id} media={m} />)}
-        </Row>
-      )}
-      {(recs?.genres ?? []).slice(1).map((g) => (
-        <Row key={g.genre} title={`More ${g.genre}`}>
-          {g.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}
-        </Row>
-      ))}
-      {kind === 'anime' && (data.upcoming?.media.length ?? 0) > 0 && (
-        <Row title="Coming soon">{data.upcoming!.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
-      )}
-      <Row title="All-time popular">{data.popular.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
-      {kind === 'anime' && (data.movies?.media.length ?? 0) > 0 && (
-        <Row title="Movies everyone's watching">{data.movies!.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
-      )}
-      <Row title="Top rated">{data.top.media.filter(visible).map((m) => <AnimeCard key={m.id} media={m} />)}</Row>
+      {rowOrder(prefs).map((id) => {
+        if (id === 'continue') return contRow || null;
+        if (prefs?.off?.includes(id)) return null;
+        return (rows?.[id] ?? []).map((r, i) => (
+          <Row key={`${id}:${i}`} title={r.title} subtitle={r.subtitle} fold={foldOf(id)}>
+            {r.media.map((m) => <AnimeCard key={m.id} media={m} />)}
+          </Row>
+        ));
+      })}
     </div>
   );
 }

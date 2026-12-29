@@ -2,11 +2,13 @@ import { SourceImg } from '../components/Cover';
 // Updates (new episodes / chapters on your sources) and History (recently watched / read).
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
 import { navigate, useKept } from '../nav';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { removeHistory, setState, updateSettings, useAppState, type HistoryItem } from '../state';
 import { cx } from '../lib/util';
+import { spell, watchStats } from '../lib/watchStats';
 import { episodeLabel } from '../lib/episodeMeta';
-import { Empty, Spinner } from '../components/ui';
+import { AiringWeek } from '../components/AiringWeek';
+import { Empty, Segmented, Spinner } from '../components/ui';
 import { IBell, IClock, IEye, IRefresh, ITrash } from '../components/icons';
 
 const ago = (t: number) => {
@@ -28,11 +30,24 @@ export function Updates() {
   const last = useAppState((s) => s.lastUpdateCheck);
   const local = useAppState((s) => s.localLibrary);
   const checking = useCheckingUpdates();
+  const [tab, setTab] = useKept<'new' | 'airing'>('tab', 'new');
+  const tabs = <Segmented<'new' | 'airing'> size="sm" value={tab} onChange={setTab} options={[{ value: 'new', label: 'For you' }, { value: 'airing', label: 'Airing schedule' }]} />;
+  if (tab === 'airing')
+    return (
+      <div className="page">
+        <div className="page-head">
+          <h1>Updates</h1>
+          <div className="row-actions">{tabs}</div>
+        </div>
+        <AiringWeek />
+      </div>
+    );
   return (
     <div className="page">
       <div className="page-head">
         <h1>Updates</h1>
         <div className="row-actions">
+          {tabs}
           <span className="muted small">{last ? `Checked ${ago(last)}` : 'Not checked yet'}</span>
           {updates.length > 0 && (
             <button className="btn sm glass" onClick={() => setState('updates', [])}>
@@ -77,6 +92,9 @@ export function History() {
   const history = useAppState((s) => s.history);
   const installed = useAppState((s) => s.installed);
   const hidden = useAppState((s) => s.settings.historyHiddenExts) ?? [];
+  const watch = useAppState((s) => s.watch);
+  const readPos = useAppState((s) => s.readPos);
+  const stats = useMemo(() => watchStats({ watch, readPos }), [watch, readPos]);
   const [manage, setManage] = useState(false);
   const [only, setOnly] = useKept('only', '');
   const [text, setText] = useKept('text', '');
@@ -123,6 +141,16 @@ export function History() {
           )}
         </div>
       </div>
+      {(stats.seconds > 0 || stats.chapters > 0) && (
+        <div className="stat-row">
+          {([[spell(stats.seconds), 'watched'], [spell(stats.week), 'in the last 7 days'], [String(stats.episodes), stats.episodes === 1 ? 'episode finished' : 'episodes finished'], [String(stats.chapters), stats.chapters === 1 ? 'chapter read' : 'chapters read']] as const).map(([n, what]) => (
+            <div key={what} className="stat glass">
+              <b>{n}</b>
+              <span className="muted small">{what}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {manage && (
         <section className="glass card-section history-sources">
           <p className="muted small">

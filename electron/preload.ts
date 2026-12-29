@@ -97,6 +97,8 @@ contextBridge.exposeInMainWorld('lumina', {
   openExternal: (url: string) => invoke('shell:open', url),
   /** GET JSON from a cover API (MangaDex, Open Library), for English manga covers. */
   coverApi: (url: string) => invoke('covers:get', url),
+  /** A public anime news feed (RSS), by name. */
+  news: (from: 'crunchyroll' | 'mal') => invoke('news:get', from),
   update: {
     ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean; lastLog?: string }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),

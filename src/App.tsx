@@ -78,6 +78,10 @@ import { tellIncognitoEnded, toggleIncognito } from './lib/incognito';
 import { IncognitoAsk, IncognitoBar } from './components/Incognito';
 import { offerLost } from './lib/lost';
 import { Safe } from './components/Safe';
+const News = lazy(() => import('./pages/News').then((m) => ({ default: m.News })));
+const CastPage = lazy(() => import('./pages/People').then((m) => ({ default: m.CastPage })));
+const CharacterPage = lazy(() => import('./pages/People').then((m) => ({ default: m.CharacterPage })));
+const StaffPage = lazy(() => import('./pages/People').then((m) => ({ default: m.StaffPage })));
 import {
   IBack,
   IBell,
@@ -88,6 +92,7 @@ import {
   ILibrary,
   IMenu,
   IMore,
+  INews,
   IPuzzle,
   ISearch,
   ISettings,
@@ -107,8 +112,9 @@ const NAV: NavItem[] = [
   { route: { name: 'downloads' }, label: 'Downloads', icon: IDownload },
   { route: { name: 'extensions' }, label: 'Extensions', icon: IPuzzle },
   { route: { name: 'settings' }, label: 'Settings', icon: ISettings, mobile: true },
+  { route: { name: 'news' }, label: 'News', icon: INews },
 ];
-const SECTION: Partial<Record<Route['name'], Route['name']>> = { source: 'browse', sourceItem: 'browse', anime: 'search' };
+const SECTION: Partial<Record<Route['name'], Route['name']>> = { source: 'browse', sourceItem: 'browse', anime: 'search', cast: 'search', character: 'search', staff: 'search' };
 
 /** Applies the appearance settings as CSS variables. */
 function useAppearance(): string[] {
@@ -142,7 +148,8 @@ function useAppearance(): string[] {
     html.classList.toggle('bg-still-motion', s.bgMotion === false);
     // Interface text size and font.
     r.setProperty('--ui-scale', String(s.uiScale ?? 1));
-  }, [s.accentHue, s.accentSat, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, adaptive, found]);
+    document.documentElement.dataset.covers = s.coverSize ?? 'large';
+  }, [s.accentHue, s.accentSat, s.oled, s.theme, s.customTheme, s.bgStyle, s.bgMotion, s.uiScale, s.coverSize, adaptive, found]);
   return [...t.c, t.base];
 }
 
@@ -304,7 +311,7 @@ export function App() {
       if (document.querySelector('.reader')) handleBack();
       else if (!getStateOpen()) goBack();
     };
-    // Keyboard shortcuts: Ctrl/Cmd+K or "/" search, Alt+1…9 sections, Alt+← back, Ctrl+B sidebar.
+    // Keyboard shortcuts: Ctrl/Cmd+K or "/" search, Alt+1…9 and 0 sections, Alt+← back, Ctrl+B sidebar.
     const onKey = (e: KeyboardEvent) => {
       if (getStateOpen()) return;
       const t = e.target as HTMLElement;
@@ -313,8 +320,8 @@ export function App() {
         e.preventDefault();
         if (searchRef.current) searchRef.current.focus();
         else navigate({ name: 'search' });
-      } else if (e.altKey && /^[1-9]$/.test(e.key)) {
-        const item = NAV[Number(e.key) - 1];
+      } else if (e.altKey && /^[0-9]$/.test(e.key)) {
+        const item = NAV[(Number(e.key) + 9) % 10];
         if (item) {
           e.preventDefault();
           navigate(item.route);
@@ -348,6 +355,18 @@ export function App() {
       break;
     case 'anime':
       page = <AnimePage key={route.id} id={route.id} />;
+      break;
+    case 'news':
+      page = <News />;
+      break;
+    case 'cast':
+      page = <CastPage key={route.id} {...route} />;
+      break;
+    case 'character':
+      page = <CharacterPage key={route.id} id={route.id} />;
+      break;
+    case 'staff':
+      page = <StaffPage key={route.id} id={route.id} />;
       break;
     case 'browse':
       page = <Browse />;
@@ -400,8 +419,10 @@ export function App() {
             <button
               key={label}
               className={cx('nav-item', section === r.name && 'on', !mobile && 'desktop-only')}
+              // Shown above Settings; last in the list, so Alt+1…9 stay what they were.
+              style={r.name === 'settings' ? { order: 1 } : undefined}
               onClick={() => navigate(r)}
-              title={`${label} (Alt+${i + 1})`}
+              title={`${label} (Alt+${(i + 1) % 10})`}
             >
               <Icon size={20} />
               <span className="nav-label">{label}</span>
@@ -498,6 +519,9 @@ export function App() {
                 <button onClick={() => (setMoreOpen(false), navigate({ name: 'updates' }))}>
                   <IBell size={19} /> <span>Updates</span>
                   {newUpdates > 0 && <em>{newUpdates}</em>}
+                </button>
+                <button onClick={() => (setMoreOpen(false), navigate({ name: 'news' }))}>
+                  <INews size={19} /> <span>News</span>
                 </button>
                 <button onClick={() => (setMoreOpen(false), navigate({ name: 'downloads' }))}>
                   <IDownload size={19} /> <span>Downloads</span>

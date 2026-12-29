@@ -1,5 +1,6 @@
 import { aniClientId, getState, setState, type AniUser, type MediaKind, type PendingMutation, type TitleLang } from '../state';
 import { idbClear, idbGet, idbPrune, idbSet } from './idb';
+import { homeTurn } from './homeTurn';
 import { toast } from './toast';
 
 const API = 'https://graphql.anilist.co';
@@ -421,21 +422,23 @@ export async function fetchHome(kind: MediaKind = 'anime'): Promise<HomeLists> {
 async function fetchHomeRaw(kind: MediaKind) {
   const { season, year } = currentSeason();
   const type = kindToType(kind);
+  // Further down the same lists every few hours, so these rows don't always show the same titles.
+  const turn = homeTurn();
   const seasonQ =
     kind === 'anime'
-      ? `season: Page(perPage: 24) { media(type: ANIME, sort: POPULARITY_DESC, season: $season, seasonYear: $year, isAdult: $isAdult) { ${CARD_FIELDS} } }`
-      : `season: Page(perPage: 24) { media(type: MANGA, sort: TRENDING_DESC, status: RELEASING, isAdult: $isAdult) { ${CARD_FIELDS} } }`;
+      ? `season: Page(perPage: 40) { media(type: ANIME, sort: POPULARITY_DESC, season: $season, seasonYear: $year, isAdult: $isAdult) { ${CARD_FIELDS} } }`
+      : `season: Page(perPage: 40) { media(type: MANGA, sort: TRENDING_DESC, status: RELEASING, isAdult: $isAdult) { ${CARD_FIELDS} } }`;
   const extra =
     kind === 'anime'
-      ? `upcoming: Page(perPage: 20) { media(type: ANIME, sort: POPULARITY_DESC, status: NOT_YET_RELEASED, isAdult: $isAdult) { ${CARD_FIELDS} } }
-    movies: Page(perPage: 20) { media(type: ANIME, format: MOVIE, sort: TRENDING_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }`
+      ? `upcoming: Page(perPage: 36) { media(type: ANIME, sort: POPULARITY_DESC, status: NOT_YET_RELEASED, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    movies: Page(page: ${1 + (turn % 3)}, perPage: 30) { media(type: ANIME, format: MOVIE, sort: TRENDING_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }`
       : '';
   const q = `query ($isAdult: Boolean${kind === 'anime' ? ', $season: MediaSeason, $year: Int' : ''}) {
     trending: Page(perPage: 24) { media(type: ${type}, sort: TRENDING_DESC, isAdult: $isAdult) { ${MEDIA_FIELDS} } }
     ${seasonQ}
-    popular: Page(perPage: 24) { media(type: ${type}, sort: POPULARITY_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
-    top: Page(perPage: 24) { media(type: ${type}, sort: SCORE_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
-    gems: Page(perPage: 20) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    popular: Page(page: ${1 + (turn % 4)}, perPage: 30) { media(type: ${type}, sort: POPULARITY_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    top: Page(page: ${1 + ((turn + 1) % 4)}, perPage: 30) { media(type: ${type}, sort: SCORE_DESC, isAdult: $isAdult) { ${CARD_FIELDS} } }
+    gems: Page(page: ${1 + (turn % 4)}, perPage: 30) { media(type: ${type}, sort: SCORE_DESC, averageScore_greater: 78, popularity_lesser: 60000, popularity_greater: 4000, isAdult: $isAdult) { ${CARD_FIELDS} } }
     ${extra}
   }`;
   const vars: Record<string, unknown> = { isAdult: adultFilter('safe') };
