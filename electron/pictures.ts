@@ -127,6 +127,8 @@ class Flight {
         let part = got.value;
         if (skip) {
           const cut = Math.min(skip, part.length);
+          // Some sites send another version of the picture the second time: the two don't fit together.
+          if (!this.same(this.size - skip, part.subarray(0, cut))) throw new Error('Another picture came the second time');
           skip -= cut;
           part = part.subarray(cut);
           if (!part.length) continue;
@@ -152,7 +154,7 @@ class Flight {
             const again = headOf(ans.r);
             if (again.status !== 200 || again.length !== head.length) return ans.stop(), stop('failed', head);
           }
-        })().catch(() => stop('failed', head));
+        })().catch(() => (this.ctl.abort(), stop('failed', head)));
         return head;
       },
       (e) => {
@@ -161,6 +163,23 @@ class Flight {
       },
     );
     this.head.catch(() => {});
+  }
+
+  /** Is this what arrived before, from byte `at` on? */
+  private same(at: number, b: Uint8Array): boolean {
+    let done = 0;
+    for (const c of this.chunks) {
+      if (at >= c.length) {
+        at -= c.length;
+        continue;
+      }
+      const n = Math.min(c.length - at, b.length - done);
+      if (Buffer.compare(c.subarray(at, at + n), b.subarray(done, done + n))) return false;
+      done += n;
+      at = 0;
+      if (done >= b.length) break;
+    }
+    return true;
   }
 
   body(signal?: AbortSignal): ReadableStream<Uint8Array> {
@@ -238,7 +257,8 @@ function shelf(dir: string, limit: () => number) {
     const e = kept.get(n);
     if (!e) return null;
     const body = await fsp.readFile(path.join(dir, n)).catch(() => null);
-    if (!body?.length) return void drop(n), null;
+    // Up to 1.0.23 an extension's page that broke off could get the error message written into it (and was kept, all green).
+    if (!body?.length || body.includes('HTTP/1.1 502 Error')) return void drop(n), null;
     // Last used: the ones not seen for longest go first. Written to disk once a day at most.
     kept.delete(n);
     kept.set(n, e);

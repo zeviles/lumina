@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { kitsuHome } from '../lib/kitsu';
 import { fetchHome, fetchLibrary, peekHome, visible, type LibraryEntry, type Media } from '../lib/anilist';
 import { AnimeCard } from '../components/AnimeCard';
 import { ContinueCard } from '../components/ContinueCard';
@@ -94,6 +95,8 @@ export function Home() {
       (d) => alive && setData(d),
       (e) => alive && !stale && setError(e.message),
     );
+    // Nothing from last time and AniList at its limit: the other catalogue fills Home until AniList answers.
+    const fill = window.setTimeout(() => !stale && void kitsuHome(kind).then((d) => alive && d && setData((cur) => cur ?? d), () => {}), 2500);
     if (auth) fetchLibrary(kind, 'CURRENT').then((c) => alive && setCurrent(c), () => alive && setCurrent([]));
     else setCurrent([]);
     // Warm up the other tab so switching to it is instant.
@@ -104,6 +107,7 @@ export function Home() {
     }, 2500);
     return () => {
       alive = false;
+      clearTimeout(fill);
       clearTimeout(warm);
     };
   }, [auth, showAdult, kind]);
@@ -167,7 +171,7 @@ export function Home() {
     </Row>
   );
   // Continue watching doesn't wait for AniList: it shows while the rest loads, and when AniList can't be reached.
-  if (error) return <div className="page home">{switcher}{contRow}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
+  if (error && !data) return <div className="page home">{switcher}{contRow}<ErrorBox error={`Couldn't reach AniList: ${error}`} onRetry={load} /></div>;
   if (!data) return <div className="page home">{switcher}{contRow}<SkeletonHome /></div>;
 
   const heroes = data.trending.media.filter(visible).slice(0, 8);

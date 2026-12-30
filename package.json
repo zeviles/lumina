@@ -1,7 +1,7 @@
 {
   "name": "lumina",
   "productName": "Lumina",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "description": "Anime player with AniList sync and extension repositories",
   "main": "dist-electron/main.js",
   "author": "Lumina",
@@ -88,7 +88,9 @@
     "peerjs": "^1.5.5",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "sucrase": "^3.35.1"
+    "sucrase": "^3.35.1",
+    "tesseract.js": "7.0.0",
+    "tesseract.js-core": "7.0.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^9.1.0",

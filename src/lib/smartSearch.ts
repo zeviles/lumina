@@ -6,7 +6,8 @@
 //   2. AniList with the query cleaned up (nicknames expanded, "manga", "season 4", "dub"… dropped),
 //   3. Kitsu, whose search is typo-tolerant, mapped back to AniList (and MyAnimeList) ids.
 // Every lookup is optional: if Kitsu is slow or down, AniList's results still come back.
-import { adultFilter, browse, seenMedia, clearAniSearches, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
+import { adultFilter, aniBusy, browse, seenMedia, clearAniSearches, browseWithAlt, mediaByIds, type BrowseOptions, type Media } from './anilist';
+import { kitsuBrowse, kitsuByIds } from './kitsu';
 import { refreshTitleIndex, titleIndex } from './titleIndex';
 import { storyOf } from './seasons';
 import { clearCatalogCache, jikanSearch, mangadexSearch, NO_HITS, shikimoriSearch, type CatalogTitle } from './catalogs';
@@ -91,17 +92,41 @@ export function cleanQuery(q: string): string {
 function edits(a: string, b: string, max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  let before = prev;
+  let least = 0;
   for (let i = 1; i <= a.length; i++) {
     const cur = [i];
     let best = i;
     for (let j = 1; j <= b.length; j++) {
       cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      // Two letters swapped ("nmae") is one slip, not two.
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) cur[j] = Math.min(cur[j], before[j - 2] + 1);
       best = Math.min(best, cur[j]);
     }
-    if (best > max) return max + 1;
+    if (best > max && least > max) return max + 1;
+    least = best;
+    before = prev;
     prev = cur;
   }
   return prev[b.length];
+}
+
+let builtIn: Promise<[string, number][]> | null = null;
+/** Anime whose name (any of them, in any language) is the query with a letter or two wrong, from the list in the app. */
+async function misspelled(q: string): Promise<number[]> {
+  const plain = norm(q).replace(/ /g, '');
+  if (plain.length < 6) return [];
+  builtIn ??= fetch(new URL('names/anime.txt', document.baseURI))
+    .then((r) => r.text())
+    .then((t) => t.split('\n').flatMap((l) => l.split('|').slice(1).map((n): [string, number] => [norm(n).replace(/ /g, ''), Number(l.split('|', 1)[0])])));
+  builtIn.catch(() => (builtIn = null));
+  const max = plain.length >= 16 ? 3 : plain.length >= 9 ? 2 : 1;
+  const found = new Map<number, number>();
+  for (const [n, id] of await builtIn) {
+    const d = Math.abs(n.length - plain.length) > max ? 9 : edits(plain, n, max);
+    if (d <= max && d < (found.get(id) ?? 9)) found.set(id, d);
+  }
+  return [...found].sort((x, y) => x[1] - y[1]).slice(0, 10).map(([id]) => id);
 }
 
 const allowed = (w: string) => (w.length >= 8 ? 2 : w.length >= 4 ? 1 : 0);
@@ -153,7 +178,7 @@ function namesSeason(m: Media, n: number): boolean {
   return [m.title.english, m.title.romaji, ...(m.synonyms ?? [])].some((t) => t && re.test(norm(t)));
 }
 
-function matchScore(q: string, m: Media): number {
+export function matchScore(q: string, m: Media): number {
   const all = norm(q).split(' ').filter(Boolean);
   const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
   if (!qWords.length) return 0;
@@ -278,14 +303,44 @@ export function knownMatches(o: BrowseOptions): Media[] {
 /** The query names a season, part, film or number itself, so a sequel may well be what's meant. */
 const ASKS_SEQUEL = /\b(season|part|cour|movie|film|ova|final|s\d+|\d+(st|nd|rd|th)?|ii|iii|iv)\b/;
 
+/** How long AniList gets before the other catalogue is asked as well. */
+const PATIENCE_MS = 1500;
+/**
+ * AniList's answer; while it is at its limit, slow or down, Kitsu's instead, so nothing ever waits for it. What AniList
+ * says later still goes to `late` (and is kept, so the next look has it).
+ */
+async function orKitsu<T>(ask: () => Promise<T>, o: BrowseOptions, as: (p: Page) => T, late?: (r: T) => void, right: (m: Media) => boolean = () => true): Promise<T> {
+  let done = false;
+  let used = false;
+  const ani = ask();
+  ani.then((r) => ((done = true), used && late?.(r)), () => (done = true));
+  // It may also reach its limit on this very question.
+  for (const until = Date.now() + PATIENCE_MS; !done && !aniBusy() && Date.now() < until; ) await new Promise((r) => setTimeout(r, 50));
+  if (!done || (await ani.then(() => false, () => true))) {
+    const other = withTimeout(kitsuBrowse(o, adultFilter(o.adult)), 7000, null);
+    const first = await Promise.race([other, ani.then(() => null, () => other)]);
+    const media = (first ?? null)?.media.filter((m) => fitsFilters(o, m) && right(m)) ?? [];
+    if (media.length) {
+      used = true;
+      return as({ media, pageInfo: first!.pageInfo });
+    }
+    // Nothing there either: a search ends soon, with what the other catalogues have, not after AniList's break.
+    if (o.search) {
+      const nothing = as({ media: [], pageInfo: { hasNextPage: false } });
+      return Promise.race([ani, new Promise<T>((r) => setTimeout(() => ((used = true), r(nothing)), aniBusy() ? 0 : 3000))]);
+    }
+  }
+  return ani;
+}
+
 /**
  * The search. AniList's answer is handed to `onPartial` as soon as it is there (about half a second); the other
  * catalogues then add what it missed, and the promise resolves with the complete list.
  */
 export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => void): Promise<Page> {
   const q = (o.search ?? '').trim();
-  if (!q) return browse(o, onPartial); // a saved page at once, then the fresh one
-  if ((o.page ?? 1) > 1) return browse(o);
+  if (!q) return orKitsu<Page>(() => browse(o, onPartial), o, (p) => p, onPartial); // a saved page at once, then the fresh one
+  if ((o.page ?? 1) > 1) return orKitsu<Page>(() => browse(o), o, (p) => p);
   const kind = o.kind === 'manga' ? 'manga' : 'anime';
   const cleaned = cleanQuery(q);
   const season = seasonOf(q);
@@ -321,7 +376,16 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   const local = localMatches(cleaned || q, kind, o.adult);
   if (cleaned) for (const l of localMatches(q, kind, o.adult)) if (!local.some((x) => x.id === l.id)) local.push(l);
   const localScore = new Map(local.map((l) => [l.id, l.score]));
-  const main = browseWithAlt(o, cleaned, local.map((l) => l.id)).catch((e) => e as Error);
+  let empty = false;
+  const main = orKitsu(
+    () => browseWithAlt(o, cleaned, local.map((l) => l.id)),
+    { ...o, search: kq },
+    (p): Awaited<ReturnType<typeof browseWithAlt>> => ({ main: p, alt: [], known: [] }),
+    // Found nothing meanwhile: AniList's own answer still comes in when it's there.
+    (r) => empty && r.main.media.length + r.alt.length + r.known.length && onPartial?.(finish(r, none, NO_HITS, NO_HITS, NO_HITS, [], [])),
+    // Its search is a loose one (any of the words will do).
+    (m) => Math.max(matchScore(q, m), matchScore(kq, m)) >= 0.6,
+  ).catch((e) => e as Error);
   const none = { al: [] as number[], mal: [] as number[] };
   // After the search, not before it (no-op unless the index is old).
   void main.then(() => refreshTitleIndex());
@@ -353,24 +417,31 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   const got = first instanceof Error ? [] : [...first.main.media, ...first.alt, ...first.known];
   const have = new Set(got.map((m) => m.id));
   const haveMal = new Set(got.map((m) => m.idMal).filter(Boolean));
-  const needAl = [...new Set([...kitsu.al, ...mdx.al.slice(0, 8), ...local.map((l) => l.id)])].filter((id) => !have.has(id));
+  // Nothing that fits yet (words in another order, one of them wrong).
+  const fits = (l: Media[], least = 0.8) => l.some((m) => Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) >= least);
+  const typo = kind === 'anime' && !fits(got, 0.9) ? await withTimeout(misspelled(cleaned || q), 2500, [] as number[]) : [];
+  const needAl = [...new Set([...typo, ...kitsu.al, ...mdx.al.slice(0, 8), ...local.map((l) => l.id)])].filter((id) => !have.has(id));
   const needMal = [...new Set([...kitsu.mal, ...mal.mal.slice(0, 10), ...mdx.mal.slice(0, 8), ...shiki.mal.slice(0, 8)])].filter((id) => !haveMal.has(id));
   const fromKitsu =
-    !(first instanceof Error) && (needAl.length || needMal.length) ? await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), got.length ? 4000 : 15_000, [] as Media[]) : [];
+    first instanceof Error || !(needAl.length || needMal.length)
+      ? []
+      : aniBusy()
+        ? (await withTimeout(kitsuByIds(kind, needAl, needMal), 4000, [] as Media[])).filter(passes)
+        : await withTimeout(mediaByIds({ ...o, ids: needAl, malIds: needMal }), got.length ? 4000 : 15_000, [] as Media[]);
   if (first instanceof Error) {
     // AniList can't be reached: what the other catalogues found still opens on your sources.
     const others = finish({ main: { media: [], pageInfo: { hasNextPage: false } }, alt: [], known: [] }, kitsu, mal, mdx, shiki, [], []);
     if (!others.extras?.length) throw first;
     return others;
   }
-  // Nothing that fits yet (words in another order, one of them wrong): look for its telling words one by one.
-  const fits = (l: Media[]) => l.some((m) => Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) >= 0.8);
-  if (!fits([...got, ...fromKitsu])) {
+  // Still nothing: look for its telling words one by one.
+  if (!aniBusy() && !fits([...got, ...fromKitsu])) {
     const pages = await Promise.all(searchPieces(q).map((search) => withTimeout(browse({ ...plain, search }).then((r) => r.media), 5000, [] as Media[])));
     for (const m of pages.flat()) if (Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) >= 0.6 && !wide.includes(m)) wide.push(m);
   }
   const result = finish(first, kitsu, mal, mdx, shiki, [...wide], fromKitsu);
-  return season && kind === 'anime' ? await withTimeout(pickSeason(result, season), 6000, result) : result;
+  empty = !result.media.length;
+  return season && kind === 'anime' && !aniBusy() ? await withTimeout(pickSeason(result, season), 6000, result) : result;
 
   /** "dr stone season 4": the series itself says which entries are season 4, whatever they're called. */
   async function pickSeason(page: Page, n: number): Promise<Page> {
@@ -463,11 +534,14 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
     const bestMatch = Math.max(...good.map((x) => x.match), 0);
     const lead = scored.find((x) => x.s === best);
     // Only when it is far better known and fits the words about as well: a new show with its own name stays first.
-    if (top && lead && top !== lead && lead.match < 1 && top.match >= bestMatch - 0.2 && (top.m.popularity ?? 0) > 5 * (lead.m.popularity ?? 0)) top.s = best + 0.1;
+    const unreleased = lead?.m.status === 'NOT_YET_RELEASED';
+    // (Unless that is exactly what was typed.)
+    const typed = !!lead && [lead.m.title.english, lead.m.title.romaji].some((t) => t && norm(t) === norm(q));
+    if (top && lead && top !== lead && !(typed && unreleased) && (lead.match < 1 || unreleased) && top.match >= bestMatch - 0.2 && (top.m.popularity ?? 0) > (unreleased ? 1.5 : 5) * (lead.m.popularity ?? 0)) top.s = best + 0.1;
   }
   // What AniList's own search answers stays in the list (further down): it also knows names we aren't told.
   const fromAni = new Set(rawList.map((m) => m.id));
-  const ranked = scored
+  let ranked = scored
     .filter((x) => x.match >= 0.5 || trusted.has(x.m.id) || fromAni.has(x.m.id))
     .filter((x) => passes(x.m))
     .sort((a, b) => b.s - a.s)
@@ -480,6 +554,7 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   const qWords = all.some((w) => !STOP.has(w)) ? all.filter((w) => !STOP.has(w)) : all;
   const seenTitle = new Set(ranked.flatMap((m) => [m.title.english, m.title.romaji].filter(Boolean).map((t) => norm(t!))));
   const extras: CatalogTitle[] = [];
+  let exact = false;
   for (const t of [...mal.titles, ...mdx.titles, ...shiki.titles]) {
     if ((t.mal && knownMal.has(t.mal)) || (t.al && knownAl.has(t.al))) continue;
     if (!extraPasses(t)) continue;
@@ -487,11 +562,14 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
     if (seenTitle.has(n)) continue;
     const score = Math.max(...[t.title, ...t.alt].map((x) => titleScore(qWords, x)));
     if (score < 0.55) continue;
+    if (score >= 0.9) exact = true;
     seenTitle.add(n);
     // The same title from two catalogues (MyAnimeList and Shikimori share ids) is shown once.
     if (t.mal) knownMal.add(t.mal);
     extras.push(t);
   }
+  // AniList doesn't have it (it guessed), another catalogue has exactly this title: no list of guesses above it.
+  if (exact && !scored.some((x) => x.match >= 0.8)) ranked = [];
   return { media: ranked, extras: extras.slice(0, 16), pageInfo: { hasNextPage: first.main.pageInfo.hasNextPage } };
   }
 }

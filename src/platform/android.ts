@@ -1,6 +1,6 @@
 // Android implementation of window.lumina, backed by Capacitor and the LuminaNative plugin
 // (android/app/src/main/java/app/lumina/player/). Mirrors what electron/preload.ts + main.ts provide.
-import { CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { Capacitor, CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
 import { foreignInstall, ownOrForeign, loneScript, readMark } from '../lib/foreign';
@@ -22,7 +22,7 @@ interface NativePlugin {
   saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
   setWatchList(o: { list: string; enabled: boolean; ask: boolean }): Promise<void>;
   takeOpen(): Promise<{ open: string }>;
-  takeShare(): Promise<{ text?: string; image?: string; error?: boolean }>;
+  takeShare(): Promise<{ text?: string; image?: string; video?: string; error?: boolean }>;
   setSyncJob(o: { job: string }): Promise<void>;
   takeSynced(): Promise<{ list: string }>;
   syncPower(o: { ask: boolean }): Promise<{ free: boolean }>;
@@ -531,6 +531,12 @@ export async function installAndroidBridge() {
       if (r.status >= 400 || !ok(r.url || url) || /\/accounts\/login/.test(r.url ?? '')) throw new Error("The video's page can't be read.");
       return String(r.data).slice(0, 4_000_000);
     },
+    videoGet: async (url, o) => {
+      if (!/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
+      const r = await CapacitorHttp.request({ url, method: o?.json ? 'POST' : 'GET', data: o?.json ? JSON.parse(o.json) : undefined, headers: { 'Accept-Language': 'en', 'User-Agent': 'Lumina', ...(o?.json ? { 'Content-Type': 'application/json' } : {}) }, responseType: o?.bytes ? 'arraybuffer' : 'text', disableRedirects: true, connectTimeout: 15_000, readTimeout: 20_000 });
+      if (r.status >= 400) throw new Error(`The video site answered ${r.status}.`);
+      return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+    },
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
@@ -561,7 +567,10 @@ export async function installAndroidBridge() {
     syncPower: async (ask) => (await Native.syncPower({ ask })).free,
     syncTake: async () => JSON.parse((await Native.takeSynced()).list || '[]'),
     takeOpen: async () => (await Native.takeOpen()).open,
-    takeShare: () => Native.takeShare(),
+    takeShare: async () => {
+      const s = await Native.takeShare();
+      return { ...s, video: s.video && Capacitor.convertFileSrc(s.video) };
+    },
     onShare: (cb) => {
       const h = Native.addListener('shared', cb);
       return () => void h.then((x) => x.remove());

@@ -82,7 +82,7 @@ declare global {
       /** Android: a page a tapped notification asked to open ('updates'), once. */
       takeOpen?(): Promise<string>;
       /** Android: what another app shared to Lumina, once. */
-      takeShare?(): Promise<{ text?: string; image?: string; error?: boolean }>;
+      takeShare?(): Promise<{ text?: string; image?: string; video?: string; error?: boolean }>;
       /** Android: something was shared while Lumina is open. Returns how to stop listening. */
       onShare?(cb: () => void): () => void;
       /** Android: send a stream to another app (a cast app or another player), with its headers. */
@@ -129,6 +129,8 @@ declare global {
       news?(from: 'crunchyroll' | 'mal'): Promise<string>;
       /** The page of a TikTok, YouTube or Instagram video. */
       videoPage(url: string): Promise<string>;
+      /** Its comments, transcript (text) or pictures (base64). */
+      videoGet(url: string, o?: { json?: string; bytes?: boolean }): Promise<string>;
       update: {
         /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
         target: string;

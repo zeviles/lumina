@@ -48,6 +48,7 @@ public class MainActivity extends BridgeActivity {
     /** Text and link, or a picture, another app shared, until the app takes it. */
     static volatile String sharedText = null;
     static volatile Uri sharedImage = null;
+    static volatile Uri sharedVideo = null;
 
     interface VolumeKeys {
         void press(boolean down);
@@ -82,7 +83,9 @@ public class MainActivity extends BridgeActivity {
             String said = (subject == null ? "" : subject + "\n") + (text == null ? "" : text);
             sharedText = said.trim().isEmpty() ? null : said.substring(0, Math.min(said.length(), 5000));
             // Only what the other app hands over itself, never a path into Lumina's own files.
-            sharedImage = type.startsWith("image/") && stream instanceof Uri && "content".equals(((Uri) stream).getScheme()) && !String.valueOf(((Uri) stream).getAuthority()).startsWith("app.lumina") ? (Uri) stream : null;
+            Uri file = stream instanceof Uri && "content".equals(((Uri) stream).getScheme()) && !String.valueOf(((Uri) stream).getAuthority()).startsWith("app.lumina") ? (Uri) stream : null;
+            sharedImage = type.startsWith("image/") ? file : null;
+            sharedVideo = type.startsWith("video/") ? file : null;
         }
         // The screen can be made anew with the same intent: it must not share again.
         i.setAction(Intent.ACTION_MAIN);
@@ -92,7 +95,7 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         takeOpen(intent);
-        if (sharedText != null || sharedImage != null) LuminaNativePlugin.shared();
+        if (sharedText != null || sharedImage != null || sharedVideo != null) LuminaNativePlugin.shared();
     }
 
     @Override

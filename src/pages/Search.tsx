@@ -2,7 +2,7 @@ import { fitsLang } from '../lib/lang';
 import { SourceImg } from '../components/Cover';
 import { useEffect, useRef, useState } from 'react';
 import { RowScroller } from '../components/Row';
-import { ADULT_GENRES, aniBreak, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, THEMES, titleOf, visible, type BrowseOptions, type Media } from '../lib/anilist';
+import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, THEMES, titleOf, visible, type BrowseOptions, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { Cover } from '../components/Cover';
 import { knownMatches, rankByTitle, searchSourceLoose, smartBrowse } from '../lib/smartSearch';
@@ -280,12 +280,6 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
     ...(manga && country ? [{ key: 'c', label: `${ORIGINS.find(([k]) => k === country)?.[1] ?? country} only`, off: () => setCountry('') }] : []),
     ...(showAdult && adult === 'only' ? [{ key: 'a', label: '18+ only', off: () => setAdult('safe') }] : []),
   ];
-  const [wait, setWait] = useState(0);
-  useEffect(() => {
-    if (!loading) return setWait(0);
-    const t = setInterval(() => setWait(aniBreak()), 1000);
-    return () => clearInterval(t);
-  }, [loading]);
   const filtersOn = chips.length > 0;
   const shown = (error && shownFor !== asked ? [] : results).filter((m) => visible(m) && (!manga || !country || !m.countryOfOrigin || m.countryOfOrigin === country));
   const sortLabel = SORTS.find(([k]) => k === sort)?.[1] ?? 'Popular';
@@ -509,7 +503,6 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       <div className="results-head">
         <h2>{heading}</h2>
         {(updating || (loading && loaded.key !== asked)) && results.length > 0 && <Spinner size={18} />}
-        {wait > 0 && <span className="muted small">AniList needs a short break: {wait} s</span>}
       </div>
 
       {error && <ErrorBox error={error} onRetry={() => run(1)} />}
@@ -527,7 +520,7 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
         </div>
       )}
       {(loading || updating) && !shown.length && <SkeletonCards count={18} />}
-      {!loading && !updating && !hasNext && !shown.length && !error && (
+      {!loading && !updating && !hasNext && !shown.length && !extras.length && !error && (
         <div className="center-pad muted">
           {filtersOn ? 'No results with these filters.' : 'No results.'}{' '}
           {filtersOn && (

@@ -117,6 +117,8 @@ let resetAt = 0;
 let pausedUntil = 0;
 /** AniList asked for a break (30 questions a minute per person): how many seconds are left of it. */
 export const aniBreak = () => Math.max(0, Math.ceil((pausedUntil - Date.now()) / 1000));
+/** No answer from AniList to be expected right away. */
+export const aniBusy = () => aniBreak() > 0 || (remaining <= 2 && resetAt > Date.now());
 let active = 0;
 const waiting: (() => void)[] = [];
 const inflight = new Map<string, Promise<unknown>>();
@@ -310,12 +312,24 @@ function remember(data: unknown, depth = 0) {
   const o = data as Record<string, unknown>;
   if (typeof o.id === 'number' && o.title && o.coverImage && 'format' in o && 'genres' in o) {
     const cur = previews.get(o.id);
+    guests.delete(o.id);
     previews.delete(o.id);
     previews.set(o.id, cur ? { ...cur, ...(o as unknown as Media) } : (o as unknown as Media));
     if (previews.size > 3000) previews.delete(previews.keys().next().value!);
   }
   for (const v of Object.values(o)) if (v && typeof v === 'object') remember(v, depth + 1);
 }
+/** Titles another catalogue found: what AniList told about them before is better, your list status with it. */
+export const fromElsewhere = (list: Media[]): Media[] =>
+  list.map((m) => {
+    const known = previews.get(m.id);
+    if (known) return known;
+    guests.add(m.id);
+    previews.set(m.id, m);
+    return m;
+  });
+/** Known only from another catalogue so far: whether it's on your list isn't. */
+const guests = new Set<number>();
 /** What's already known about a title (from any list it appeared in), or null. */
 export const peekMedia = (id: number): Media | null => previews.get(id) ?? null;
 
@@ -751,15 +765,29 @@ async function sendEntry(mediaId: number, patch: EntryPatch) {
 /** Saves a list entry. When AniList can't be reached, the change is queued and sent later. */
 export async function saveEntry(mediaId: number, patch: EntryPatch, current: ListEntry | null = null, auto = false): Promise<ListEntry> {
   const full = withDates(patch, current);
+  const later = () => {
+    const add = !current && guests.has(mediaId) && patch.status === 'PLANNING';
+    const item: PendingMutation = { mediaId, patch: { ...full }, at: Date.now(), ...(auto ? { auto } : {}), ...(add ? { add } : {}) };
+    queueChange(item);
+    return applyPending(current, [item]);
+  };
+  // AniList takes a break: saved here at once and sent by itself afterwards, instead of keeping you waiting.
+  if (getState().auth && aniBreak() > 1) {
+    sendSoon();
+    return later();
+  }
   try {
     if (auto && !getState().auth) throw new AuthError('Logged out of AniList');
     return await sendEntry(mediaId, full);
   } catch (e) {
     if (!isTemporary(e)) throw e;
-    const item: PendingMutation = { mediaId, patch: { ...full }, at: Date.now(), ...(auto ? { auto } : {}) };
-    queueChange(item);
-    return applyPending(current, [item]);
+    return later();
   }
+}
+let soon: ReturnType<typeof setTimeout> | undefined;
+function sendSoon() {
+  clearTimeout(soon);
+  soon = setTimeout(() => (aniBreak() ? sendSoon() : void flushPendingSync(true)), (aniBreak() + 2) * 1000);
 }
 /** AniList can't take it right now (offline, busy, down, logged out), but will later. */
 const isTemporary = (e: unknown) => e instanceof NetworkError || e instanceof AuthError || /AniList is (busy|having trouble)/.test(String((e as Error)?.message));
@@ -809,7 +837,7 @@ let flushing = false;
  * Sends queued changes in the order they were made. If AniList has a newer change for the same
  * entry (its updatedAt is after the queued change), the remote one wins and the queued change is dropped.
  */
-export async function flushPendingSync(): Promise<number> {
+export async function flushPendingSync(quiet = false): Promise<number> {
   const s = getState();
   if (flushing || !s.auth || !s.pendingSync.length) return 0;
   flushing = true;
@@ -838,9 +866,10 @@ export async function flushPendingSync(): Promise<number> {
             window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId: item.mediaId, entry: saved } }));
             sent++;
           }
-        } else if (!remoteNewer) {
+        } else if (!remoteNewer && !(item.add && r)) {
           // Set by hand: exactly what you chose, unless AniList has something newer.
-          await sendEntry(item.mediaId, patch);
+          const saved = await sendEntry(item.mediaId, patch);
+          window.dispatchEvent(new CustomEvent('lumina:entry', { detail: { mediaId: item.mediaId, entry: saved } }));
           sent++;
         }
       } catch (e) {
@@ -855,7 +884,7 @@ export async function flushPendingSync(): Promise<number> {
   } finally {
     flushing = false;
   }
-  if (sent) toast(`Synced ${sent} offline change${sent > 1 ? 's' : ''} to AniList`, 'success');
+  if (sent && !quiet) toast(`Synced ${sent} offline change${sent > 1 ? 's' : ''} to AniList`, 'success');
   return sent;
 }
 

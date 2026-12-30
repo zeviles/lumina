@@ -834,6 +834,8 @@ public class LuminaNativePlugin extends Plugin {
         android.net.Uri image = MainActivity.sharedImage;
         MainActivity.sharedText = null;
         MainActivity.sharedImage = null;
+        android.net.Uri video = MainActivity.sharedVideo;
+        MainActivity.sharedVideo = null;
         if (text != null) r.put("text", text);
         if (image != null) {
             try {
@@ -842,7 +844,36 @@ public class LuminaNativePlugin extends Plugin {
                 r.put("error", true);
             }
         }
+        if (video != null) {
+            try {
+                r.put("video", copyVideo(video));
+            } catch (Exception e) {
+                r.put("error", true);
+            }
+        }
         call.resolve(r);
+    }
+
+    /** The page can't read another app's file: a copy it can, replaced by the next one. */
+    private String copyVideo(android.net.Uri uri) throws java.io.IOException {
+        File dir = new File(getContext().getCacheDir(), "shared");
+        dir.mkdirs();
+        File[] old = dir.listFiles();
+        if (old != null) for (File f : old) f.delete();
+        File to = new File(dir, "video-" + System.currentTimeMillis() + ".mp4");
+        long left = 400L * 1024 * 1024;
+        try (java.io.InputStream in = getContext().getContentResolver().openInputStream(uri); java.io.OutputStream out = new java.io.FileOutputStream(to)) {
+            if (in == null) throw new java.io.IOException("No file");
+            byte[] b = new byte[256 * 1024];
+            for (int n; (n = in.read(b)) > 0; ) {
+                if ((left -= n) < 0) throw new java.io.IOException("Too big");
+                out.write(b, 0, n);
+            }
+        } catch (java.io.IOException | RuntimeException e) {
+            to.delete();
+            throw e;
+        }
+        return to.getAbsolutePath();
     }
 
     private String smallJpeg(android.net.Uri uri) throws java.io.IOException {

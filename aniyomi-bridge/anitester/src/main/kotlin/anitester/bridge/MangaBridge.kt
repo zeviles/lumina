@@ -332,6 +332,7 @@ internal object ImageServer {
         val token = parts.getOrNull(1)?.removePrefix("/img/")?.substringBefore('?')
         val entry = if (parts.firstOrNull() == "GET") token?.let { find(it) } else null
         if (entry == null) return fail(404, "Unknown page")
+        var begun = false
         try {
             val page = entry.page
             runBlocking {
@@ -340,22 +341,27 @@ internal object ImageServer {
                 entry.src.getImage(page)
             }.use { r ->
                 val type = r.header("Content-Type")?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
-                val len = r.body.contentLength()
+                // Without a length nobody could tell a page that broke off from a whole one: read to its end first.
+                val all = if (r.body.contentLength() < 0) r.body.bytes() else null
+                val len = all?.size?.toLong() ?: r.body.contentLength()
+                begun = true
                 head(
                     200,
                     "OK",
                     buildMap {
                         put("Content-Type", type)
                         put("Cache-Control", "private, max-age=86400")
-                        if (len >= 0) put("Content-Length", len.toString())
+                        put("Content-Length", len.toString())
                     },
                 )
-                r.body.byteStream().use { it.copyTo(out, 64 * 1024) }
+                if (all != null) out.write(all) else r.body.byteStream().use { it.copyTo(out, 64 * 1024) }
                 out.flush()
             }
         } catch (t: Throwable) {
             System.err.println("[bridge] image failed: ${t.message}")
-            runCatching { fail(502, t.message ?: t.javaClass.simpleName) }
+            // Part of the picture is out: anything written now would become part of it (a page gone green and shifted).
+            // Closed short of its length, it's asked for again.
+            if (!begun) runCatching { fail(502, t.message ?: t.javaClass.simpleName) }
         }
     }
 }

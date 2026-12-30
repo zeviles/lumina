@@ -368,6 +368,8 @@ export interface PendingMutation {
   at: number;
   /** Made by watching or reading (not by hand): only ever moves AniList forward. */
   auto?: boolean;
+  /** Put on the list without knowing whether it is on it already: then it stays as it is there. */
+  add?: boolean;
 }
 
 export interface UpdateItem {

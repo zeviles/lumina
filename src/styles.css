@@ -2465,3 +2465,35 @@ html.bg-frost:not(.oled) .glass { background:
 .share-old-text .share-caption { -webkit-line-clamp: 2; margin-bottom: 3px; }
 .share-old-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
 .share-line + .btn { margin-top: 10px; }
+
+/* ── Phones: the banner is seen whole, with nothing over it; what is below it stays inside the screen ── */
+@media (max-width: 820px) {
+  .anime-banner { height: auto; aspect-ratio: 5 / 2; max-height: 260px; margin: 0; border-radius: 18px; -webkit-mask-image: none; mask-image: none; }
+  html .anime-head.glass.strong, html.oled .anime-head.glass.strong { background: none; border: 0; box-shadow: none; border-radius: 0; -webkit-backdrop-filter: none; backdrop-filter: none; align-items: start; }
+  .anime-info h1 { text-shadow: none; }
+  /* 1fr is never narrower than its longest title, which pushed every card past the edge. */
+  .ep-grid { grid-template-columns: minmax(0, 1fr); }
+  .tracker-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.ep { min-width: 0; }
+.tracker-grid label { min-width: 0; }
+.tracker-grid select, .tracker-grid input[type='date'] { width: 100%; min-width: 0; }
+@media (max-width: 820px) {
+  /* Without blur behind it (black theme, older phones) the page could be read through the bar. */
+  html .sidebar.glass.strong, html.oled .sidebar.glass.strong { background: linear-gradient(140deg, rgba(255,255,255,0.07), rgba(255,255,255,0.02)), hsl(var(--hue) 30% 6% / 0.97); }
+  /* A phone shows its place while scrolling; a bar with its own room pushes everything to the left. */
+  .content { scrollbar-width: none; padding-inline: 2px; }
+  .content::-webkit-scrollbar { display: none; }
+}
+@media (max-width: 380px) {
+  .tracker-grid .stepper { min-width: 0; }
+  .tracker-grid .stepper input { flex: 1 1 0; width: 0; min-width: 34px; padding-inline: 2px; }
+}
+
+/* A shared video: the characters of what was found */
+.share-cast { margin: 8px 0 4px; }
+.share-cast > div { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.share-cast figure { margin: 0; min-width: 0; text-align: center; }
+.share-cast img, .share-cast i { display: block; width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 10px; background: rgb(255 255 255 / 0.06); }
+.share-cast figcaption { margin-top: 4px; font-size: 11px; line-height: 1.25; overflow-wrap: anywhere; }
+@media (max-width: 480px) { .share-cast > div { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

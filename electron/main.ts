@@ -2963,6 +2963,15 @@ function registerIpc() {
     if (!r.ok || !ok(r.url || url) || /\/accounts\/login/.test(r.url)) throw new Error("The video's page can't be read.");
     return (await r.text()).slice(0, 4_000_000);
   });
+  // What that video shows anyone besides its page (lib/videoClues.ts): comments, its transcript, small pictures. Those addresses only.
+  ipcMain.handle('video:get', async (_e, url: string, o?: { json?: string; bytes?: boolean }) => {
+    if (typeof url !== 'string' || !/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
+    const r = await net.fetch(url, { method: o?.json ? 'POST' : 'GET', body: o?.json, headers: { 'Accept-Language': 'en', 'User-Agent': `Lumina/${app.getVersion()}`, ...(o?.json ? { 'Content-Type': 'application/json' } : {}) }, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(20_000) });
+    if (!r.ok) throw new Error(`The video site answered ${r.status}.`);
+    const b = Buffer.from(await r.arrayBuffer());
+    if (b.length > 12_000_000) throw new Error('Too big.');
+    return b.toString(o?.bytes ? 'base64' : 'utf8');
+  });
   ipcMain.handle('update:fetchJson', async (_e, url: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
     const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });

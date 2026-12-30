@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { formatLabel, isManga, searchMedia, titleOf, visible, type Media } from '../lib/anilist';
-import { closeShares, forgetShare, openShares, saveShared, searchPicture, sharePicture, shareText, unsaveShared, useShare, type ShareView } from '../lib/share';
+import { closeShares, forgetShare, openShares, saveShared, searchPicture, sharePicture, shareText, shareVideoFile, unsaveShared, useShare, type ShareView } from '../lib/share';
 import { toast } from '../lib/toast';
+import { aboutShow, type About } from '../lib/videoCast';
 import { siteOf, videoLink, type FoundTitle } from '../lib/videoTitles';
 import { closePlayer, closeReader, navigate } from '../nav';
 import { useAppState } from '../state';
@@ -28,8 +29,20 @@ function OneVideo({ v }: { v: ShareView }) {
   const [busy, setBusy] = useState(false);
   const pic = useMemo(() => (v.picture instanceof Blob ? URL.createObjectURL(v.picture) : v.picture), [v.picture]);
   useEffect(() => () => void (pic?.startsWith('blob:') && URL.revokeObjectURL(pic)), [pic]);
-  const own = v.picture instanceof Blob;
-  const looked = v.found.some((f) => f.alike);
+  const own = !!v.own;
+  const sure = v.found.filter((f) => f.sure);
+  const maybe = v.found.filter((f) => !f.sure);
+  const open = sure.filter((f) => !v.saved[f.media.id]);
+  const [all, setAll] = useState(false);
+  const saveAll = async () => {
+    setAll(true);
+    try {
+      for (const f of open) await saveShared(v, f.media);
+    } catch (e: any) {
+      toast(e?.message ?? String(e), 'error');
+    }
+    setAll(false);
+  };
   const look = async () => {
     if (!text.trim()) return;
     setBusy(true);
@@ -46,29 +59,38 @@ function OneVideo({ v }: { v: ShareView }) {
       <div className="share-head">
         {pic && <img src={pic} alt="" referrerPolicy="no-referrer" />}
         <div>
-          <p className="share-caption">{v.caption || (v.link ? `${siteOf(v.link)} video` : own ? 'Your picture' : '')}</p>
+          <p className="share-caption">{v.caption || (v.link ? `${siteOf(v.link)} video` : own ? ((v.frames?.length ?? 0) > 1 ? 'Your video' : 'Your picture') : '')}</p>
           {v.link && <button className="btn sm glass" onClick={() => void window.lumina.openExternal(v.link)}><IExternal size={14} /> {siteOf(v.link)}</button>}
         </div>
       </div>
-      {v.state !== 'done' && <p className="share-wait"><Spinner /> {v.state === 'picture' ? 'Comparing the picture with anime scenes…' : 'Looking for the title…'}</p>}
-      {v.found.length > 0 && (
+      {v.state !== 'done' && <p className="share-wait"><Spinner /> {v.step ?? 'Looking for the title…'}</p>}
+      {sure.length > 0 && (
         <>
-          <h4>{v.found.length === 1 ? 'Is it this one?' : 'Which ones do you want?'}</h4>
-          {v.found.map((f) => <Line key={f.media.id} v={v} f={f} />)}
+          <h4>{sure.length > 1 ? (v.list ? `${sure.length} recommended in this video` : 'Named in this video') : v.list ? 'Recommended in this video' : 'This is it'}</h4>
+          {sure.map((f) => <Line key={f.media.id} v={v} f={f} />)}
+          {sure.length === 1 && v.state === 'done' && <Cast m={sure[0].media} />}
+          {sure.length > 1 && open.length > 1 && <button className="btn glass" disabled={all} onClick={() => void saveAll()}>{all ? <Spinner /> : <IPlus size={16} />} Save all {open.length}</button>}
+        </>
+      )}
+      {maybe.length > 0 && (
+        <>
+          <h4>{sure.length ? 'Also mentioned' : 'Not certain, but it could be'}</h4>
+          {maybe.map((f) => <Line key={f.media.id} v={v} f={f} />)}
+          {!sure.length && v.state === 'done' && <Cast m={maybe[0].media} />}
         </>
       )}
       {v.state === 'done' && v.note && <p className="muted">{v.note}</p>}
-      {v.state === 'done' && v.picture && !looked && (
+      {v.state === 'done' && own && !v.looked && !!v.frames?.length && (
         <>
-          <button className="btn glass" onClick={() => void searchPicture(v)}><IFilm size={16} /> Search by picture</button>
-          <p className="muted small">{own ? 'This sends the picture to trace.moe, which finds the anime a scene is from. ' : 'This asks trace.moe which anime the cover is from. '}Pictures without text or borders work best.</p>
+          <button className="btn glass" onClick={() => void searchPicture(v)}><IFilm size={16} /> {v.frames.length > 1 ? 'Compare its scenes with anime' : 'Search by picture'}</button>
+          <p className="muted small">{v.frames.length > 1 ? 'This sends up to 5 pictures from the video to trace.moe, which finds the anime a scene is from.' : 'This sends the picture to trace.moe, which finds the anime a scene is from. Pictures without text or borders work best.'}</p>
         </>
       )}
       <form className="share-search" onSubmit={(e) => (e.preventDefault(), void look())}>
         <input className="input glass" placeholder="Not there? Type the name" value={text} onChange={(e) => setText(e.target.value)} aria-label="Name of the anime or manga" />
         <button className="btn glass" disabled={busy || !text.trim()} aria-label="Search">{busy ? <Spinner /> : <ISearch size={16} />}</button>
       </form>
-      {typed && (typed.length ? typed.map((m) => <Line key={m.id} v={v} f={{ media: m, sure: false }} plain />) : <p className="muted">Nothing found with that name.</p>)}
+      {typed && (typed.length ? typed.map((m) => <Line key={m.id} v={v} f={{ media: m, sure: false, why: [] }} />) : <p className="muted">Nothing found with that name.</p>)}
       <div className="form-actions">
         <button className="btn glass" onClick={openShares}>All videos</button>
         <button className="btn primary" onClick={closeShares}>Done</button>
@@ -77,7 +99,28 @@ function OneVideo({ v }: { v: ShareView }) {
   );
 }
 
-function Line({ v, f, plain }: { v: ShareView; f: FoundTitle; plain?: boolean }) {
+/** Who is in it and who drew it: to see at a glance that it is what the video shows. */
+function Cast({ m }: { m: Media }) {
+  const [a, setA] = useState<About | null>(null);
+  useEffect(() => {
+    let on = true;
+    aboutShow(m).then((x) => on && setA(x), () => {});
+    return () => void (on = false);
+  }, [m]);
+  if (!a || (!a.people.length && !a.studio.length)) return null;
+  return (
+    <div className="share-cast">
+      <p className="muted small">
+        Is this who you saw?{a.studio.length > 0 && ` ${isManga(m) ? 'Drawn by' : 'Animated by'} ${a.studio.join(' and ')}.`}{a.look.length > 0 && ` ${a.look.join(', ')}.`}
+      </p>
+      <div>
+        {a.people.map((c) => <figure key={c.id}>{c.image ? <img src={c.image} alt="" loading="lazy" /> : <i />}<figcaption>{c.name}</figcaption></figure>)}
+      </div>
+    </div>
+  );
+}
+
+function Line({ v, f }: { v: ShareView; f: FoundTitle }) {
   const [busy, setBusy] = useState(false);
   const m = f.media;
   const kind = isManga(m) ? 'manga' : 'anime';
@@ -92,7 +135,6 @@ function Line({ v, f, plain }: { v: ShareView; f: FoundTitle; plain?: boolean })
     }
     setBusy(false);
   };
-  const why = f.alike ? `Looks like it: ${Math.round(f.alike * 100)}%${f.episode ? `, episode ${f.episode}` : ''}` : plain ? '' : f.sure ? 'Named in the video' : 'Maybe';
   return (
     <div className="share-line">
       <button className="share-title" onClick={() => go(m.id)} title="Open its page">
@@ -100,7 +142,7 @@ function Line({ v, f, plain }: { v: ShareView; f: FoundTitle; plain?: boolean })
         <span>
           <b>{titleOf(m)}</b>
           <small>{[kind === 'manga' ? 'Manga' : 'Anime', formatLabel(m.format) !== 'Manga' && formatLabel(m.format), m.seasonYear ?? m.startDate?.year].filter(Boolean).join(' · ')}</small>
-          {why && <small className="muted">{why}</small>}
+          {f.why.length > 0 && <small className="muted">{f.why.join(' · ')}</small>}
         </span>
       </button>
       <button className={how ? 'btn sm glass' : 'btn sm primary'} disabled={busy || how === 'already'} onClick={() => void act()} title={how === 'new' ? 'Take it off your list again' : undefined}>
@@ -119,23 +161,24 @@ function Videos() {
     if (!videoLink(text)) return toast('Paste the link of a YouTube, TikTok or Instagram video.', 'error');
     void shareText(text, undefined, true);
   };
+  const pick = (f: File) => void (f.type.startsWith('video/') ? shareVideoFile(f) : sharePicture(f));
   const paste = (e: React.ClipboardEvent) => {
-    const pic = [...e.clipboardData.files].find((f) => f.type.startsWith('image/'));
-    if (!pic) return;
+    const f = [...e.clipboardData.files].find((x) => /^(image|video)\//.test(x.type));
+    if (!f) return;
     e.preventDefault();
-    sharePicture(pic);
+    pick(f);
   };
   return (
     <Modal title="From your videos" onClose={closeShares}>
       <p className="muted small">
-        {phone ? 'In YouTube, TikTok or Instagram, tap Share on a video and choose Lumina. It finds the anime or manga and saves it to Plan to watch or Plan to read. Screenshots work too.' : 'Paste the link of a YouTube, TikTok or Instagram video, or a screenshot. Lumina finds the anime or manga and saves the ones you pick.'}
+        {phone ? 'In YouTube, TikTok or Instagram, tap Share on a video and choose Lumina. It finds the anime or manga and saves it to Plan to watch or Plan to read. Screenshots, saved videos and screen recordings work too.' : 'Paste the link of a YouTube, TikTok or Instagram video, or choose a screenshot or a saved video. Lumina finds the anime or manga and saves the ones you pick.'}
       </p>
       <form className="share-search" onSubmit={(e) => (e.preventDefault(), add())}>
         <input className="input glass" placeholder="Link of a video" value={text} onChange={(e) => setText(e.target.value)} onPaste={paste} aria-label="Link of a video" />
         <button className="btn primary" disabled={!text.trim()}>Find</button>
       </form>
-      <button className="btn glass" onClick={() => file.current?.click()}><IFilm size={16} /> Find by picture</button>
-      <input ref={file} type="file" accept="image/*" hidden onChange={(e) => (e.target.files?.[0] && sharePicture(e.target.files[0]), (e.target.value = ''))} />
+      <button className="btn glass" onClick={() => file.current?.click()}><IFilm size={16} /> Choose a picture or video</button>
+      <input ref={file} type="file" accept="image/*,video/*" hidden onChange={(e) => (e.target.files?.[0] && pick(e.target.files[0]), (e.target.value = ''))} />
       {list.length > 0 && <h4>Shared before</h4>}
       {list.map((x) => (
         <div key={x.id} className="share-old">

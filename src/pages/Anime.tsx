@@ -1,3 +1,4 @@
+import { kitsuByIds } from '../lib/kitsu';
 import { Coverage } from '../components/Coverage';
 import { FreeHere } from '../components/FreeAnime';
 import { fitsLang, langName } from '../lib/lang';
@@ -85,6 +86,8 @@ export function AnimePage({ id }: { id: number }) {
   usePageKind(media ? (isManga(media) ? 'manga' : 'anime') : null);
 
   const asked = useRef(0);
+  const known = useRef(media);
+  known.current = media;
   const load = useCallback(
     (fresh = false) => {
       setError('');
@@ -116,6 +119,19 @@ export function AnimePage({ id }: { id: number }) {
     setMedia(p ? ({ ...p, relations: { edges: [] }, recommendations: { nodes: [] } } as MediaDetail) : null);
     setEntry(p?.mediaListEntry ?? null);
     load();
+    // AniList at its limit or down: the other catalogue has the description (and the title itself, when nothing is known).
+    let here = true;
+    const t = setTimeout(async () => {
+      if (known.current?.id === id && known.current.description != null) return;
+      const kinds: MediaKind[] = p ? [isManga(p) ? 'manga' : 'anime'] : ['anime', 'manga'];
+      const got = (await Promise.all(kinds.map((k) => kitsuByIds(k, [id], [], true).catch(() => [])))).flat().find((m) => m.id === id);
+      if (!here || !got) return;
+      setMedia((cur) => (cur?.description != null ? cur : ({ ...got, relations: { edges: [] }, recommendations: { nodes: [] }, ...cur, description: got.description, bannerImage: cur?.bannerImage ?? got.bannerImage } as MediaDetail)));
+    }, 2500);
+    return () => {
+      here = false;
+      clearTimeout(t);
+    };
   }, [load, id]);
 
   // AniList failing (offline, a title it won't show this account…) doesn't block the page when the title is already

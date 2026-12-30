@@ -28,6 +28,7 @@ final class Pictures {
     /** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
     private static final long STALL_MS = 4000;
     private static final int RESTARTS = 2;
+    private static final String OTHER = "Another picture came the second time";
     /**
      * How long an answer usually takes right now. On a line where everything takes seconds those limits stretch along:
      * asking for every picture twice there only makes all of them later.
@@ -297,7 +298,7 @@ final class Pictures {
                 for (int go = 0; ; go++) {
                     whole = read(r);
                     // Only the same picture can be carried on with: without a length there's no telling.
-                    if (whole || go >= RESTARTS || status != 200 || length <= 0 || stopped()) break;
+                    if (whole || OTHER.equals(error) || go >= RESTARTS || status != 200 || length <= 0 || stopped()) break;
                     r.close();
                     r = ask(referer);
                     if (r.code() != 200 || r.body().contentLength() != length) break;
@@ -324,6 +325,10 @@ final class Pictures {
                 while ((n = in.read(part)) != -1) {
                     int from = Math.min(skip, n);
                     skip -= from;
+                    synchronized (this) {
+                        // Some sites send another version of the picture the second time: the two don't fit together.
+                        for (int i = 0, at = len - skip - from; i < from; i++) if (buf[at + i] != part[i]) throw new IOException(OTHER);
+                    }
                     n -= from;
                     if (n == 0) continue;
                     synchronized (this) {
@@ -433,6 +438,17 @@ final class Pictures {
         return "";
     }
 
+    /** Up to 1.0.23 an extension's page that broke off could get the error message written into it (and was kept, all green). */
+    static boolean damaged(byte[] b) {
+        byte[] say = "HTTP/1.1 502 Error".getBytes(StandardCharsets.ISO_8859_1);
+        next:
+        for (int i = 0; i <= b.length - say.length; i++) {
+            for (int k = 0; k < say.length; k++) if (b[i + k] != say[k]) continue next;
+            return true;
+        }
+        return false;
+    }
+
     static String sha1(String s) {
         try {
             byte[] d = MessageDigest.getInstance("SHA-1").digest(s.getBytes(StandardCharsets.UTF_8));
@@ -487,7 +503,7 @@ final class Pictures {
             try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
                 byte[] b = new byte[(int) r.length()];
                 r.readFully(b);
-                if (b.length > 0) {
+                if (b.length > 0 && !damaged(b)) {
                     if (System.currentTimeMillis() - f.lastModified() > 86400_000L) f.setLastModified(System.currentTimeMillis());
                     return b;
                 }

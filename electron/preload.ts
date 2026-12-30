@@ -101,6 +101,8 @@ contextBridge.exposeInMainWorld('lumina', {
   news: (from: 'crunchyroll' | 'mal') => invoke('news:get', from),
   /** The page of a TikTok, YouTube or Instagram video. */
   videoPage: (url: string) => invoke('video:page', url),
+  /** Its comments, transcript (text) or pictures (base64). */
+  videoGet: (url: string, o?: { json?: string; bytes?: boolean }) => invoke('video:get', url, o),
   update: {
     ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean; lastLog?: string }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),
