@@ -6,7 +6,8 @@ import { deleteCategory, moveCategory, createCategory, updateCategory } from '..
 import { requirePin, usePinUnlocked, lockNow, pinEnabled } from '../lib/pin';
 import { AnimeCard } from '../components/AnimeCard';
 import { ErrorBox, Modal, Segmented, SkeletonCards, Toggle } from '../components/ui';
-import { IChevronL, IChevronR, ILock, IPlus, IRefresh, ISettings, ITrash } from '../components/icons';
+import { openShares } from '../lib/share';
+import { IChevronL, IChevronR, IFilm, ILock, IPlus, IRefresh, ISettings, ITrash } from '../components/icons';
 import { navigate, useKept } from '../nav';
 import { getState, updateSettings, useAppState, type LocalEntry, type MediaKind } from '../state';
 import { cx } from '../lib/util';
@@ -134,6 +135,7 @@ export function Library() {
         <h1>Library</h1>
         <div className="row-actions">
           <KindSwitch kind={kind} />
+          <button className="icon-btn glass" onClick={openShares} title="From your videos: YouTube, TikTok and Instagram" aria-label="From your videos"><IFilm size={18} /></button>
           <input className="input glass" placeholder="Filter…" value={text} onChange={(e) => setText(e.target.value)} />
           <select className="input glass" value={filter} onChange={(e) => setFilter(e.target.value as Filter)}>
             <option value="all">All</option>

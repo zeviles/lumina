@@ -2446,3 +2446,22 @@ html.bg-frost:not(.oled) .glass { background:
 .missing-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 38vh; overflow-y: auto; margin: 8px 0 12px; }
 .import-wait { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 14px 0; text-align: center; }
 .import-wait progress { width: 100%; accent-color: var(--primary); }
+
+/* ── Videos shared to Lumina ── */
+.share-head { display: flex; gap: 14px; align-items: flex-start; margin-bottom: 12px; }
+.share-head img { width: 96px; max-height: 128px; object-fit: cover; border-radius: 12px; flex: none; }
+.share-head > div { min-width: 0; flex: 1; }
+.share-caption { margin: 0 0 8px; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.share-wait { display: flex; align-items: center; gap: 10px; }
+.share-line { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
+.share-title { flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.share-title img, .share-title i { width: 52px; height: 74px; object-fit: cover; border-radius: 9px; flex: none; background: rgba(255,255,255,0.07); }
+.share-title span { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.share-title b { font-size: 14px; line-height: 1.3; }
+.share-search { display: flex; gap: 8px; margin: 14px 0; }
+.share-search .input { flex: 1; min-width: 0; }
+.share-old { padding: 12px 0; border-top: 1px solid rgba(255,255,255,0.08); }
+.share-old-text { display: block; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.share-old-text .share-caption { -webkit-line-clamp: 2; margin-bottom: 3px; }
+.share-old-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.share-line + .btn { margin-top: 10px; }

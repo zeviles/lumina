@@ -30,6 +30,14 @@
                 <data android:scheme="lumina" android:host="auth" />
             </intent-filter>
 
+            <!-- Share on a TikTok, YouTube or Instagram video, or a screenshot: Lumina finds the title and saves it -->
+            <intent-filter android:label="Save to Lumina">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+
         </activity>
 
         <service

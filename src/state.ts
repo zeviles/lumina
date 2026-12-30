@@ -430,6 +430,15 @@ export interface DownloadRule {
   keep?: true;
 }
 
+export interface VideoShare {
+  id: string;
+  /** Empty for a picture. */
+  link: string;
+  caption: string;
+  at: number;
+  titles: { id: number; kind: MediaKind; title: string; cover?: string }[];
+}
+
 export interface AppState {
   settings: Settings;
   auth: { token: string; user: AniUser } | null;
@@ -459,6 +468,8 @@ export interface AppState {
   /** key = library key ('al:<id>' / 'src:..'), value = category ids */
   entryCategories: Record<string, string[]>;
   localLibrary: Record<string, LocalEntry>;
+  /** Videos shared to Lumina, newest first (lib/share.ts). */
+  videoShares: VideoShare[];
   history: HistoryItem[];
   pendingSync: PendingMutation[];
   /** Last known episode/chapter count per library key + source. */
@@ -504,6 +515,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   categories: [],
   entryCategories: {},
   localLibrary: {},
+  videoShares: [],
   history: [],
   pendingSync: [],
   knownCounts: {},

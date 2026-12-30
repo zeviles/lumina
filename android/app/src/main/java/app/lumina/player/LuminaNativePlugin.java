@@ -819,4 +819,52 @@ public class LuminaNativePlugin extends Plugin {
         r.put("open", open == null ? "" : open);
         call.resolve(r);
     }
+
+    /** Something was shared while Lumina is open: coming back to the front isn't always seen by the page, or comes too early. */
+    static void shared() {
+        LuminaNativePlugin now = current;
+        if (now != null) now.notifyListeners("shared", new JSObject());
+    }
+
+    /** What another app shared, once: text, and a picture made small enough to send. */
+    @PluginMethod
+    public void takeShare(PluginCall call) {
+        JSObject r = new JSObject();
+        String text = MainActivity.sharedText;
+        android.net.Uri image = MainActivity.sharedImage;
+        MainActivity.sharedText = null;
+        MainActivity.sharedImage = null;
+        if (text != null) r.put("text", text);
+        if (image != null) {
+            try {
+                r.put("image", smallJpeg(image));
+            } catch (Exception | OutOfMemoryError e) {
+                r.put("error", true);
+            }
+        }
+        call.resolve(r);
+    }
+
+    private String smallJpeg(android.net.Uri uri) throws java.io.IOException {
+        android.content.ContentResolver from = getContext().getContentResolver();
+        android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        try (java.io.InputStream in = from.openInputStream(uri)) {
+            android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        int longest = Math.max(o.outWidth, o.outHeight);
+        if (longest <= 0) throw new java.io.IOException("Not a picture");
+        o.inJustDecodeBounds = false;
+        o.inSampleSize = 1;
+        while (longest / (o.inSampleSize * 2) >= 900) o.inSampleSize *= 2;
+        android.graphics.Bitmap b;
+        try (java.io.InputStream in = from.openInputStream(uri)) {
+            b = android.graphics.BitmapFactory.decodeStream(in, null, o);
+        }
+        if (b == null) throw new java.io.IOException("Not a picture");
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, out);
+        b.recycle();
+        return "data:image/jpeg;base64," + android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP);
+    }
 }

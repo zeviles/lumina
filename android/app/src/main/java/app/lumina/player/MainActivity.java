@@ -1,6 +1,7 @@
 package app.lumina.player;
 
 import android.content.Intent;
+import android.net.Uri;
 
 import android.os.Bundle;
 import android.view.KeyEvent;
@@ -44,6 +45,9 @@ public class MainActivity extends BridgeActivity {
     static volatile boolean inFront = false;
     /** A page a notification asked to open ("updates"), until the app takes it. */
     static volatile String pendingOpen = null;
+    /** Text and link, or a picture, another app shared, until the app takes it. */
+    static volatile String sharedText = null;
+    static volatile Uri sharedImage = null;
 
     interface VolumeKeys {
         void press(boolean down);
@@ -68,12 +72,27 @@ public class MainActivity extends BridgeActivity {
             pendingOpen = i.getStringExtra("lumina.open");
             i.removeExtra("lumina.open");
         }
+        if (i == null || !Intent.ACTION_SEND.equals(i.getAction())) return;
+        // Reopened from the recent apps list: that share was dealt with before.
+        if ((i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            Object stream = i.getExtras() == null ? null : i.getExtras().get(Intent.EXTRA_STREAM);
+            String type = i.getType() == null ? "" : i.getType();
+            CharSequence text = i.getCharSequenceExtra(Intent.EXTRA_TEXT);
+            String subject = i.getStringExtra(Intent.EXTRA_SUBJECT);
+            String said = (subject == null ? "" : subject + "\n") + (text == null ? "" : text);
+            sharedText = said.trim().isEmpty() ? null : said.substring(0, Math.min(said.length(), 5000));
+            // Only what the other app hands over itself, never a path into Lumina's own files.
+            sharedImage = type.startsWith("image/") && stream instanceof Uri && "content".equals(((Uri) stream).getScheme()) && !String.valueOf(((Uri) stream).getAuthority()).startsWith("app.lumina") ? (Uri) stream : null;
+        }
+        // The screen can be made anew with the same intent: it must not share again.
+        i.setAction(Intent.ACTION_MAIN);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         takeOpen(intent);
+        if (sharedText != null || sharedImage != null) LuminaNativePlugin.shared();
     }
 
     @Override

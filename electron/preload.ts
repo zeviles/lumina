@@ -99,6 +99,8 @@ contextBridge.exposeInMainWorld('lumina', {
   coverApi: (url: string) => invoke('covers:get', url),
   /** A public anime news feed (RSS), by name. */
   news: (from: 'crunchyroll' | 'mal') => invoke('news:get', from),
+  /** The page of a TikTok, YouTube or Instagram video. */
+  videoPage: (url: string) => invoke('video:page', url),
   update: {
     ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean; lastLog?: string }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),

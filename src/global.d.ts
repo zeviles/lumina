@@ -81,6 +81,10 @@ declare global {
       onClosing?(fn: () => Promise<unknown>): () => void;
       /** Android: a page a tapped notification asked to open ('updates'), once. */
       takeOpen?(): Promise<string>;
+      /** Android: what another app shared to Lumina, once. */
+      takeShare?(): Promise<{ text?: string; image?: string; error?: boolean }>;
+      /** Android: something was shared while Lumina is open. Returns how to stop listening. */
+      onShare?(cb: () => void): () => void;
       /** Android: send a stream to another app (a cast app or another player), with its headers. */
       castVideo?(url: string, headers: Record<string, string> | undefined, title: string, hls: boolean): Promise<void>;
       /** Whether a site's check may be shown: while a video or chapter is open (watching), or for a minute after Retry (allow). */
@@ -123,6 +127,8 @@ declare global {
       coverApi?(url: string): Promise<any>;
       /** A public anime news feed (RSS), by name. */
       news?(from: 'crunchyroll' | 'mal'): Promise<string>;
+      /** The page of a TikTok, YouTube or Instagram video. */
+      videoPage(url: string): Promise<string>;
       update: {
         /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
         target: string;

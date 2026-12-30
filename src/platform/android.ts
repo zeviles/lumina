@@ -22,6 +22,7 @@ interface NativePlugin {
   saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
   setWatchList(o: { list: string; enabled: boolean; ask: boolean }): Promise<void>;
   takeOpen(): Promise<{ open: string }>;
+  takeShare(): Promise<{ text?: string; image?: string; error?: boolean }>;
   setSyncJob(o: { job: string }): Promise<void>;
   takeSynced(): Promise<{ list: string }>;
   syncPower(o: { ask: boolean }): Promise<{ free: boolean }>;
@@ -41,6 +42,7 @@ interface NativePlugin {
   dlList(): Promise<{ tasks: string }>;
   dlSpace(): Promise<{ free: number; total: number }>;
   addListener(event: 'dlUpdate', cb: (e: { task: string }) => void): Promise<PluginListenerHandle>;
+  addListener(event: 'shared', cb: () => void): Promise<PluginListenerHandle>;
   addListener(event: 'volumeKey', cb: (e: { dir: 1 | -1 }) => void): Promise<PluginListenerHandle>;
   addListener(event: 'updateProgress', cb: (e: { received: number; total: number }) => void): Promise<PluginListenerHandle>;
   updateDownload(o: { url: string; sha256?: string }): Promise<{ path: string }>;
@@ -522,6 +524,13 @@ export async function installAndroidBridge() {
       if (r.status >= 400) throw new Error(`The news feed answered ${r.status}.`);
       return String(r.data);
     },
+    videoPage: async (url) => {
+      const ok = (u: unknown) => typeof u === 'string' && /^https:\/\/(?:(?:www|m|vm|vt)\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com)\//i.test(u);
+      if (!ok(url)) throw new Error('Bad video link.');
+      const r = await CapacitorHttp.get({ url, headers: { Accept: 'text/html', 'Accept-Language': 'en', 'User-Agent': 'Lumina' }, responseType: 'text', connectTimeout: 15_000, readTimeout: 20_000 });
+      if (r.status >= 400 || !ok(r.url || url) || /\/accounts\/login/.test(r.url ?? '')) throw new Error("The video's page can't be read.");
+      return String(r.data).slice(0, 4_000_000);
+    },
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
     playerMode: (on) => void Native.setPlayerMode({ on }).catch(() => {}),
@@ -552,6 +561,11 @@ export async function installAndroidBridge() {
     syncPower: async (ask) => (await Native.syncPower({ ask })).free,
     syncTake: async () => JSON.parse((await Native.takeSynced()).list || '[]'),
     takeOpen: async () => (await Native.takeOpen()).open,
+    takeShare: () => Native.takeShare(),
+    onShare: (cb) => {
+      const h = Native.addListener('shared', cb);
+      return () => void h.then((x) => x.remove());
+    },
     castVideo: (url, headers, title, hls) => Native.openVideo({ url, headers: headers ?? {}, title, hls }),
     anilistLogout: () => Native.clearCookies(),
     repos: { fetch: (urls) => Promise.all(urls.map(fetchRepo)) },

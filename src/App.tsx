@@ -4,6 +4,8 @@ import { sweepLinks } from './lib/savedLinks';
 import { cleanupTrials } from './lib/sourceFinder';
 import { CloudflareCheck } from './components/CloudflareCheck';
 import { SiteBrowser } from './components/SiteBrowser';
+import { ShareSheet } from './components/ShareSheet';
+import { openShares, shareBusy, takeShare } from './lib/share';
 import { accentIsLight, ADAPTIVE, BG_STYLES, DEFAULT_CUSTOM, themeById } from './lib/themes';
 import { artPalette, useArt, type Palette } from './lib/backdrop';
 import { Backdrop } from './components/Backdrop';
@@ -88,6 +90,7 @@ import {
   IClock,
   ICompass,
   IDownload,
+  IFilm,
   IHome,
   ILibrary,
   IMenu,
@@ -194,7 +197,8 @@ function useBackgroundJobs() {
     window.addEventListener('online', updateExts);
     // Keep search aware of new and upcoming releases: a few seconds after start, then every half hour (it
     // only re-downloads when its copy is 90 minutes old).
-    const freshen = () => void refreshTitleIndex().then((changed) => changed && clearSearchCaches());
+    // A shared video goes first: AniList answers 30 questions a minute, and this takes 16 of them.
+    const freshen = () => void setTimeout(() => (shareBusy() ? setTimeout(freshen, 45_000) : void refreshTitleIndex().then((changed) => changed && clearSearchCaches())), 2500);
     const indexFirst = setTimeout(freshen, 4000);
     const indexTimer = setInterval(freshen, 30 * 60_000);
     // New episodes / chapters of library and recently watched titles: looked for at start, every hour while open, and
@@ -206,9 +210,12 @@ function useBackgroundJobs() {
     const first = setTimeout(check, 8000);
     // Android: keep the background new-episode check's list current, and open Updates when a notification was tapped.
     const watchFirst = setTimeout(() => void pushWatchList(), 12_000);
-    const opened = () =>
+    const opened = () => {
       void window.lumina.takeOpen?.().then((page) => page === 'updates' && navigate({ name: 'updates' }), () => {});
+      void takeShare();
+    };
     opened();
+    const offShare = window.lumina.onShare?.(() => void takeShare());
     const upd = setInterval(check, 15 * 60_000);
     const onBack = () => {
       if (document.visibilityState !== 'visible') return;
@@ -229,6 +236,7 @@ function useBackgroundJobs() {
     if (back) toast('You were in a watch party', 'info', { label: 'Rejoin', run: () => void joinParty(back, true).catch(() => {}) }, 30_000);
     return () => {
       offParty();
+      offShare?.();
       stopAppUpdates();
       stopCloud();
       stopLive();
@@ -523,6 +531,9 @@ export function App() {
                 <button onClick={() => (setMoreOpen(false), navigate({ name: 'news' }))}>
                   <INews size={19} /> <span>News</span>
                 </button>
+                <button onClick={() => (setMoreOpen(false), openShares())}>
+                  <IFilm size={19} /> <span>From your videos</span>
+                </button>
                 <button onClick={() => (setMoreOpen(false), navigate({ name: 'downloads' }))}>
                   <IDownload size={19} /> <span>Downloads</span>
                   {activeDownloads > 0 && <em>{activeDownloads}</em>}
@@ -569,7 +580,7 @@ export function App() {
           </Safe>
         )}
       </Suspense>
-      {[SiteBrowser, PinPromptHost, UpdatePrompt, MoveFromOld, Toasts, CloudflareCheck].map((Part) => (
+      {[ShareSheet, SiteBrowser, PinPromptHost, UpdatePrompt, MoveFromOld, Toasts, CloudflareCheck].map((Part) => (
         <Safe key={Part.name} name={Part.name} quiet>
           <Part />
         </Safe>

@@ -2955,6 +2955,14 @@ function registerIpc() {
     if (!r.ok) throw new Error(`The news feed answered ${r.status}.`);
     return r.text();
   });
+  // The page of a video someone shared (lib/videoTitles.ts), for its caption. These sites only. (Electron can leave r.url empty.)
+  ipcMain.handle('video:page', async (_e, url: string) => {
+    const ok = (u: unknown) => typeof u === 'string' && /^https:\/\/(?:(?:www|m|vm|vt)\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com)\//i.test(u);
+    if (!ok(url)) throw new Error('Bad video link.');
+    const r = await net.fetch(url, { headers: { Accept: 'text/html', 'Accept-Language': 'en', 'User-Agent': `Lumina/${app.getVersion()}` }, credentials: 'omit', signal: AbortSignal.timeout(20_000) });
+    if (!r.ok || !ok(r.url || url) || /\/accounts\/login/.test(r.url)) throw new Error("The video's page can't be read.");
+    return (await r.text()).slice(0, 4_000_000);
+  });
   ipcMain.handle('update:fetchJson', async (_e, url: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
     const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
