@@ -85,8 +85,10 @@ export async function characterPictures(limit = 10): Promise<CharacterPic[]> {
 }
 
 // ───────────── Your own picture ─────────────
+/** The longest inline picture others accept (older versions of Lumina too). */
+const INLINE_MAX = 24_000;
 /** A picture from this device, cut to a centred square and shrunk (small enough to sync and share). */
-export async function pictureFromFile(file: File, size = 160): Promise<string> {
+export async function pictureFromFile(file: File): Promise<string> {
   if (!/^image\//.test(file.type)) throw new Error('That file isn’t a picture.');
   if (file.size > 25 * 1024 * 1024) throw new Error('That picture is too big (over 25 MB).');
   const url = URL.createObjectURL(file);
@@ -100,13 +102,22 @@ export async function pictureFromFile(file: File, size = 160): Promise<string> {
     const side = Math.min(img.naturalWidth, img.naturalHeight);
     if (!side) throw new Error('That picture is empty.');
     const c = document.createElement('canvas');
-    c.width = c.height = size;
     const ctx = c.getContext('2d')!;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
-    // WebP where supported (smaller), else JPEG.
-    const webp = c.toDataURL('image/webp', 0.86);
-    return webp.startsWith('data:image/webp') ? webp : c.toDataURL('image/jpeg', 0.86);
+    let last = '';
+    // As sharp as fits into what friends in a party accept (INLINE_MAX), never bigger than the picture itself.
+    for (const size of [320, 256, 200, 160]) {
+      if (size > side && size > 160) continue;
+      c.width = c.height = size;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, size, size);
+      for (const q of [0.88, 0.76]) {
+        // WebP where supported (smaller), else JPEG.
+        const webp = c.toDataURL('image/webp', q);
+        last = webp.startsWith('data:image/webp') ? webp : c.toDataURL('image/jpeg', q);
+        if (last.length <= INLINE_MAX) return last;
+      }
+    }
+    return last;
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -116,6 +127,6 @@ export async function pictureFromFile(file: File, size = 160): Promise<string> {
 export function safeAvatar(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined;
   if (/^https:\/\//.test(v) && v.length <= 500) return v;
-  if (/^data:image\/(png|jpeg|webp|svg\+xml)[;,]/.test(v) && v.length <= 24_000) return v;
+  if (/^data:image\/(png|jpeg|webp|svg\+xml)[;,]/.test(v) && v.length <= INLINE_MAX) return v;
   return undefined;
 }

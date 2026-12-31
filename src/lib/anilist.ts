@@ -28,7 +28,7 @@ export interface Media {
   genres: string[];
   /** rank: how many people agree the tag fits, 0 – 100. */
   tags?: { name: string; isAdult: boolean; rank?: number }[];
-  startDate?: { year?: number | null };
+  startDate?: { year?: number | null; month?: number | null; day?: number | null };
   isAdult: boolean;
   synonyms?: string[];
   /** ISO country code: JP, KR, CN, TW. */
@@ -78,7 +78,7 @@ export const MEDIA_FIELDS = `
   description(asHtml: false)
   type episodes chapters volumes duration format status liveStatus: status(version: 2) season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
   tags { name isAdult rank }
-  startDate { year }
+  startDate { year month day }
   nextAiringEpisode { episode airingAt }
   trailer { id site }
   studios(isMain: true) { nodes { name } }
@@ -93,9 +93,10 @@ export const CARD_FIELDS = `
   id idMal
   title { romaji english native userPreferred }
   coverImage { extraLarge large color }
+  bannerImage
   type episodes chapters volumes duration format status liveStatus: status(version: 2) season seasonYear averageScore popularity genres isAdult synonyms countryOfOrigin
   tags { name isAdult rank }
-  startDate { year }
+  startDate { year month day }
   nextAiringEpisode { episode airingAt }
   mediaListEntry { ${ENTRY_FIELDS} }
 `;
@@ -119,6 +120,29 @@ let pausedUntil = 0;
 export const aniBreak = () => Math.max(0, Math.ceil((pausedUntil - Date.now()) / 1000));
 /** No answer from AniList to be expected right away. */
 export const aniBusy = () => aniBreak() > 0 || (remaining <= 2 && resetAt > Date.now());
+let tiredUntil = 0;
+/** The next question gets its answer: no break, and nothing that took too long just now. */
+export const aniReady = () => !aniBusy() && Date.now() >= tiredUntil;
+/**
+ * A question that can do without its answer: gives up at once while AniList wants a break, and after a few seconds else (the
+ * answer is still kept when it comes). For what has another way to go on.
+ */
+export function gqlSoon<T>(query: string, variables: Record<string, unknown> = {}, o: GqlOptions<T> = {}, ms = 4000): Promise<T> {
+  if (aniBusy() || Date.now() < tiredUntil) return Promise.reject(new Error('AniList is busy right now.'));
+  const p = gql<T>(query, variables, { priority: true, ...o });
+  p.catch(() => {});
+  let timer: ReturnType<typeof setTimeout>;
+  // As soon as a break begins, waiting on is no use.
+  let look: ReturnType<typeof setInterval>;
+  return Promise.race([
+    p,
+    new Promise<never>((_, no) => {
+      // The next ones would wait just as long: not asked for a while.
+      timer = setTimeout(() => ((tiredUntil = Date.now() + 12_000), no(new Error('AniList took too long.'))), ms);
+      look = setInterval(() => aniBreak() > 2 && no(new Error('AniList is busy right now.')), 200);
+    }),
+  ]).finally(() => (clearTimeout(timer), clearInterval(look)));
+}
 let active = 0;
 const waiting: (() => void)[] = [];
 const inflight = new Map<string, Promise<unknown>>();
@@ -222,7 +246,7 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
       // A request that gets no answer is given up and sent again: on a bad connection one lost packet would
       // otherwise hold its place in the queue for minutes.
       const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), isMutation ? 30_000 : 12_000 + 10_000 * lost);
+      const timer = setTimeout(() => ctl.abort(), isMutation ? 30_000 : [5000, 9000, 16_000, 25_000][Math.min(lost, 3)]);
       try {
         res = await fetch(API, {
           method: 'POST',
@@ -238,7 +262,7 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
         const slowBody = setTimeout(() => ctl.abort(), 60_000);
         text = await res.text().finally(() => clearTimeout(slowBody));
       } catch {
-        if (isMutation || lost >= 3 || navigator.onLine === false) throw new NetworkError('Can’t reach AniList. Check your internet connection.');
+        if (isMutation || lost >= 5 || navigator.onLine === false) throw new NetworkError('Can’t reach AniList. Check your internet connection.');
         lost++;
         attempt--;
         res = null!;
@@ -247,7 +271,7 @@ function fetchGql<T>(query: string, variables: Record<string, unknown>, token: s
         release();
       }
       if (!res) {
-        await new Promise((r) => setTimeout(r, 600 * lost));
+        await new Promise((r) => setTimeout(r, Math.min(3000, [250, 800][lost - 1] ?? 700 * lost)));
         continue;
       }
       const rem = Number(res.headers.get('x-ratelimit-remaining'));

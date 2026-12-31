@@ -79,6 +79,30 @@ async function luminaFetch(url: string, init: any = {}): Promise<Response> {
   return new Response(noBody ? null : Buffer.from(res.body, 'base64'), { status: res.status, statusText: res.statusText, headers: h });
 }
 
+/**
+ * A page read (GET) on a line that drops things: no answer for a while, or the connection broke, and it is asked for
+ * again. Anything that sends something goes out once.
+ */
+async function steadyFetch(input: any, init: any = {}): Promise<Response> {
+  const method = String(init?.method ?? (typeof input === 'object' ? input?.method : '') ?? 'GET').toUpperCase() || 'GET';
+  if (method !== 'GET' && method !== 'HEAD') return fetch(input, init);
+  const given: AbortSignal | undefined = init?.signal ?? undefined;
+  for (let n = 0; ; n++) {
+    const ctl = new AbortController();
+    // The last try has all the time it wants: some sites are just slow.
+    const late = n < 2 ? setTimeout(() => ctl.abort(), [7000, 12_000][n]) : undefined;
+    try {
+      return await fetch(input, { ...init, signal: given ? AbortSignal.any([given, ctl.signal]) : ctl.signal });
+    } catch (e) {
+      const code = String((e as any)?.cause?.code ?? '');
+      if (given?.aborted || n >= 3 || (!ctl.signal.aborted && !/ECONN(RESET|ABORTED)|ETIMEDOUT|EPIPE|ENETUNREACH|ENETDOWN|EAI_AGAIN|UND_ERR_(SOCKET|CONNECT)/.test(code))) throw e;
+      await new Promise((r) => setTimeout(r, 300 + 900 * n));
+    } finally {
+      clearTimeout(late);
+    }
+  }
+}
+
 async function sandboxFetch(input: any, init?: any): Promise<Response> {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input?.url ?? input);
   let origin = '';
@@ -88,7 +112,7 @@ async function sandboxFetch(input: any, init?: any): Promise<Response> {
     return fetch(input, init);
   }
   if (!viaLumina.has(origin)) {
-    const r = await fetch(input, init);
+    const r = await steadyFetch(input, init);
     if (!isChallenge(r)) return r;
     void r.body?.cancel().catch(() => {});
     viaLumina.add(origin);

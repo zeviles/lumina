@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, Menu, powerMonitor, safeStorage, session, shell, Tray, utilityProcess, WebContentsView, type UtilityProcess } from 'electron';
+import { PLAYER_FROM, PLAYER_TAKE, PLAYER_URL, playerStart, playerUrl } from '../src/lib/playerScript';
 import { browsingHost, setupSiteBrowser } from './siteBrowser';
 import { downloadUpdate } from './updateDownload';
 import http from 'node:http';
@@ -690,7 +691,7 @@ function isCfChallenge(r: Response): boolean {
  * mediaFetch that gets past Cloudflare: when the answer is a challenge page, the check is passed in a browser
  * window (hidden unless the site wants a click) and the request is made again with its clearance.
  */
-async function cfFetch(url: string, headers: Record<string, string> = {}, init: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {}): Promise<Response> {
+async function cfFetch(url: string, headers: Record<string, string> = {}, init: FetchInit = {}): Promise<Response> {
   let origin = '';
   try {
     origin = new URL(url).origin;
@@ -702,7 +703,8 @@ async function cfFetch(url: string, headers: Record<string, string> = {}, init: 
   // working after Lumina restarts instead of asking again.
   if (origin && ((await shareClearance(url)) || uaFor(url) !== BROWSER_UA)) cfOrigins.add(origin);
   const withUa = () => (cfOrigins.has(origin) ? { ...dropHeader(headers, 'user-agent'), 'User-Agent': uaFor(url) } : headers);
-  const r = await mediaFetch(url, withUa(), init);
+  // A site with a Cloudflare pass: only the usual connections have it.
+  const r = await mediaFetch(url, withUa(), cfOrigins.has(origin) ? { ...init, lane: 0 } : init);
   if (!isCfChallenge(r) || !origin || init.signal?.aborted) return r;
   const host = new URL(url).hostname;
   const blocked = cfBlockedAt.get(origin);
@@ -1317,7 +1319,33 @@ function callExtension(id: string, method: string, args: unknown[], ctx: Record<
  * header would turn the request into a CORS request that fails unless the server allows it (extensions'
  * own local playlist servers don't), so it travels as X-Lumina-Origin and is put back just before sending.
  */
-function mediaFetch(url: string, headers: Record<string, string> = {}, init: RequestInit & { bypassCustomProtocolHandlers?: boolean } = {}) {
+/**
+ * Connections apart from the usual ones. When one hangs while it is being made, Chromium gives the next request for that
+ * site the same hanging one: asking again only helps from somewhere else. Nothing of these is kept on disk.
+ */
+const LANES = 4;
+const lanes: Electron.Session[] = [];
+function laneSession(n: number): Electron.Session {
+  if (!n) return cfSession();
+  if (!lanes[n]) {
+    lanes[n] = session.fromPartition(`lumina-lane-${n}`);
+    lanes[n].setUserAgent(BROWSER_UA);
+    lanes[n].webRequest.onBeforeSendHeaders(sendOrigin);
+  }
+  return lanes[n];
+}
+/** Extension Origin headers, sent under another name by mediaFetch (see there). */
+function sendOrigin(details: Electron.OnBeforeSendHeadersListenerDetails, cb: (r: Electron.BeforeSendResponse) => void) {
+  const h = details.requestHeaders;
+  const key = Object.keys(h).find((k) => k.toLowerCase() === ORIGIN_HEADER.toLowerCase());
+  if (key) {
+    h['Origin'] = h[key];
+    delete h[key];
+  }
+  cb({ requestHeaders: h });
+}
+type FetchInit = RequestInit & { bypassCustomProtocolHandlers?: boolean; lateMs?: number; lane?: number };
+function mediaFetch(url: string, headers: Record<string, string> = {}, { lateMs, lane = 0, ...init }: FetchInit = {}) {
   const h: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === 'cookie' || !browserSets(k)) h[k.toLowerCase() === 'origin' ? ORIGIN_HEADER : k] = v;
   if (!Object.keys(h).some((k) => k.toLowerCase() === 'user-agent')) h['User-Agent'] = BROWSER_UA;
@@ -1331,7 +1359,16 @@ function mediaFetch(url: string, headers: Record<string, string> = {}, init: Req
     /* not a URL: fetch reports it */
   }
   // The Cloudflare session holds the clearance cookies from passed checks (and the sites' own cookies).
-  return cfSession().fetch(url, { credentials: 'include', ...init, headers: h, referrerPolicy: 'unsafe-url' });
+  if (!lateMs) return cfSession().fetch(url, { credentials: 'include', ...init, headers: h, referrerPolicy: 'unsafe-url' });
+  // No answer after `lateMs`: that connection is dead, whoever asked tries again.
+  const ctl = new AbortController();
+  const late = setTimeout(() => ctl.abort(new Error('ERR_TIMED_OUT')), lateMs);
+  return laneSession(lane)
+    .fetch(url, { credentials: 'include', ...init, signal: init.signal ? AbortSignal.any([init.signal, ctl.signal]) : ctl.signal, headers: h, referrerPolicy: 'unsafe-url' })
+    .catch((e) => {
+      throw ctl.signal.aborted ? new Error('ERR_TIMED_OUT') : e;
+    })
+    .finally(() => clearTimeout(late));
 }
 const ORIGIN_HEADER = 'X-Lumina-Origin';
 
@@ -1361,7 +1398,13 @@ const pics = () =>
     path.join(userDir(), 'covers'),
     () => Math.max(20, Number(store.settings?.coverSpace) || COVER_SPACE) * 1024 * 1024,
     (url, headers, signal) => (imgAddress.test(url) ? nowImage(url, signal) : Promise.resolve(url)).then((now) => fetchRetry(now, headers, signal, 2)),
-    async (url, headers, signal) => {
+    async (url, headers, signal, second) => {
+      // The second request for a picture that keeps you waiting: over connections of its own, the first one's may be dead.
+      if (second && !Object.keys(headers).length && !/mangadex/.test(url)) {
+        const r = await laneSession(1).fetch(url, { signal, credentials: 'omit', headers: { 'User-Agent': BROWSER_UA }, bypassCustomProtocolHandlers: true }).catch(() => null);
+        if (r?.ok) return r;
+        void r?.body?.cancel().catch(() => {});
+      }
       // MangaDex turns browsers away from its covers; an app that says who it is gets them.
       const own = /^https:\/\/uploads\.mangadex\.org\/covers\//.test(url) ? { 'User-Agent': `Lumina/${app.getVersion()}` } : headers;
       const get = (h: Record<string, string>) => mediaFetch(url, h, { signal, bypassCustomProtocolHandlers: true });
@@ -1593,7 +1636,7 @@ function startSeg(ck: string): SegEntry {
     const list = segOrder.get(ck)?.list;
     if (state === 'done' && list) pumpSegs(list);
   };
-  e.head = fetchRetry(ck.slice(sp + 1), { ...(headerSets.get(ck.slice(0, sp)) ?? {}) }, ctl.signal)
+  e.head = fetchSoon(ck.slice(sp + 1), { ...(headerSets.get(ck.slice(0, sp)) ?? {}) }, ctl.signal)
     .then((r) => {
       if (!r.ok || !r.body) {
         void r.body?.cancel().catch(() => {});
@@ -1668,22 +1711,65 @@ function segBody(e: SegEntry): { body: ReadableStream<Uint8Array>; stop: () => v
  * mediaFetch that retries network errors and temporary host errors (408/425/429/5xx) a few times with a
  * short backoff, so one hiccup on a segment host doesn't stall playback. Gives up at once when aborted.
  */
-async function fetchRetry(url: string, headers: Record<string, string>, signal?: AbortSignal, tries = 3): Promise<Response> {
+async function fetchRetry(url: string, headers: Record<string, string>, signal?: AbortSignal, tries = 3, lane = 0): Promise<Response> {
   let last: unknown;
   for (let a = 0; a < tries; a++) {
     if (signal?.aborted) throw new Error('aborted');
     try {
-      const r = await cfFetch(url, headers, { signal, bypassCustomProtocolHandlers: true });
+      const r = await cfFetch(url, headers, { signal, bypassCustomProtocolHandlers: true, lateMs: [4000, 8000, 20_000][a], lane });
+      // Refused there: perhaps for want of the site's cookies, which the usual connections have.
+      if (lane && !r.ok && r.status !== 416) {
+        void r.body?.cancel().catch(() => {});
+        lane = 0;
+        tries = Math.max(tries, a + 2);
+        continue;
+      }
       if (![408, 425, 429, 500, 502, 503, 504].includes(r.status) || isCfChallenge(r) || a === tries - 1) return r;
       last = new Error(`HTTP ${r.status}`);
       void r.body?.cancel().catch(() => {});
     } catch (e) {
       if (signal?.aborted) throw e;
       last = e;
+      if (/ERR_TIMED_OUT/.test(String(e))) lane = (lane + 1) % LANES;
+      // The line broke for a moment, the site didn't say no: a few more tries.
+      if (/ERR_(CONNECTION_(RESET|CLOSED|ABORTED|TIMED_OUT|FAILED)|TIMED_OUT|EMPTY_RESPONSE|NETWORK|INTERNET|TUNNEL|HTTP2|QUIC|SOCKET)/.test(String(e))) tries = Math.max(tries, 7);
     }
-    await sleep(300 * (a + 1) ** 2);
+    await sleep([300, 700, 1200][a] ?? 1500);
   }
   throw last;
+}
+
+/** No answer after this long: the same thing is asked over another connection next to it, and the first answer counts. */
+const BESIDE_MS = [1500, 3500, 6000, 9000];
+function fetchSoon(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
+  return new Promise((res, rej) => {
+    const ctls: AbortController[] = [];
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let open = 0;
+    let over = false;
+    const go = () => {
+      const ctl = new AbortController();
+      ctls.push(ctl);
+      open++;
+      fetchRetry(url, headers, AbortSignal.any([signal, ctl.signal]), 3, (ctls.length - 1) % LANES).then(
+        (r) => {
+          if (over) return void r.body?.cancel().catch(() => {});
+          over = true;
+          timers.forEach(clearTimeout);
+          for (const c of ctls) if (c !== ctl) c.abort();
+          res(r);
+        },
+        (e) => {
+          if (--open || over) return;
+          over = true;
+          timers.forEach(clearTimeout);
+          rej(e);
+        },
+      );
+    };
+    go();
+    for (const ms of BESIDE_MS) timers.push(setTimeout(() => !over && !signal.aborted && go(), ms));
+  });
 }
 
 /**
@@ -1692,6 +1778,73 @@ async function fetchRetry(url: string, headers: Record<string, string>, signal?:
  * aborted so its connection is freed.
  */
 const IDLE_ABORT_MS = 20_000;
+/**
+ * A video that is one plain file: when the line breaks (or nothing arrives for a while) the rest is asked for from where
+ * it stopped, and the player never notices. Only where the server can say it is the same file.
+ */
+const FILE_SILENT_MS = 5000;
+/** Where a video's link led to, for its next pieces: the player jumps around in a file, and each jump asked both sites. */
+const movedTo = new Map<string, { url: string; at: number }>();
+async function fetchVideo(url: string, headers: Record<string, string>, signal: AbortSignal): Promise<Response> {
+  const known = movedTo.get(url);
+  if (headers.Range && known && Date.now() - known.at < 5 * 60_000) {
+    const r = await fetchSoon(known.url, headers, signal).catch(() => null);
+    if (r?.status === 206) return r;
+    void r?.body?.cancel().catch(() => {});
+    movedTo.delete(url);
+    if (signal.aborted) throw new Error('aborted');
+  }
+  const r = await fetchSoon(url, headers, signal);
+  if (r.status === 206 && r.url && r.url !== url) {
+    movedTo.set(url, { url: r.url, at: Date.now() });
+    if (movedTo.size > 50) movedTo.delete(movedTo.keys().next().value!);
+  }
+  return r;
+}
+function carryOn(r: Response, url: string, headers: Record<string, string>, signal: AbortSignal): ReadableStream<Uint8Array> {
+  const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(r.headers.get('content-range') ?? '');
+  const length = Number(r.headers.get('content-length')) || 0;
+  const total = range ? Number(range[3]) : length;
+  let at = range ? Number(range[1]) : 0;
+  const end = range ? Number(range[2]) : length - 1;
+  if (!total || end < at || r.headers.get('content-encoding') || (r.status !== 206 && !(r.status === 200 && /bytes/i.test(r.headers.get('accept-ranges') ?? '')))) return r.body!;
+  const tag = r.headers.get('etag');
+  let reader = r.body!.getReader();
+  let broke = 0;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(c) {
+        for (;;) {
+          let t: ReturnType<typeof setTimeout> | undefined;
+          const got = await Promise.race([reader.read(), new Promise<null>((res) => (t = setTimeout(res, FILE_SILENT_MS, null)))]).catch(() => null);
+          clearTimeout(t);
+          if (got?.value?.length) {
+            broke = 0;
+            at += got.value.length;
+            return c.enqueue(got.value);
+          }
+          if (at > end) return c.close();
+          if (got && !got.done) continue;
+          void reader.cancel().catch(() => {});
+          if (signal.aborted || ++broke > 6) return c.error(new Error('The video stopped halfway'));
+          await sleep(Math.min(2500, 250 * broke ** 2));
+          if (signal.aborted) return c.error(new Error('aborted'));
+          const more = await fetchVideo(url, { ...headers, Range: `bytes=${at}-${end}` }, signal).catch(() => null);
+          if (!more) continue;
+          const same = more.status === 206 && more.body && (more.headers.get('content-range') ?? '') === `bytes ${at}-${end}/${total}` && (!tag || !more.headers.get('etag') || more.headers.get('etag') === tag);
+          if (!same) {
+            void more.body?.cancel().catch(() => {});
+            if (more.status >= 500 || more.status === 429) continue;
+            return c.error(new Error('The video stopped halfway'));
+          }
+          reader = more.body!.getReader();
+        }
+      },
+      cancel: () => reader.cancel().catch(() => {}),
+    },
+    { highWaterMark: 0 },
+  );
+}
 function cancellable(body: ReadableStream<Uint8Array>, ctl: AbortController): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -1793,7 +1946,7 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
     // abandoned request keeps a connection busy and the host soon has none left for new ones.
     const ctl = new AbortController();
     req.signal?.addEventListener('abort', () => ctl.abort(), { once: true });
-    const r = await fetchRetry(target, headers, ctl.signal);
+    const r = await fetchVideo(target, headers, ctl.signal);
     const out = passHeaders(r.headers);
     const ct = r.headers.get('content-type') || '';
     let playlist = /mpegurl/i.test(ct) || /\.m3u8(\?|$)/i.test(target);
@@ -1816,6 +1969,8 @@ async function handleMediaProtocol(req: Request): Promise<Response> {
       if (early && r.ok) keepList(ck, ours);
       return new Response(ours, { status: r.status, headers: out });
     }
+    // `body` is still the untouched one unless its first bytes were looked at.
+    if (body && body === r.body && r.ok) body = carryOn(r, target, headers, ctl.signal) as typeof body;
     return new Response(body ? cancellable(body, ctl) : null, { status: r.status, headers: out });
   }
   if (u.host === 'dl') {
@@ -2581,6 +2736,18 @@ function registerIpc() {
     await fsp.writeFile(r.filePath, String(text));
     return r.filePath;
   });
+  // A picture Lumina drew (a recap), to a place of your choice.
+  ipcMain.handle('picture:keep', async (_e, name: string, png: Uint8Array) => {
+    const data = Buffer.from(png);
+    if (data.length > 30e6 || data.readUInt32BE(0) !== 0x89504e47) throw new Error('That is not a picture.');
+    const r = await dialog.showSaveDialog(win!, {
+      defaultPath: path.join(app.getPath('pictures'), String(name).replace(/[\\/:*?"<>|]/g, '_')),
+      filters: [{ name: 'Picture', extensions: ['png'] }],
+    });
+    if (r.canceled || !r.filePath) return '';
+    await fsp.writeFile(r.filePath, data);
+    return r.filePath;
+  });
   ipcMain.handle('anilist:logout', async () => {
     await session.fromPartition('persist:anilist').clearStorageData();
   });
@@ -2960,18 +3127,51 @@ function registerIpc() {
     const ok = (u: unknown) => typeof u === 'string' && /^https:\/\/(?:(?:www|m|vm|vt)\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com)\//i.test(u);
     if (!ok(url)) throw new Error('Bad video link.');
     const r = await net.fetch(url, { headers: { Accept: 'text/html', 'Accept-Language': 'en', 'User-Agent': `Lumina/${app.getVersion()}` }, credentials: 'omit', signal: AbortSignal.timeout(20_000) });
+    if (r.status === 429) throw new Error('The video site answered 429.');
     if (!r.ok || !ok(r.url || url) || /\/accounts\/login/.test(r.url)) throw new Error("The video's page can't be read.");
-    return (await r.text()).slice(0, 4_000_000);
+    // TikTok plays a video only with the pass (a cookie without a name behind it) that came with its page.
+    const pass = r.headers.getSetCookie?.().map((c) => c.match(/^tt_chain_token=[^;\s]+/)?.[0]).find(Boolean);
+    return (await r.text()).slice(0, 4_000_000) + (pass ? `<!--pass ${pass}-->` : '');
   });
   // What that video shows anyone besides its page (lib/videoClues.ts): comments, its transcript, small pictures. Those addresses only.
   ipcMain.handle('video:get', async (_e, url: string, o?: { json?: string; bytes?: boolean }) => {
-    if (typeof url !== 'string' || !/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
+    if (typeof url !== 'string' || !/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|www\.(?:tiktok|youtube)\.com\/oembed\?|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
     const r = await net.fetch(url, { method: o?.json ? 'POST' : 'GET', body: o?.json, headers: { 'Accept-Language': 'en', 'User-Agent': `Lumina/${app.getVersion()}`, ...(o?.json ? { 'Content-Type': 'application/json' } : {}) }, credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(20_000) });
     if (!r.ok) throw new Error(`The video site answered ${r.status}.`);
     const b = Buffer.from(await r.arrayBuffer());
     if (b.length > 12_000_000) throw new Error('Too big.');
     return b.toString(o?.bytes ? 'base64' : 'utf8');
   });
+  // YouTube's own player for other apps, out of sight and silent (lib/playerScript.ts): one at a time, never for long.
+  let player: BrowserWindow | null = null;
+  let playerEnd: ReturnType<typeof setTimeout> | undefined;
+  const closePlayer = () => {
+    clearTimeout(playerEnd);
+    win?.removeListener('closed', closePlayer);
+    if (player && !player.isDestroyed()) player.destroy();
+    player = null;
+  };
+  ipcMain.handle('player:open', async (_e, id: string, most: number) => {
+    const url = typeof id === 'string' ? playerUrl(id) : '';
+    if (!PLAYER_URL.test(url)) throw new Error('Bad video link.');
+    closePlayer();
+    const own = session.fromPartition('lumina-player');
+    own.setPermissionRequestHandler((_w, _p, ok) => ok(false));
+    const w = new BrowserWindow({ show: false, width: 960, height: 960, skipTaskbar: true, focusable: false, webPreferences: { session: own, offscreen: true, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, autoplayPolicy: 'no-user-gesture-required' } });
+    player = w;
+    // Left open it would keep Lumina running after its own window is closed.
+    win?.once('closed', closePlayer);
+    playerEnd = setTimeout(closePlayer, 150_000);
+    w.webContents.setAudioMuted(true);
+    w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    w.webContents.on('will-navigate', (e) => e.preventDefault());
+    const script = playerStart(Math.min(160, Math.max(6, Number(most) || 80)));
+    w.webContents.on('dom-ready', () => void w.webContents.executeJavaScript(script).catch(() => {}));
+    void w.loadURL(url, { httpReferrer: PLAYER_FROM }).catch(() => {});
+  });
+  ipcMain.handle('player:take', async () => (player && !player.isDestroyed() ? player.webContents.executeJavaScript(PLAYER_TAKE).catch(() => '') : null));
+  ipcMain.handle('player:close', closePlayer);
+  ipcMain.handle('app:stream', streamOnDiscord);
   ipcMain.handle('update:fetchJson', async (_e, url: string) => {
     if (!/^https?:\/\//.test(url)) throw new Error('Update links must start with http(s)://');
     const r = await net.fetch(url, { headers: { Accept: 'application/vnd.github+json, application/json', 'User-Agent': `Lumina/${app.getVersion()}` } });
@@ -3129,6 +3329,9 @@ function createWindow() {
     if (!url.startsWith('file:') && !(DEV_URL && url.startsWith(DEV_URL))) e.preventDefault();
   });
   const w = win;
+  for (const e of ['hide', 'show', 'minimize', 'restore'] as const) w.on(e as 'show', tellAway);
+  // Started with the computer it goes straight to the tray, and was never "hidden".
+  w.webContents.on('did-finish-load', () => void setTimeout(tellAway, 5000));
   let flushed = false;
   let waiting = false;
   w.on('close', (e) => {
@@ -3184,6 +3387,18 @@ function startWithPc(on: boolean) {
 /** Lumina is really quitting (from the tray, an update, the system), not just closing its window. */
 let quitting = false;
 let tray: Tray | null = null;
+let locked = false;
+/** Tells the window that nobody can see it: device sync and everything that moves then rest. */
+function tellAway() {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('app:away', { away: locked || win.isMinimized() || !win.isVisible(), battery: powerMonitor.isOnBatteryPower() });
+}
+void app.whenReady().then(() => {
+  powerMonitor.on('lock-screen', () => ((locked = true), tellAway()));
+  powerMonitor.on('unlock-screen', () => ((locked = false), tellAway()));
+  powerMonitor.on('on-battery', tellAway);
+  powerMonitor.on('on-ac', tellAway);
+});
 function openFromTray() {
   if (!win || win.isDestroyed()) return createWindow();
   if (win.isMinimized()) win.restore();
@@ -3192,6 +3407,30 @@ function openFromTray() {
   tray?.destroy();
   tray = null;
 }
+/**
+ * "Stream on Discord": Discord (like other screen sharing) lists open windows only. One in the tray or minimised isn't
+ * offered, so Lumina's is put back on screen first, and Discord opened over it. False: Discord isn't installed.
+ */
+async function streamOnDiscord(): Promise<boolean> {
+  openFromTray();
+  const url = 'discord://-/';
+  if (!app.getApplicationNameForProtocol(url)) return false;
+  return shell.openExternal(url).then(() => true, () => false);
+}
+/**
+ * A reminder while the window can't be seen. In the tray it's the tray's own balloon; minimised or behind other windows,
+ * the taskbar button blinks and the message waits in the window.
+ */
+ipcMain.handle('app:tell', (_e, title: unknown, text: unknown, id: unknown) => {
+  if (tray && process.platform === 'win32') {
+    tray.removeAllListeners('balloon-click');
+    tray.once('balloon-click', () => {
+      openFromTray();
+      if (Number(id) > 0) win?.webContents.send('app:title', Number(id));
+    });
+    tray.displayBalloon({ title: String(title).slice(0, 60), content: String(text).slice(0, 240), iconType: 'info', respectQuietTime: true });
+  } else win?.flashFrame(true);
+});
 function showTray() {
   if (tray) return;
   const file = [path.join(process.resourcesPath ?? '', 'tray.png'), path.join(app.getAppPath(), 'build', 'icon.png')].find((p) => fs.existsSync(p));
@@ -3202,6 +3441,7 @@ function showTray() {
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: 'Open Lumina', click: openFromTray },
+      { label: 'Stream on Discord', click: () => void streamOnDiscord() },
       { type: 'separator' },
       { label: 'Quit', click: () => app.quit() },
     ]),
@@ -3277,15 +3517,7 @@ app.whenReady().then(() => {
     .then((names) => Promise.all(names.filter((n) => n.endsWith('.old')).map((n) => fsp.rm(path.join(apkDir(), n), { force: true }).catch(() => {}))))
     .catch(() => {});
   cfSession().setUserAgent(BROWSER_UA);
-  cfSession().webRequest.onBeforeSendHeaders((details, cb) => {
-    const h = details.requestHeaders;
-    const key = Object.keys(h).find((k) => k.toLowerCase() === ORIGIN_HEADER.toLowerCase());
-    if (key) {
-      h['Origin'] = h[key];
-      delete h[key];
-    }
-    cb({ requestHeaders: h });
-  });
+  cfSession().webRequest.onBeforeSendHeaders(sendOrigin);
   session.defaultSession.webRequest.onBeforeSendHeaders((details, cb) => {
     const h = details.requestHeaders;
     // YouTube embeds (trailer previews) refuse to play without a Referer.

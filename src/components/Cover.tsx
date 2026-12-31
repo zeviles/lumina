@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ImgHTMLAttributes, type ReactNode } from 'react';
 import type { Media } from '../lib/anilist';
-import { coverSteps, coverUrl, firstLoad, sharpen, wasShown, whenNear } from '../lib/images';
+import { coverSteps, coverUrl, firstLoad, sharpen, tinyCover, wasShown, whenNear } from '../lib/images';
 import { useCover } from '../lib/mangaCovers';
 import { headerKey } from '../lib/extensions';
 
@@ -24,6 +24,7 @@ function Steps({ steps, full, headers = '0', onGone, ...img }: { steps: string[]
   const { i, direct } = cur;
   const src = steps[i];
   const loaded = useRef('');
+  const [ready, setReady] = useState('');
   const timer = useRef<{ src: string; done: (ok: boolean) => void } | null>(null);
 
   useEffect(() => {
@@ -36,8 +37,16 @@ function Steps({ steps, full, headers = '0', onGone, ...img }: { steps: string[]
     timer.current = { src, done };
     return () => done(false);
   }, [src]);
+  // The line got slower than it was: the small version stands in while this one is still arriving.
+  const [standIn, setStandIn] = useState('');
+  useEffect(() => {
+    const tiny = src && !wasShown(src) ? tinyCover(src) : '';
+    if (!tiny) return;
+    const t = setTimeout(() => loaded.current !== src && setStandIn(src), 450);
+    return () => clearTimeout(t);
+  }, [src]);
+  const waiting = !!src && standIn === src && ready !== src;
   // Sharper: fetched behind the picture and only swapped in once it's complete.
-  const [ready, setReady] = useState('');
   useEffect(() => {
     const next = steps[i + 1];
     if (i < 0 || !next || ready !== src) return;
@@ -59,6 +68,7 @@ function Steps({ steps, full, headers = '0', onGone, ...img }: { steps: string[]
       {...img}
       ref={el}
       src={src ? (direct ? full : coverUrl(src, headers)) : EMPTY}
+      style={waiting ? { ...img.style, background: `center / cover no-repeat url("${coverUrl(tinyCover(src), headers)}")` } : img.style}
       data-wait={src ? undefined : ''}
       onLoad={(e) => {
         if (!src) return;
@@ -141,10 +151,17 @@ export function SourceImg({ src, headers, className, wide = 170, none, ...img }:
  * loads (from Lumina's own store the next time), and nothing is ever left empty when it doesn't.
  */
 export function Banner({ src, cover, headers }: { src?: string | null; cover?: string | null; headers?: Record<string, string> }) {
+  /** The box takes the banner's own shape where there's little room, so all of it is seen (--art in styles.css). */
+  const shape = (el: HTMLImageElement) => {
+    if (el.naturalWidth > 1 && el.naturalHeight > 1) el.parentElement?.style.setProperty('--art', (el.naturalWidth / el.naturalHeight).toFixed(3));
+  };
   return (
     <>
       <SourceImg className="art-blur" src={cover} headers={headers} wide={100} none={null} />
-      {src && <SourceImg key={src} className="art-banner" src={src} headers={headers} wide={1600} none={null} onLoad={(e) => e.currentTarget.classList.add('on')} />}
+      {src && <SourceImg key={src} className={wasShown(src) ? 'art-banner on now' : 'art-banner'} src={src} headers={headers} wide={1600} none={null} fetchPriority="high" onLoad={(e) => (shape(e.currentTarget), e.currentTarget.classList.add('on'))} />}
     </>
   );
 }
+
+/** Someone's profile picture: from Lumina's own store when it was here before, `none` when it can't be shown. */
+export const Avatar = ({ src, wide = 64, none = null }: { src?: string | null; wide?: number; none?: ReactNode }) => <SourceImg src={src} wide={wide} none={none} />;

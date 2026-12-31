@@ -4,6 +4,8 @@ import { fetchHome, fetchLibrary, peekHome, visible, type LibraryEntry, type Med
 import { AnimeCard } from '../components/AnimeCard';
 import { ContinueCard } from '../components/ContinueCard';
 import { Row } from '../components/Row';
+import { HomeHello } from '../components/Friendly';
+import { RecapDue } from '../components/RecapParts';
 import { Spotlight } from '../components/Spotlight';
 import { HomeRowsDialog } from '../components/HomeRowsDialog';
 import { ISliders } from '../components/icons';
@@ -147,6 +149,8 @@ export function Home() {
   }, [kind, auth, showAdult, history.length, history[0]?.mediaId]);
 
   const switcher = (
+    <>
+    <HomeHello />
     <div className="kind-switch">
       <Segmented<MediaKind>
         value={kind}
@@ -161,6 +165,7 @@ export function Home() {
       </button>
       {editing && <HomeRowsDialog onClose={() => setEditing(false)} />}
     </div>
+    </>
   );
   const foldOf = (id: string) => ({ on: !!prefs?.folded?.includes(id), toggle: () => toggleFold(id) });
   const contRow = cont.length > 0 && !prefs?.off?.includes('continue') && (
@@ -179,6 +184,7 @@ export function Home() {
     <div className="page home">
       {switcher}
       {heroes.length > 0 && <Spotlight key={kind} items={heroes} />}
+      <RecapDue />
       {rowOrder(prefs).map((id) => {
         if (id === 'continue') return contRow || null;
         if (prefs?.off?.includes(id)) return null;

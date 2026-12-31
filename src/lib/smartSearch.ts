@@ -213,13 +213,13 @@ export function clearSearchCaches() {
   clearAniSearches();
 }
 /** Kitsu's typo-tolerant search → AniList and MyAnimeList ids, best match first. */
-export function kitsuIds(q: string, kind: 'anime' | 'manga'): Promise<{ al: number[]; mal: number[] }> {
+export function kitsuIds(q: string, kind: 'anime' | 'manga'): Promise<{ al: number[]; mal: number[]; names?: Map<string, string[]> }> {
   const key = `${kind}:${q.toLowerCase()}`;
   if (!kitsuCache.has(key)) {
     const p = (async () => {
       const url =
         `https://kitsu.app/api/edge/${kind}?filter[text]=${encodeURIComponent(q)}&page[limit]=10` +
-        `&include=mappings&fields[mappings]=externalSite,externalId&fields[${kind}]=canonicalTitle,mappings`;
+        `&include=mappings&fields[mappings]=externalSite,externalId&fields[${kind}]=canonicalTitle,titles,abbreviatedTitles,mappings`;
       const r = await fetch(url, { headers: { Accept: 'application/vnd.api+json' } });
       if (!r.ok) throw new Error(`Kitsu HTTP ${r.status}`);
       const j = await r.json();
@@ -227,14 +227,20 @@ export function kitsuIds(q: string, kind: 'anime' | 'manga'): Promise<{ al: numb
       for (const m of j.included ?? []) if (m.type === 'mappings') maps.set(m.id, m.attributes);
       const al: number[] = [];
       const mal: number[] = [];
+      /** What Kitsu calls each of them ("al 21", "mal 5"): it knows names AniList doesn't. */
+      const names = new Map<string, string[]>();
       for (const d of j.data ?? []) {
         const ms = (d.relationships?.mappings?.data ?? []).map((x: { id: string }) => maps.get(x.id)).filter(Boolean);
         const a = ms.find((m: any) => m.externalSite === `anilist/${kind}`);
         const b = ms.find((m: any) => m.externalSite === `myanimelist/${kind}`);
         if (a && +a.externalId) al.push(+a.externalId);
         else if (b && +b.externalId) mal.push(+b.externalId);
+        const t = d.attributes ?? {};
+        const all = [t.canonicalTitle, ...Object.values(t.titles ?? {}), ...(t.abbreviatedTitles ?? [])].filter((x): x is string => typeof x === 'string' && !!x.trim());
+        if (a) names.set(`al ${+a.externalId}`, all);
+        else if (b) names.set(`mal ${+b.externalId}`, all);
       }
-      return { al, mal };
+      return { al, mal, names };
     })();
     kitsuCache.set(key, p);
     p.catch(() => kitsuCache.delete(key));
@@ -289,6 +295,19 @@ export function fitsFilters(o: BrowseOptions, m: Media): boolean {
     (!o.notOnList || !m.mediaListEntry) &&
     (allowAdult === null || !!m.isAdult === allowAdult)
   );
+}
+/** Titles Lumina has already seen that fit what is typed so far, best first: there before anything is asked. */
+export function seenMatches(o: BrowseOptions): Media[] {
+  const q = (o.search ?? '').trim();
+  const type = o.kind === 'manga' ? 'MANGA' : 'ANIME';
+  const cleaned = cleanQuery(q);
+  return seenMedia()
+    .filter((m) => m.type === type && fitsFilters(o, m))
+    .map((m) => ({ m, s: Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) }))
+    .filter((x) => x.s >= 0.7)
+    .sort((a, b) => b.s - a.s || (b.m.popularity ?? 0) - (a.m.popularity ?? 0))
+    .slice(0, 20)
+    .map((x) => x.m);
 }
 /** Titles already seen on this device that match the filters, best first: shown while AniList is slow or taking a break. */
 export function knownMatches(o: BrowseOptions): Media[] {
@@ -392,13 +411,8 @@ export async function smartBrowse(o: BrowseOptions, onPartial?: (p: Page) => voi
   let answered = false;
   if (onPartial) {
     // Titles Lumina has already seen show at once, before anything is asked.
-    const type = kind === 'manga' ? 'MANGA' : 'ANIME';
-    const seen = seenMedia()
-      .filter((m) => m.type === type && passes(m))
-      .map((m) => ({ m, s: Math.max(matchScore(q, m), cleaned ? matchScore(cleaned, m) : 0) }))
-      .filter((x) => x.s >= 0.7)
-      .sort((a, b) => b.s - a.s || (b.m.popularity ?? 0) - (a.m.popularity ?? 0));
-    if (seen.length) queueMicrotask(() => !answered && onPartial({ media: seen.slice(0, 20).map((x) => x.m), pageInfo: { hasNextPage: false } }));
+    const seen = seenMatches(o);
+    if (seen.length) queueMicrotask(() => !answered && onPartial({ media: seen, pageInfo: { hasNextPage: false } }));
     void main.then((r) => {
       answered = true;
       if (!(r instanceof Error) && r.main.media.length + r.alt.length + r.known.length) onPartial(finish(r, none, NO_HITS, NO_HITS, NO_HITS, [], []));

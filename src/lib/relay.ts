@@ -142,6 +142,12 @@ function packet(head: number, ...body: (number[] | Uint8Array)[]) {
 
 /** When each relay was last reported as down (once an hour is enough). */
 const saidDown = new Map<string, number>();
+/**
+ * Lumina is in the tray, minimised or behind the lock screen: the relays are asked for a sign of life every 90 s instead of
+ * every 10, and two connections do instead of all of them (Relay.rest). What is sent still arrives at once.
+ */
+let resting = false;
+const pingEvery = () => (resting ? 90_000 : 10_000);
 class Broker {
   ws: WebSocket | null = null;
   ready = false;
@@ -176,7 +182,7 @@ class Broker {
     this.ws = ws;
     ws.onopen = () => {
       const id = 'lm' + Math.random().toString(36).slice(2, 14);
-      ws.send(packet(0x10, [...mstr('MQTT'), 4, 0x02, ...u16(45), ...mstr(id)]));
+      ws.send(packet(0x10, [...mstr('MQTT'), 4, 0x02, ...u16(150), ...mstr(id)]));
     };
     ws.onmessage = (e) => {
       this.lastRx = Date.now();
@@ -250,11 +256,7 @@ class Broker {
       this.onReady();
       // Ping every 10 s. The broker always answers, so 25 s of silence means the connection died without
       // saying so (Wi-Fi change, sleep, a router dropping it): reconnect instead of sending into nothing.
-      clearInterval(this.ping);
-      this.ping = window.setInterval(() => {
-        if (this.stale()) return this.reconnect();
-        if (this.ws?.readyState === 1) this.ws.send(new Uint8Array([0xc0, 0]));
-      }, 10_000);
+      this.pace();
     } else if (type === 3) {
       // PUBLISH
       const tl = (body[0] << 8) | body[1];
@@ -265,9 +267,18 @@ class Broker {
       this.onPublish(topic, body.subarray(start), (head & 1) === 1);
     }
   }
-  /** Connected on paper, but nothing heard for 25 s (pings are answered every 10 s). */
+  /** Starts asking for a sign of life, as often as it takes now. */
+  pace() {
+    clearInterval(this.ping);
+    if (!this.ready) return;
+    this.ping = window.setInterval(() => {
+      if (this.stale()) return this.reconnect();
+      if (this.ws?.readyState === 1) this.ws.send(new Uint8Array([0xc0, 0]));
+    }, pingEvery());
+  }
+  /** Connected on paper, but two and a half pings in a row weren't answered. */
   stale() {
-    return this.ready && Date.now() - this.lastRx > 25_000;
+    return this.ready && Date.now() - this.lastRx > pingEvery() * 2.5;
   }
   /** Drops the current connection (if any) and connects again right away. */
   reconnect() {
@@ -334,7 +345,9 @@ export class Relay {
   private waiting = new Map<Broker, Map<string, number>>();
   /** When each relay was last reported as slow. */
   private saidSlow = new Map<string, number>();
-  private watchdog: ReturnType<typeof setInterval>;
+  private watchdog: ReturnType<typeof setInterval> | undefined;
+  /** Every relay in use, also while only two are connected. */
+  private all: string[] = [];
   /** Called when a broker (re)connects and has subscribed: messages sent while all were down were lost. */
   onUp: (() => void) | null = null;
   constructor() {
@@ -342,6 +355,11 @@ export class Relay {
     live.add(this);
     // A broker that takes messages but doesn't pass them on (it happens: overloaded, half-broken) is caught by
     // its own copy not coming back, and reconnected; the others carried the message meanwhile.
+    this.watch();
+    window.addEventListener('online', this.onOnline);
+  }
+  private watch() {
+    clearInterval(this.watchdog);
     let lastLook = Date.now();
     this.watchdog = setInterval(() => {
       const now = Date.now();
@@ -373,11 +391,38 @@ export class Relay {
           logNote('warn', `Relay not delivering, reconnecting: ${b.url}`);
         }
     }, 4000);
-    window.addEventListener('online', this.onOnline);
+  }
+  /** Away from the screen: two relays are enough, always the first ones of the list, so two resting devices still meet. */
+  rest(on: boolean) {
+    if (this.calm === on) return;
+    this.calm = resting = on;
+    clearInterval(this.narrowing);
+    if (on) {
+      clearInterval(this.watchdog);
+      this.waiting.clear();
+      this.narrow();
+      this.narrowing = window.setInterval(() => this.narrow(), 60_000);
+    } else {
+      this.connectTo(this.all);
+      this.watch();
+    }
+    for (const b of this.brokers) b.pace();
+  }
+  private calm = false;
+  private narrowing: number | undefined;
+  /** Down to two as soon as two are up; back to all of them when neither answers any more. */
+  private narrow() {
+    const up = this.brokers.filter((b) => b.ready && !b.stale()).map((b) => b.url);
+    if (up.length >= 2 && this.brokers.length > 2) this.connectTo(up.slice(0, 2));
+    else if (!up.length && this.brokers.length < this.all.length) this.connectTo(this.all);
   }
   private onOnline = () => this.check();
   /** Uses this list of relays from now on: new ones connect, ones no longer listed are closed. Live, no restart. */
   useBrokers(urls: string[]) {
+    this.all = urls;
+    if (!this.calm) this.connectTo(urls);
+  }
+  private connectTo(urls: string[]) {
     const keep = this.brokers.filter((b) => urls.includes(b.url));
     for (const b of this.brokers) if (!urls.includes(b.url)) (b.close(), this.waiting.delete(b));
     const have = new Set(keep.map((b) => b.url));
@@ -445,7 +490,7 @@ export class Relay {
     const bytes = enc.encode(JSON.stringify({ i: id, p: payload }));
     if (bytes.length > 60_000) return false;
     let any = false;
-    const track = this.handlers.has(topic);
+    const track = !resting && this.handlers.has(topic);
     for (const b of this.brokers) {
       const sent = b.publish(topic, bytes);
       any = sent || any;
@@ -508,7 +553,7 @@ export class Relay {
     this.deliver(topic, enc.encode(text));
   }
   urls() {
-    return this.brokers.map((b) => b.url);
+    return [...this.all];
   }
   private deliver(topic: string, payload: Uint8Array, from?: Broker, kept = false) {
     if (kept && this.checks.size) {
@@ -538,6 +583,8 @@ export class Relay {
     for (const b of this.brokers) b.close();
     this.handlers.clear();
     clearInterval(this.watchdog);
+    clearInterval(this.narrowing);
+    if (this.calm) resting = false;
     window.removeEventListener('online', this.onOnline);
     live.delete(this);
   }

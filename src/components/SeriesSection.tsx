@@ -1,10 +1,12 @@
 import { SourceImg } from './Cover';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { fetchMedia, peekMedia } from '../lib/anilist';
-import { nextInStory, peekStory, storyOf, type Season, type Story, type StoryEntry } from '../lib/seasons';
+import { fetchMedia, peekMedia, titleOf } from '../lib/anilist';
+import { nextInStory, peekStory, storyOf, type Kin, type Season, type Story, type StoryEntry } from '../lib/seasons';
+import { looseTie } from '../lib/story';
 import { cx } from '../lib/util';
 import { navigate } from '../nav';
 import { useAppState, watchedUpTo } from '../state';
+import { formName } from '../lib/world';
 import { ICheck, INext } from './icons';
 import { RowScroller } from './Row';
 import { Segmented } from './ui';
@@ -36,6 +38,15 @@ export function useStory(id: number): Story | null {
   return got && got.id === id && got.lang === lang ? got.story : saved;
 }
 
+/** The same, but a spin-off or side story of a comic gets the order of the comic it belongs to, with itself in it. */
+export function useWholeStory(id: number): Story | null {
+  const own = useStory(id);
+  const up = useStory(own?.parent ?? 0);
+  return up?.entries.some((e) => e.id === id) ? up : own;
+}
+/** A novel's line in a reading order. */
+const novelRow = (k: Kin): StoryEntry => ({ id: k.id, kind: 'spinoff', main: false, label: formName(k), title: titleOf(k), cover: k.cover, year: k.year, status: k.status, format: k.format, country: k.country, isAdult: k.isAdult });
+
 interface Group {
   name: string;
   items: Season[];
@@ -63,7 +74,18 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
   const seasons = (story?.seasons ?? []).filter(visible);
   const entries = (story?.entries ?? []).filter(visible);
   const main = entries.filter((e) => e.main);
-  const extras = entries.length - main.length;
+  // A comic's reading order has everything there is to read: the novels too, each where it came out.
+  const reading = useMemo(() => {
+    if (!manga || !story) return [];
+    const rows = [...story.entries.filter(visible)];
+    for (const k of (story.kin ?? []).filter((x) => x.type === 'MANGA' && x.format === 'NOVEL' && !looseTie(x.rel) && visible({ id: x.id, isAdult: x.isAdult })).sort((a, b) => a.date - b.date)) {
+      const at = rows.findIndex((e) => (e.year ?? 9999) > (k.year ?? 9999));
+      rows.splice(at < 0 ? rows.length : at, 0, novelRow(k));
+    }
+    return rows;
+  }, [story, manga, showAdult, id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const every = manga ? reading : entries;
+  const extras = every.length - main.length;
 
   // Bring the current season into view when the list is long (phones). Only sideways: the page stays put.
   useEffect(() => {
@@ -72,7 +94,7 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
     if (card && strip) strip.scrollLeft = card.offsetLeft - strip.clientWidth / 2 + card.offsetWidth / 2;
   }, [story, view, id]);
 
-  if (!story || (main.length < 2 && seasons.length < 2)) return null;
+  if (!story || (main.length < 2 && seasons.length < 2 && !(manga && every.length > 1))) return null;
   const groups = groupSeasons(seasons);
   const tabs = groups.length > 1 || seasons.length > 1;
   const shownView = tabs ? view : 'order';
@@ -99,9 +121,12 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
   const started = main.some((e) => seen(e) > 0);
   const upNext = started ? main.find((e) => !done(e) && e.status !== 'NOT_YET_RELEASED')?.id : undefined;
 
+  // One main story and things around it: they are what there is to see, so a few show at once.
+  const lone = main.length < 2;
   const count = (kind: string) => main.filter((e) => e.kind === kind).length;
   const summary = [
-    groups.length > 0 && `${groups.length} ${manga ? (groups.length > 1 ? 'parts' : 'part') : groups.length > 1 ? 'seasons' : 'season'}`,
+    lone && `Reading order · ${every.length} to read`,
+    !lone && groups.length > 0 && `${groups.length} ${manga ? (groups.length > 1 ? 'parts' : 'part') : groups.length > 1 ? 'seasons' : 'season'}`,
     ...Object.entries(ONE).map(([k, word]) => count(k) > 0 && `${count(k)} ${word}${count(k) > 1 ? 's' : ''}`),
   ].filter(Boolean);
   const state = (s?: string | null) => (s === 'NOT_YET_RELEASED' ? 'Upcoming' : s === 'RELEASING' ? (manga ? 'Publishing' : 'Airing') : '');
@@ -110,7 +135,9 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
     const last = items[items.length - 1];
     return [items[0].year, eps ? `${eps} eps` : null, state(last.status)].filter(Boolean).join(' · ');
   };
-  const list = all ? entries : main;
+  const few = every.slice(0, 4);
+  const list = all ? every : lone ? (every.length < 6 || few.some((e) => e.id === id) ? every.slice(0, every.length < 6 ? 5 : 4) : [...few.slice(0, 3), ...every.filter((e) => e.id === id)]) : main;
+  const hidden = every.length - list.length;
 
   return (
     <section className="seasons glass" aria-label={manga ? 'Series' : 'Seasons'} ref={boxRef}>
@@ -189,19 +216,20 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
         <>
           <ol className="story-list">
             {list.map((e) => {
+              const here = e.id === id;
               const n = seen(e);
               const t = total(e);
               const fin = done(e);
               const at = main.indexOf(e);
               return (
                 <li key={e.id}>
-                  <button className={cx('story-row', e.id === id && 'on', !e.main && 'side', fin && 'fin')} aria-current={e.id === id} onPointerEnter={() => warm(e.id)} onClick={() => go(e.id)}>
+                  <button className={cx('story-row', here && 'on', !e.main && 'side', fin && 'fin')} aria-current={here} onPointerEnter={() => warm(e.id)} onClick={() => go(e.id)}>
                     <span className="story-no">{fin ? <ICheck size={14} /> : at >= 0 ? at + 1 : '·'}</span>
                     <SourceImg src={e.cover} wide={38} none={<i className="story-ph" />} />
                     <span className="story-text">
                       <b>{e.title}</b>
                       <small>
-                        {[e.year ?? null, t ? (t === 1 && !manga ? (e.duration ? `${e.duration} min` : '1 episode') : `${t} ${manga ? 'chapters' : 'episodes'}`) : null, state(e.status) || null, !fin && n > 0 ? `${n} ${manga ? 'read' : 'watched'}` : null].filter(Boolean).join(' · ')}
+                        {[e.year ?? null, t ? (t === 1 && !manga ? (e.duration ? `${e.duration} min` : '1 episode') : `${t} ${manga ? (t === 1 ? 'chapter' : 'chapters') : 'episodes'}`) : null, state(e.status) || null, !fin && n > 0 ? `${n} ${manga ? 'read' : 'watched'}` : null].filter(Boolean).join(' · ')}
                       </small>
                     </span>
                     {e.id === upNext && <span className="story-tag next">Up next</span>}
@@ -211,9 +239,10 @@ export function SeriesSection({ id, manga, story, progress }: { id: number; mang
               );
             })}
           </ol>
-          {extras > 0 && (
+          {manga && every.some((e) => !e.main) && (all || lone) && <p className="muted small story-hint">The numbers are the main story, in the order to read it. The rest is extra: read it whenever you like, best after the part it stands next to.</p>}
+          {(hidden > 0 || (all && extras > 0 && every.length > 6)) && (
             <button className="btn sm glass story-more" onClick={() => setAll(!all)}>
-              {all ? 'Only the main story' : `Show ${extras} side ${extras > 1 ? 'stories' : 'story'}, recaps and spin-offs`}
+              {all ? (lone ? 'Show fewer' : 'Only the main story') : lone ? `Show ${hidden} more` : manga ? `Show ${extras} side ${extras > 1 ? 'stories' : 'story'}, novels and spin-offs` : `Show ${extras} side ${extras > 1 ? 'stories' : 'story'}, recaps and spin-offs`}
             </button>
           )}
         </>

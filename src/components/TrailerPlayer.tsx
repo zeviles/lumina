@@ -1,3 +1,4 @@
+import { SourceImg } from './Cover';
 // Trailer player with Lumina's own controls. YouTube's player runs underneath with its interface switched off and
 // cropped away; it's driven over postMessage (the IFrame API protocol), and the artwork covers it whenever it's
 // paused or finished so YouTube's pause screen ("More videos") never shows.
@@ -112,7 +113,7 @@ export function TrailerPlayer({ id, cover, onFail }: { id: string; cover?: strin
           onLoad={hello}
         />
       </div>
-      {cover && <img className="tplayer-art" src={cover} alt="" />}
+      {cover && <SourceImg className="tplayer-art" src={cover} wide={1600} none={null} />}
       <button className="tplayer-hit" onClick={toggle} onDoubleClick={fullscreen} aria-label={playing ? 'Pause' : 'Play'}>
         {!ready || state === 3 ? (
           <span className="trailer-spin" aria-hidden />

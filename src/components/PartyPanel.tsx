@@ -1,3 +1,5 @@
+import { Avatar } from './Cover';
+import { streamOnDiscord } from '../lib/discord';
 import { useEffect, useRef, useState } from 'react';
 import { backToScreening, endParty, getParty, joinParty, kickMember, leaveParty, PARTY_MAX, sendChat, setPartyLocked, startParty, usePartyState } from '../lib/party';
 import { updateSettings, useAppState } from '../state';
@@ -69,6 +71,15 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
             Watch with up to {PARTY_MAX - 1} friends, in sync. Everyone streams from their own sources, and each person's AniList
             updates as they watch.
           </p>
+          {window.lumina.streamOnDiscord && (
+            <p className="muted small">
+              Friends without Lumina?{' '}
+              <button className="link" onClick={() => void streamOnDiscord()}>
+                Stream on Discord
+              </button>{' '}
+              and choose Lumina under Applications.
+            </p>
+          )}
           {!auth && (
             <label className="party-field">
               <span>Your name</span>
@@ -138,7 +149,7 @@ export function PartyPanel({ onClose, compact }: { onClose?: () => void; compact
           <div className="party-members">
             {p.members.map((m) => (
               <div key={m.seat ?? m.id} className={cx('party-member', m.away && 'away')}>
-                {m.avatar ? <img src={m.avatar} alt="" referrerPolicy="no-referrer" /> : <span className="party-ava">{m.name.slice(0, 1).toUpperCase()}</span>}
+                <Avatar src={m.avatar} none={<span className="party-ava">{m.name.slice(0, 1).toUpperCase()}</span>} />
                 <span className="party-name">
                   {m.name}
                   {m.id === p.myId ? ' (you)' : ''}

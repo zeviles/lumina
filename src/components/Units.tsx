@@ -13,11 +13,11 @@ import { takePartyJump } from '../lib/party';
 import { episodeLabel, episodeMarks, episodeMeta, type EpisodeMarks, isGenericEpisodeTitle, peekEpisodeMeta, type EpisodeMetaMap } from '../lib/episodeMeta';
 import { toast } from '../lib/toast';
 import { cx } from '../lib/util';
-import { useAppState } from '../state';
+import { updateSettings, useAppState } from '../state';
 import type { ExtChapter, ExtEpisode } from '../types';
 import { ErrorBox, Spinner } from './ui';
 import { SeriesDialog } from './SeriesDialog';
-import { IBook, ICheck, IDownload, IPlay, IRefresh, ISearch } from './icons';
+import { IBook, ICheck, IDownload, IGrid, IMenu, IPlay, IRefresh, ISearch } from './icons';
 import type { DownloadTask } from '../types';
 import type { Media } from '../lib/anilist';
 import { useVolumeData, volumeCover, volumeOf } from '../lib/volumes';
@@ -97,6 +97,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
   const audio = useAppState((s) => s.settings.audio);
   const watch = useAppState((s) => s.watch);
   const hideSpoilers = useAppState((s) => s.settings.hideSpoilers);
+  const numbers = useAppState((s) => s.settings.epView) === 'grid';
   // Last time's list shows at once (fast on a slow connection); the fresh one replaces it.
   const [episodes, setEpisodes] = useListOf(`${t.extId}|${t.itemId}|${audio}`, () => sortByNumber(peekSaved<ExtEpisode[]>(cacheKeys.episodes(t.extId, t.itemId, audio))));
   const [error, setError] = useState('');
@@ -276,9 +277,43 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
             <IDownload size={14} /> Unwatched
           </button>
         )}
+        <div className="spacer" />
+        <div className="view-pick" role="group" aria-label="View">
+          <button className={cx('icon-btn', !numbers && 'on')} onClick={() => updateSettings({ epView: 'list' })} title="With pictures" aria-pressed={!numbers}>
+            <IMenu size={16} />
+          </button>
+          <button className={cx('icon-btn', numbers && 'on')} onClick={() => updateSettings({ epView: 'grid' })} title="Numbers only" aria-pressed={numbers}>
+            <IGrid size={16} />
+          </button>
+        </div>
       </div>
       {dlOpen && <SeriesDialog kind="anime" media={media} open={{ ...t, units: episodes }} unseenOnly={dlOpen === 'unseen'} onClose={() => setDlOpen(null)} />}
-      <div className="ep-grid">
+      {numbers && (
+        <div className="ep-numbers">
+          {(shown ?? episodes).map((ep, i) => {
+            const w = watch[`${t.mediaId}:${ep.number}`];
+            const watched = past(ep.number, t.progress) || !!w?.c;
+            const part = w && w.d > 0 && !watched ? Math.min(100, (w.t / w.d) * 100) : 0;
+            const filler = ep.filler || marks[ep.number] === 'filler';
+            const name = episodeLabel(hideSpoilers && !watched ? undefined : ep.title, ep.number);
+            return (
+              <button
+                key={ep.id}
+                className={cx('ep-no glass', watched && 'watched', i === main.i && 'next', filler && 'filler', ep.audio && !ep.audio.includes(audio) && 'dim')}
+                title={`${name}${watched ? ' · watched' : ''}${filler ? ' · filler' : ''}`}
+                aria-label={`${name}${watched ? ', watched' : ''}${filler ? ', filler' : ''}`}
+                onClick={() => play(i)}
+                onPointerEnter={(e) => e.pointerType === 'mouse' && warm(ep, 180)}
+                onPointerLeave={() => clearTimeout(warmTimer.current)}
+              >
+                {ep.number}
+                {part > 0 && <span style={{ width: `${part}%` }} />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {!numbers && <div className="ep-grid">
         {(shown ?? episodes).map((ep, i) => {
           const w = watch[`${t.mediaId}:${ep.number}`];
           const watched = past(ep.number, t.progress) || !!w?.c;
@@ -317,7 +352,7 @@ export function EpisodeList({ t, media }: { t: UnitTarget; media?: Media }) {
             </div>
           );
         })}
-      </div>
+      </div>}
     </>
   );
 }

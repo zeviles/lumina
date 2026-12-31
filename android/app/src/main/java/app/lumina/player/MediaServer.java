@@ -23,8 +23,8 @@ final class MediaServer {
     private final SegAhead ahead = new SegAhead(headerSets);
     final Pictures pictures;
     int port;
-    /** Covers have a port of their own: a page loads at most 6 things at once per address. */
-    int coverPort;
+    /** Covers have ports of their own: a page loads at most 6 things at once per address, so three make it 18. */
+    final int[] coverPorts = new int[3];
 
     MediaServer(File dlRoot, File cacheDir) {
         this.dlRoot = dlRoot;
@@ -37,9 +37,11 @@ final class MediaServer {
         server = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
         port = server.getLocalPort();
         listen(server);
-        ServerSocket second = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
-        coverPort = second.getLocalPort();
-        listen(second);
+        for (int i = 0; i < coverPorts.length; i++) {
+            ServerSocket more = new ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"));
+            coverPorts[i] = more.getLocalPort();
+            listen(more);
+        }
         return port;
     }
 
@@ -158,7 +160,7 @@ final class MediaServer {
         for (int hops = 0; hops < 6; hops++) {
             c = (HttpURLConnection) u.openConnection();
             c.setInstanceFollowRedirects(false);
-            c.setConnectTimeout(15000);
+            c.setConnectTimeout(7000); // whoever asks tries again
             c.setReadTimeout(30000);
             c.setRequestProperty("User-Agent", userAgent);
             if (headers != null) for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
@@ -258,12 +260,18 @@ final class MediaServer {
                 return;
             }
         }
-        HttpURLConnection c;
-        try {
-            c = open(target, headers, req.get("range"));
-        } catch (IOException e) {
-            writeText(out, 502, String.valueOf(e.getMessage()), "text/plain");
-            return;
+        HttpURLConnection c = null;
+        for (int go = 0; c == null; go++) {
+            try {
+                c = open(target, headers, req.get("range"));
+            } catch (IOException e) {
+                // The line broke for a moment: asked again. A site that doesn't exist or refuses is not.
+                if (go >= 3 || e instanceof java.net.UnknownHostException || e instanceof javax.net.ssl.SSLHandshakeException) {
+                    writeText(out, 502, String.valueOf(e.getMessage()), "text/plain");
+                    return;
+                }
+                Thread.sleep(300 + 700L * go);
+            }
         }
         int code = c.getResponseCode();
         InputStream body = code >= 400 ? c.getErrorStream() : c.getInputStream();
@@ -299,10 +307,65 @@ final class MediaServer {
         }
         writeHead(out, code, h);
         if (head || body == null) return;
+        carryOn(c, body, target, headers, out);
+    }
+
+    private static final java.util.regex.Pattern RANGE = java.util.regex.Pattern.compile("bytes (\\d+)-(\\d+)/(\\d+)");
+
+    /**
+     * Passes a file on. When the line breaks (or nothing arrives for a while) the rest is asked for from where it
+     * stopped, and the player never notices. Only where the server can say it is the same file. Same as carryOn in main.ts.
+     */
+    private static void carryOn(HttpURLConnection c, InputStream body, String url, Map<String, String> headers, OutputStream out) throws Exception {
+        int code = c.getResponseCode();
+        java.util.regex.Matcher m = RANGE.matcher(String.valueOf(c.getHeaderField("Content-Range")));
+        boolean part = code == 206 && m.matches();
+        long length = c.getContentLengthLong();
+        long at = part ? Long.parseLong(m.group(1)) : 0, end = part ? Long.parseLong(m.group(2)) : length - 1;
+        String total = part ? m.group(3) : String.valueOf(length);
+        boolean can = end >= at && (part || (code == 200 && "bytes".equalsIgnoreCase(c.getHeaderField("Accept-Ranges"))));
+        String tag = c.getHeaderField("ETag");
         byte[] buf = new byte[64 * 1024];
-        int n;
-        try (InputStream is = body) {
-            while ((n = is.read(buf)) != -1) out.write(buf, 0, n);
+        int broke = 0;
+        InputStream is = body;
+        try {
+            if (can) c.setReadTimeout(8000);
+            while (true) {
+                int n = -1;
+                if (is != null) {
+                    try {
+                        n = is.read(buf);
+                    } catch (IOException e) {
+                        if (!can) throw e;
+                    }
+                }
+                if (n > 0) {
+                    broke = 0;
+                    at += n;
+                    out.write(buf, 0, n); // the player went away: this throws, and that is the end of it
+                    continue;
+                }
+                if (!can || at > end) return;
+                c.disconnect();
+                is = null;
+                if (++broke > 6) throw new IOException("The video stopped halfway");
+                out.flush();
+                Thread.sleep(Math.min(2500, 250L * broke * broke));
+                try {
+                    c = open(url, headers, "bytes=" + at + "-" + end);
+                } catch (IOException e) {
+                    continue;
+                }
+                int s = c.getResponseCode();
+                String now = c.getHeaderField("ETag");
+                if (s == 206 && ("bytes " + at + "-" + end + "/" + total).equals(c.getHeaderField("Content-Range")) && (tag == null || now == null || tag.equals(now))) {
+                    c.setReadTimeout(8000);
+                    is = c.getInputStream();
+                } else if (s < 500 && s != 429) throw new IOException("The video stopped halfway");
+            }
+        } finally {
+            c.disconnect();
+            if (is != null) is.close();
         }
     }
 

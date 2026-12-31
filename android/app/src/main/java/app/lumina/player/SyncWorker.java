@@ -19,7 +19,6 @@ import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -64,7 +63,7 @@ public class SyncWorker extends Worker {
         WorkManager wm = WorkManager.getInstance(ctx);
         synchronized (FILES) {
             if (!on) {
-                for (String f : new String[] {"job", "send", "got"}) file(ctx, f).delete();
+                for (String f : new String[] {"job", "send", "got", "rest"}) file(ctx, f).delete();
                 wm.cancelUniqueWork(PERIODIC);
                 wm.cancelUniqueWork(ONCE);
                 return;
@@ -91,10 +90,28 @@ public class SyncWorker extends Worker {
             ExistingWorkPolicy.REPLACE,
             new OneTimeWorkRequest.Builder(SyncWorker.class)
                 .setConstraints(net)
+                .addTag(ONCE)
                 .setInitialDelay(2, TimeUnit.SECONDS)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
         );
+    }
+
+    /**
+     * How long to leave the radio alone. Every quarter of an hour while the other devices change something, and longer
+     * the longer nothing does; hours when the battery is low or saved, and no waiting on a charger.
+     */
+    private static long restFor(Context ctx, int same) {
+        long wait = new long[] {14, 28, 58, 118}[Math.min(3, Math.max(0, same))];
+        try {
+            android.os.BatteryManager b = ctx.getSystemService(android.os.BatteryManager.class);
+            android.os.PowerManager p = ctx.getSystemService(android.os.PowerManager.class);
+            if (b.isCharging()) wait = 14;
+            else if (p.isPowerSaveMode() || b.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY) <= 20) wait = 238;
+        } catch (Exception ignored) {
+            /* not said: the ordinary pace */
+        }
+        return wait * 60_000L;
     }
 
     /** What was fetched while the app was away, once: [{topic, text}]. */
@@ -128,27 +145,60 @@ public class SyncWorker extends Worker {
             JSONArray relays = job.optJSONArray("relays");
             JSONArray fetch = job.optJSONArray("fetch");
             if (relays == null || relays.length() == 0) return Result.success();
-            boolean due = send != null && System.currentTimeMillis() - send.optLong("at") > RENEW_MS;
+            long t = System.currentTimeMillis();
+            boolean due = send != null && t - send.optLong("at") > RENEW_MS;
+            JSONObject rest;
+            synchronized (FILES) {
+                String r = read(ctx, "rest");
+                rest = r == null ? new JSONObject() : new JSONObject(r);
+            }
+            // Just left the app: only when there is something to leave, or the last look was a while ago.
+            boolean left = getTags().contains(ONCE);
+            long since = t - rest.optLong("at");
+            if (!due && since >= 0 && since < (left ? 10 * 60_000L : restFor(ctx, rest.optInt("same")))) return Result.success();
+            // No answer again and again (a network without internet): the next regular look is soon enough.
+            if (getRunAttemptCount() > 3) return Result.success();
             JSONArray out = due ? send.getJSONArray("list") : new JSONArray();
             // The last piece is always asked for again: relays forget without a word, a restart is enough.
-            JSONArray left = send == null ? new JSONArray() : send.getJSONArray("list");
-            JSONObject mine = left.length() > 0 ? left.optJSONObject(left.length() - 1) : null;
+            JSONArray pieces = send == null ? new JSONArray() : send.getJSONArray("list");
+            JSONObject mine = pieces.length() > 0 ? pieces.optJSONObject(pieces.length() - 1) : null;
 
             // Relay names some providers' DNS won't find are looked up over encrypted DNS (FallbackDns).
             OkHttpClient http = new OkHttpClient.Builder().dns(app.lumina.apkhost.FallbackDns.INSTANCE).connectTimeout(12, TimeUnit.SECONDS).readTimeout(0, TimeUnit.SECONDS).build();
             List<Link> links = new ArrayList<>();
-            for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch, mine));
+            // Something to leave goes to every relay at once. Just looking takes one of them: another one each time, and the next
+            // only if that one doesn't answer or has forgotten us.
+            int turn = rest.optInt("turn");
+            if (due) for (int i = 0; i < relays.length(); i++) links.add(new Link(http, relays.getString(i), out, fetch, mine));
+            else for (int i = 0; i < Math.min(4, relays.length()); i++) {
+                Link l = new Link(http, relays.getString((turn + i) % relays.length()), out, fetch, mine);
+                links.add(l);
+                l.done.await(12, TimeUnit.SECONDS);
+                l.stop();
+                if (l.sent && (mine == null || l.kept)) break;
+            }
             long end = System.currentTimeMillis() + 30_000;
+            // One relay that never answers must not keep the radio on: with two that keep it, the others get five more seconds.
+            for (long two = 0; System.currentTimeMillis() < end; Thread.sleep(200)) {
+                int open = 0;
+                int have = 0;
+                for (Link l : links) {
+                    if (l.done.getCount() > 0) open++;
+                    if (l.kept) have++;
+                }
+                if (open == 0) break;
+                if (have >= 2 && two == 0) two = System.currentTimeMillis();
+                if (two > 0 && System.currentTimeMillis() - two > 5000) break;
+            }
             boolean any = false;
             boolean kept = false;
             Map<String, Set<String>> got = new LinkedHashMap<>();
             for (Link l : links) {
-                l.done.await(Math.max(0, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
                 l.stop();
                 any |= l.sent;
                 kept |= l.kept;
                 synchronized (l.got) {
-                    for (Map.Entry<String, String> e : l.got.entrySet()) got.computeIfAbsent(e.getKey(), k -> new HashSet<>()).add(e.getValue());
+                    for (Map.Entry<String, String> e : l.got.entrySet()) got.computeIfAbsent(e.getKey(), k -> new java.util.TreeSet<>()).add(e.getValue());
                 }
             }
             http.dispatcher().executorService().shutdown();
@@ -175,7 +225,11 @@ public class SyncWorker extends Worker {
                         all.put(new JSONObject().put("topic", topic).put("text", text));
                     }
                 }
-                if (all.length() > 0 && file(ctx, "job").exists()) write(ctx, "got", all.toString());
+                String text = all.toString();
+                boolean news = text.hashCode() != rest.optInt("hash");
+                // Nothing new: the app has it already, or it still lies here from last time.
+                if (news && all.length() > 0 && file(ctx, "job").exists()) write(ctx, "got", text);
+                write(ctx, "rest", new JSONObject().put("at", t).put("turn", (turn + 1) % relays.length()).put("hash", text.hashCode()).put("same", news || left ? 0 : rest.optInt("same") + 1).toString());
             }
             // Some relays take a message and forget it: only one that gives it back counts.
             return again || (due && out.length() > 0 && !kept) ? Result.retry() : Result.success();
@@ -297,7 +351,7 @@ public class SyncWorker extends Worker {
                 // Kept messages can trail the ping's answer a little.
                 new Thread(() -> {
                     try {
-                        Thread.sleep(4000);
+                        Thread.sleep(out.length() > 0 ? 4000 : 2000);
                     } catch (InterruptedException ignored) {
                         /* stopping anyway */
                     }

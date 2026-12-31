@@ -24,6 +24,7 @@ export interface StoryNode {
   startDate?: { year?: number | null; month?: number | null; day?: number | null } | null;
   title: StoryTitle;
   synonyms?: string[] | null;
+  countryOfOrigin?: string | null;
   coverImage?: { large?: string | null } | null;
   relations?: { edges: { relationType: string; node: StoryNode }[] };
 }
@@ -60,6 +61,7 @@ export interface StoryEntry {
   duration?: number | null;
   status?: string | null;
   format?: string | null;
+  country?: string | null;
   isAdult?: boolean;
   /** For a recap or another version: the season it retells. */
   of?: number;
@@ -70,7 +72,30 @@ export interface Story {
   seasons: Season[];
   /** Everything, in watch order: seasons with the films, OVAs and specials where they belong. */
   entries: StoryEntry[];
+  /** The same story in other forms, and what is loosely tied to it: the manga of an anime, novels, crossovers. */
+  kin?: Kin[];
+  /** A comic that hangs off a bigger one (a spin-off, a side story): the main one. */
+  parent?: number;
 }
+/** Something tied to the series that isn't part of its own watch or reading order. */
+export interface Kin {
+  id: number;
+  type: 'ANIME' | 'MANGA';
+  format?: string | null;
+  country?: string | null;
+  /** How it's tied to it, in AniList's words (ADAPTATION, SPIN_OFF, CHARACTER…). */
+  rel: string;
+  title: StoryTitle;
+  cover?: string;
+  year?: number | null;
+  /** 20130821, for putting novels in their place. */
+  date: number;
+  status?: string | null;
+  popularity?: number | null;
+  isAdult?: boolean;
+}
+/** What a comic is called where it comes from. */
+export const comicName = (country?: string | null) => (country === 'KR' ? 'Manhwa' : country === 'CN' || country === 'TW' || country === 'HK' ? 'Manhua' : 'Manga');
 
 const SEASON_FORMATS = new Set(['TV', 'TV_SHORT', 'ONA']);
 const CHAIN = new Set(['PREQUEL', 'SEQUEL']);
@@ -272,7 +297,7 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
   if (startsAt === 2) chosen = [...list.slice(0, list.indexOf(chosen[0])).filter((n) => SEASON_FORMATS.has(n.format ?? '') && (n.episodes ?? 0) > 3), ...chosen];
 
   const first = chosen[0] ?? list[0] ?? start;
-  const shown = (n: StoryNode) => titleOf(n.title) || n.title.romaji || '';
+  const shown = (n: StoryNode) => (titleOf(n.title) || n.title.romaji || '').trim();
   const firstNames = [first.title.english, first.title.romaji, shown(first)].filter((t): t is string => !!t);
   const arcOf = (n: StoryNode) => {
     const t = shown(n);
@@ -289,10 +314,15 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
 
   const seasons: (Season & { no: number; named: boolean })[] = [];
   let count = 0;
+  // Comics that count their own parts ("JoJo … Part 7–Steel Ball Run"): those numbers are the ones people know. What
+  // came out in between without one isn't a part.
+  const stated = new Map(manga ? chosen.flatMap((n) => [n.title.english, n.title.romaji, ...(n.synonyms ?? [])].flatMap((t) => (/\bpart\s*(\d{1,2})\b/i.exec(t ?? '')?.[1] ? [[n.id, Number(/\bpart\s*(\d{1,2})\b/i.exec(t!)![1])] as const] : [])).slice(0, 1)) : []);
+  const theirs = stated.size > 2 && stated.size * 2 > chosen.length && new Set(stated.values()).size === stated.size;
   chosen.forEach((n, i) => {
     const x: Numbers = i ? numbersOf(n, first, chosen[i - 1]) : { sure: false, sureP: false };
     const prev = seasons[seasons.length - 1];
-    const arc = i ? arcOf(n) : undefined;
+    // ("Tokyo Ghoul:re": two letters say nothing by themselves.)
+    const arc = i ? ((a) => (manga && a && a.length < 3 ? undefined : a))(arcOf(n)) : undefined;
     const base = {
       id: n.id,
       arc,
@@ -304,7 +334,9 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
     };
     if (manga) {
       count++;
-      seasons.push({ ...base, label: `Part ${count}`, group: `Part ${count}`, no: count, named: false });
+      const no = theirs ? stated.get(n.id) : count;
+      const label = no ? `Part ${no}` : comicName(n.countryOfOrigin);
+      seasons.push({ ...base, label, group: no ? label : base.title, no: count, named: false });
       return;
     }
     const sameSeason = !x.season || x.season === count || (!x.sure && x.season < count);
@@ -369,6 +401,16 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
                 : rel === 'SIDE_STORY' && (n.format === 'TV' || manga)
                   ? 'spinoff'
                   : 'short';
+  const comic = comicName(first.countryOfOrigin);
+  /** Comics: said the way a reading order says it. Anime keeps its own words. */
+  const extraLabel = (n: StoryNode, rel: string): string | undefined => {
+    if (!manga) return undefined;
+    if (rel === 'SIDE_STORY') return 'Side story';
+    if (rel === 'PARENT' && (n.popularity ?? 0) <= (first.popularity ?? 0)) return 'Spin-off';
+    // A one shot from before it is what the series grew out of; a later one is somebody's own take on it.
+    if (rel === 'ALTERNATIVE') return n.format === 'ONE_SHOT' && dateOf(n) < dateOf(first) ? 'First version' : 'Other version';
+    return rel === 'CHAIN' && n.format !== 'ONE_SHOT' ? comic : undefined;
+  };
   const entries = new Map<number, StoryEntry>();
   const everything = inOrder([...chosen, ...[...other.values()].map((o) => o.n)]);
   for (const n of everything) {
@@ -379,7 +421,7 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
       id: n.id,
       kind,
       main: !!s || rel === 'CHAIN',
-      label: s?.label ?? (kind === 'recap' ? 'Recap' : kind === 'version' ? 'Other version' : kind === 'spinoff' ? (rel === 'PARENT' ? 'Main series' : 'Spin-off') : kind === 'short' && n.episodes === 1 ? 'Special' : LABEL[n.format ?? ''] ?? 'Extra'),
+      label: (manga && s && seasons.length === 1 ? 'Main story' : s?.label) ?? extraLabel(n, rel) ?? (kind === 'recap' ? 'Recap' : kind === 'version' ? 'Other version' : kind === 'spinoff' ? (rel === 'PARENT' ? 'Main series' : 'Spin-off') : kind === 'short' && n.episodes === 1 ? 'Special' : LABEL[n.format ?? ''] ?? 'Extra'),
       title: shown(n),
       cover: n.coverImage?.large ?? undefined,
       year: n.seasonYear ?? n.startDate?.year ?? null,
@@ -388,6 +430,7 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
       duration: n.duration ?? null,
       status: n.status ?? null,
       format: n.format ?? null,
+      country: n.countryOfOrigin ?? null,
       isAdult: !!n.isAdult,
       of: other.get(n.id)?.of,
     });
@@ -395,10 +438,46 @@ export function buildStory(nodes: Map<number, StoryNode>, id: number, titleOf: (
   return { name: shown(first), seasons: seasons.map(({ no: _no, named: _named, ...s }) => s), entries: [...entries.values()] };
 }
 
+/** The links worth showing around a series, the closest first. */
+const TIES: Record<string, number> = { ADAPTATION: 0, SOURCE: 0, SEQUEL: 1, PREQUEL: 1, ALTERNATIVE: 2, SIDE_STORY: 3, PARENT: 3, SPIN_OFF: 4, SUMMARY: 5, COMPILATION: 5, CONTAINS: 5, OTHER: 7, CHARACTER: 8 };
+export const looseTie = (rel: string) => (TIES[rel] ?? 9) >= 7;
+/** Everything AniList ties to the main entries of a series that isn't in its own order already. */
+export function kinOf(nodes: Map<number, StoryNode>, story: Story): Kin[] {
+  const have = new Set(story.entries.map((e) => e.id));
+  const out = new Map<number, Kin>();
+  const add = (n: StoryNode, rel: string) => {
+    if (!(rel in TIES) || have.has(n.id) || n.format === 'MUSIC' || !(n.title.romaji || n.title.english || n.title.native)) return;
+    const cur = out.get(n.id);
+    if (cur && TIES[cur.rel] <= TIES[rel]) return;
+    out.set(n.id, { id: n.id, type: n.type === 'MANGA' ? 'MANGA' : 'ANIME', format: n.format, country: n.countryOfOrigin, rel, title: n.title, cover: n.coverImage?.large ?? undefined, year: n.seasonYear ?? n.startDate?.year ?? null, date: dateOf(n), status: n.status, popularity: n.popularity, isAdult: !!n.isAdult });
+  };
+  for (const e of story.entries.filter((x) => x.main).slice(0, 14))
+    for (const { relationType, node } of nodes.get(e.id)?.relations?.edges ?? []) {
+      add(node, relationType);
+      // The manga of the anime goes on in a second one; the novel both come from has a manga too.
+      if (TIES[relationType] === 0)
+        for (const x of nodes.get(node.id)?.relations?.edges ?? []) if (CHAIN.has(x.relationType) || x.relationType === 'ADAPTATION') add(x.node, 'ADAPTATION');
+    }
+  // The full shows and comics in the order they came out, then films and specials; the loose ends by how known they are.
+  const full = (k: Kin) => (k.format === 'TV' || k.format === 'MANGA' ? 0 : 1);
+  return [...out.values()].sort((a, b) => TIES[a.rel] - TIES[b.rel] || (TIES[a.rel] ? (b.popularity ?? 0) - (a.popularity ?? 0) : full(a) - full(b) || (a.date || 99999999) - (b.date || 99999999))).slice(0, 30);
+}
+/** The main comic a spin-off or side story belongs to: the one AniList calls its parent, when more people read that. */
+export function mainOf(nodes: Map<number, StoryNode>, id: number): number | undefined {
+  const n = nodes.get(id);
+  if (!n || kindOf(n) !== 'manga') return undefined;
+  return (n.relations?.edges ?? [])
+    .filter((e) => e.relationType === 'PARENT' && kindOf(e.node) === 'manga' && !skipped(e.node) && (e.node.popularity ?? 0) > (n.popularity ?? 0))
+    .sort((a, b) => (b.node.popularity ?? 0) - (a.node.popularity ?? 0))[0]?.node.id;
+}
+
 /** What to watch after `id`: the next entry of the story that's out. Recaps, side stories and spin-offs are skipped. */
 export function nextInStory(story: Story, id: number, allowed: (e: StoryEntry) => boolean = () => true): StoryEntry | null {
   const here = story.entries.findIndex((e) => e.id === id);
   if (here < 0 || story.entries[here].status === 'RELEASING') return null; // still going: its next episode comes first
+  const e = story.entries[here];
+  // Comics: after the one shot a series grew out of comes the series; after a spin-off, nothing follows by itself.
+  if (!e.main && (e.format === 'MANGA' || e.format === 'ONE_SHOT')) return story.entries.find((x) => x.id === e.of && x.main && x.status !== 'NOT_YET_RELEASED' && allowed(x)) ?? null;
   // After a film that retells a season (Mugen Train) comes what follows that season, not the same story again.
   const at = Math.max(here, story.entries.findIndex((e) => e.id === story.entries[here].of));
   return story.entries.slice(at + 1).find((e) => e.main && e.status !== 'NOT_YET_RELEASED' && allowed(e)) ?? null;

@@ -1,3 +1,4 @@
+import { Avatar } from './components/Cover';
 import { useProfilePic } from './lib/profile';
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { sweepLinks } from './lib/savedLinks';
@@ -13,12 +14,14 @@ import { createPortal } from 'react-dom';
 
 /** Overlays go to the app root, so the top bar's stacking context can't trap them under the tab bar. */
 const overlay = (node: ReactNode) => createPortal(node, document.querySelector('.app') ?? document.body);
-import { cameBack, closePlayer, closeReader, goBack, handleBack, keptOf, navigate, onLeave, routeId, usePlayer, useReader, useRoute, useCanGoBack, type Route } from './nav';
+import { cameBack, closePlayer, closeReader, closeRecap, goBack, handleBack, keptOf, navigate, onLeave, routeId, usePlayer, useReader, useRecap, useRoute, useCanGoBack, type Route } from './nav';
 import { getState, updateSettings, useAppState } from './state';
-import { toast, useToasts, dismissToast } from './lib/toast';
+import { toast } from './lib/toast';
+import { Toasts } from './components/Toasts';
 import { cx } from './lib/util';
 import { flushPendingSync } from './lib/anilist';
 import { checkLibraryUpdates, pushWatchList } from './lib/library';
+import { checkReminders, pushReminders } from './lib/reminders';
 import { autoUpdateExtensions, extUpdates, useRepoData } from './lib/repos';
 import { refreshTitleIndex } from './lib/titleIndex';
 import { clearSearchCaches } from './lib/smartSearch';
@@ -43,6 +46,7 @@ const pages = {
   settings: () => import('./pages/Settings'),
   sources: () => import('./pages/Sources'),
   activity: () => import('./pages/Activity'),
+  stats: () => import('./pages/Stats'),
 };
 const Search = lazy(() => pages.search().then((m) => ({ default: m.Search })));
 const Library = lazy(() => pages.library().then((m) => ({ default: m.Library })));
@@ -54,10 +58,12 @@ const Browse = lazy(() => pages.sources().then((m) => ({ default: m.Browse })));
 const SourceCatalog = lazy(() => pages.sources().then((m) => ({ default: m.SourceCatalog })));
 const SourceItemPage = lazy(() => pages.sources().then((m) => ({ default: m.SourceItemPage })));
 const History = lazy(() => pages.activity().then((m) => ({ default: m.History })));
+const Stats = lazy(() => pages.stats().then((m) => ({ default: m.Stats })));
+const RecapLayer = lazy(() => import('./components/Recap').then((m) => ({ default: m.RecapLayer })));
 const Updates = lazy(() => pages.activity().then((m) => ({ default: m.Updates })));
 setTimeout(() => {
   // The likeliest next pages first, one after another, so they don't compete with what Home is loading.
-  const order = [pages.anime, pages.search, pages.library, pages.sources, pages.settings, pages.extensions, pages.activity, pages.downloads];
+  const order = [pages.anime, pages.search, pages.library, pages.sources, pages.settings, pages.extensions, pages.activity, pages.downloads, pages.stats];
   void order.reduce((p, load) => p.then(() => load().then(() => {}, () => {})), Promise.resolve());
 }, 3000);
 // The player (with hls.js) and the reader load on first use, so the app starts faster. They are
@@ -87,6 +93,7 @@ const StaffPage = lazy(() => import('./pages/People').then((m) => ({ default: m.
 import {
   IBack,
   IBell,
+  IChart,
   IClock,
   ICompass,
   IDownload,
@@ -117,7 +124,7 @@ const NAV: NavItem[] = [
   { route: { name: 'settings' }, label: 'Settings', icon: ISettings, mobile: true },
   { route: { name: 'news' }, label: 'News', icon: INews },
 ];
-const SECTION: Partial<Record<Route['name'], Route['name']>> = { source: 'browse', sourceItem: 'browse', anime: 'search', cast: 'search', character: 'search', staff: 'search' };
+const SECTION: Partial<Record<Route['name'], Route['name']>> = { stats: 'history', source: 'browse', sourceItem: 'browse', anime: 'search', cast: 'search', character: 'search', staff: 'search' };
 
 /** Applies the appearance settings as CSS variables. */
 function useAppearance(): string[] {
@@ -208,10 +215,14 @@ function useBackgroundJobs() {
       if (s.settings.autoCheckUpdates && navigator.onLine !== false && Date.now() - s.lastUpdateCheck > 3600_000) void checkLibraryUpdates();
     };
     const first = setTimeout(check, 8000);
+    // Reminders: a look a while after the start, and every hour (it only asks when one is due or five hours have passed).
+    const remindFirst = setTimeout(() => (void pushReminders(), void checkReminders()), 14_000);
+    const remindEach = setInterval(() => void checkReminders(), 3600_000);
+    const offTitle = window.lumina.onOpenTitle?.((id) => navigate({ name: 'anime', id }));
     // Android: keep the background new-episode check's list current, and open Updates when a notification was tapped.
     const watchFirst = setTimeout(() => void pushWatchList(), 12_000);
     const opened = () => {
-      void window.lumina.takeOpen?.().then((page) => page === 'updates' && navigate({ name: 'updates' }), () => {});
+      void window.lumina.takeOpen?.().then((page) => page === 'updates' ? navigate({ name: 'updates' }) : /^title:\d+$/.test(page) && navigate({ name: 'anime', id: Number(page.slice(6)) }), () => {});
       void takeShare();
     };
     opened();
@@ -233,7 +244,7 @@ function useBackgroundJobs() {
     const offParty = beforeClose(partyClosing);
     // Lumina closed in the middle of a watch party (a crash, the phone clearing memory): offer the way back.
     const back = lastParty();
-    if (back) toast('You were in a watch party', 'info', { label: 'Rejoin', run: () => void joinParty(back, true).catch(() => {}) }, 30_000);
+    if (back) toast('You were in a watch party', 'alert', { label: 'Rejoin', run: () => void joinParty(back, true).catch(() => {}) });
     return () => {
       offParty();
       offShare?.();
@@ -253,6 +264,9 @@ function useBackgroundJobs() {
       clearTimeout(extRetry);
       window.removeEventListener('online', updateExts);
       clearTimeout(first);
+      clearTimeout(remindFirst);
+      clearInterval(remindEach);
+      offTitle?.();
       clearTimeout(watchFirst);
       clearInterval(upd);
       document.removeEventListener('visibilitychange', onBack);
@@ -391,6 +405,9 @@ export function App() {
     case 'history':
       page = <History />;
       break;
+    case 'stats':
+      page = <Stats />;
+      break;
     case 'extensions':
       page = <Extensions />;
       break;
@@ -407,6 +424,14 @@ export function App() {
   const coverSpace = useAppState((s) => s.settings.coverSpace);
   useEffect(() => window.lumina.storage?.limit?.(coverSpace ?? 150), [coverSpace]);
   const readerKey = reader ? (reader.kind === 'online' ? `o${reader.mediaId}:${reader.chapters[reader.index]?.id ?? reader.index}` : `d${reader.task.id}`) : '';
+  const recapOpen = useRecap();
+  // After watching or reading: a new badge is told, once.
+  const busy = !!(player || reader);
+  const wasBusy = useRef(false);
+  useEffect(() => {
+    if (wasBusy.current && !busy) setTimeout(() => void import('./lib/recapNews').then((m) => m.tellBadges()).catch(() => {}), 1500);
+    wasBusy.current = busy;
+  }, [busy]);
   const section = SECTION[route.name] ?? route.name;
   const badge = (r: Route['name']) =>
     r === 'downloads' ? activeDownloads : r === 'updates' ? newUpdates : r === 'extensions' ? extUpd : 0;
@@ -445,7 +470,7 @@ export function App() {
           </div>
         )}
         <button className="account-chip" onClick={() => navigate(auth ? { name: 'library' } : { name: 'settings', tab: 'account' })}>
-          {pic ? <img src={pic} alt="" referrerPolicy="no-referrer" /> : <span className="avatar-ph">AL</span>}
+          <Avatar src={pic} none={<span className="avatar-ph">AL</span>} />
           <span className="account-text">
             <b>{auth ? auth.user.name : 'Log in'}</b>
             <small>{auth ? 'Synced with AniList' : 'Sync with AniList'}</small>
@@ -531,6 +556,9 @@ export function App() {
                 <button onClick={() => (setMoreOpen(false), navigate({ name: 'news' }))}>
                   <INews size={19} /> <span>News</span>
                 </button>
+                <button onClick={() => (setMoreOpen(false), navigate({ name: 'stats' }))}>
+                  <IChart size={19} /> <span>Stats and recaps</span>
+                </button>
                 <button onClick={() => (setMoreOpen(false), openShares())}>
                   <IFilm size={19} /> <span>From your videos</span>
                 </button>
@@ -580,34 +608,17 @@ export function App() {
           </Safe>
         )}
       </Suspense>
+      <Suspense fallback={null}>
+        {recapOpen && (
+          <Safe name="Recap" at={recapOpen} onClose={closeRecap}>
+            <RecapLayer />
+          </Safe>
+        )}
+      </Suspense>
       {[ShareSheet, SiteBrowser, PinPromptHost, UpdatePrompt, MoveFromOld, Toasts, CloudflareCheck].map((Part) => (
         <Safe key={Part.name} name={Part.name} quiet>
           <Part />
         </Safe>
-      ))}
-    </div>
-  );
-}
-
-function Toasts() {
-  const toasts = useToasts();
-  return (
-    <div className="toasts">
-      {toasts.map((t) => (
-        <div key={t.id} className={cx('toast glass strong', t.kind, t.action && 'has-action')}>
-          {t.text}
-          {t.action && (
-            <button
-              className="btn sm primary toast-action"
-              onClick={() => {
-                dismissToast(t.id);
-                t.action!.run();
-              }}
-            >
-              {t.action.label}
-            </button>
-          )}
-        </div>
       ))}
     </div>
   );

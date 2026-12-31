@@ -71,4 +71,6 @@ export const IScrollDown = base(<><rect x="6" y="3" width="12" height="18" rx="6
 export const IIncognito = base(<><path d="M3 11h18" /><path d="M5.5 11l1.6-5.2a1.5 1.5 0 0 1 2-.95L12 6l2.9-1.15a1.5 1.5 0 0 1 2 .95L18.5 11" /><circle cx="7.5" cy="16" r="2.6" /><circle cx="16.5" cy="16" r="2.6" /><path d="M10.1 16c1.2-.8 2.6-.8 3.8 0" /></>);
 export const IUsers = base(<><circle cx="9" cy="8.5" r="3.2" /><path d="M3.5 19c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5" /><path d="M15.5 5.6a3.2 3.2 0 0 1 0 5.8" /><path d="M17 14.3c2 .6 3.2 2.2 3.6 4.7" /></>);
 export const ISend = base(<><path d="M4 12l16-8-6 16-2.5-6.5z" /><path d="M11.5 13.5L20 4" /></>);
+export const IChart = base(<><path d="M4 20h16" /><path d="M7 16v-4M12 16V5M17 16V9" /></>);
 export const IGrid = base(<><rect x="4" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5" /><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5" /><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5" /></>);
+export const IInfo = base(<><circle cx="12" cy="12" r="8.5" /><path d="M12 11v5M12 7.8v.4" /></>);

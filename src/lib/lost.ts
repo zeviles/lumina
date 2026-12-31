@@ -12,5 +12,5 @@ export function offerLost() {
   if (x.mediaId < 0 && !(h?.extId && h.itemId)) return;
   const at = x.key === 'watch' ? `episode ${x.number}, ${formatTime(x.pos.t)}` : `chapter ${x.number}, page ${x.pos.page + 1}`;
   const route = x.mediaId < 0 ? ({ name: 'sourceItem', extId: h!.extId!, itemId: h!.itemId!, title: x.title, cover: h!.cover } as const) : undefined;
-  toast(`Your place in ${x.title} is saved: ${at}.`, 'info', { label: 'Carry on', run: () => carryOn(x.mediaId, x.number, route) }, 15_000);
+  toast(`Your place in ${x.title} is saved: ${at}.`, 'alert', { label: 'Carry on', run: () => carryOn(x.mediaId, x.number, route) });
 }

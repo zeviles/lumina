@@ -55,7 +55,11 @@ const unknownLine = () => !coverMs;
 /** A cover through Lumina's picture store. `key`: its request headers (headerKey in extensions.ts), '0' for none. */
 export function coverUrl(url: string, key = '0'): string {
   if (!/^https?:\/\//.test(url) || /^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(url)) return url;
-  return `${window.lumina.coverBase ?? window.lumina.proxyBase}?k=${key}&pic=cover&u=${encodeURIComponent(url)}`;
+  const bases = window.lumina.coverBases;
+  // A phone's WebView asks one address for six things at a time at most: the covers are spread over several.
+  let at = 0;
+  if (bases) for (let i = 0; i < url.length; i++) at = (at * 31 + url.charCodeAt(i)) >>> 0;
+  return `${bases?.[at % bases.length] ?? window.lumina.proxyBase}?k=${key}&pic=cover&u=${encodeURIComponent(url)}`;
 }
 
 // AniList keeps every cover in three sizes under the same name: small (100 px, 8 KB), medium (230 px, 35 KB)
@@ -66,6 +70,23 @@ const MANGADEX = /(uploads\.mangadex\.org\/covers\/.+)\.(256|512)\.jpg$/;
 // Episode pictures are often 1280 px wide or badly packed: the same sites have small ones next to them.
 const TVDB = /(artworks\.thetvdb\.com\/banners\/.*episodes?\/.+?)(?:_t)?\.jpg$/; // _t: 640 px, a fifth of the size
 const CRUNCHY = /(img1\.ak\.crunchyroll\.com\/i\/.+)_full\.jpg$/; // _large: 200 px, a sixth
+
+// Kitsu: tiny (110 px, 8 KB), small, medium (390 px, 40 KB), large; banners from tiny (33 KB) to large (85 KB).
+const KITSU = /(media\.kitsu\.(?:app|io)\/(?:anime|manga)\/(poster|cover)_images\/\d+\/)(?:tiny|small|medium|large)\.(?=\w+(?:$|\?))/;
+const sizes = new Map<string, string[]>();
+/** Smaller versions of a picture whose names can't be told from its own, smallest first. */
+export function noteSmall(url?: string, ...small: (string | undefined)[]) {
+  if (!url || KITSU.test(url) || sizes.has(url)) return;
+  sizes.set(url, small.filter((s): s is string => !!s && s !== url));
+  if (sizes.size > 2000) sizes.delete(sizes.keys().next().value!);
+}
+/** Kitsu's sizes of this picture: the tiny one, the one for a card, the big one. */
+function kitsuSizes(url: string): string[] | null {
+  const m = KITSU.exec(url);
+  if (m) return (m[2] === 'poster' ? ['tiny', 'medium', 'large'] : ['tiny', 'large']).map((s) => url.replace(KITSU, `$1${s}.`));
+  const known = sizes.get(url);
+  return known ? [...known, url] : null;
+}
 
 /** The sizes of a cover to show one after the other, for a picture `wide` CSS pixels across. */
 export function coverSteps(url: string, wide: number): string[] {
@@ -78,13 +99,39 @@ export function coverSteps(url: string, wide: number): string[] {
     if (need <= 110) return [at('small')];
     const out = light ? [at('small'), at('medium')] : [at('medium')];
     // A bit of enlarging doesn't show; sharper only when it would, and when it costs no waiting.
-    if (want !== 'fast' && need > (want === 'sharp' ? 240 : light ? 600 : 340)) out.push(at('large'));
+    if (want !== 'fast' && need > (want === 'sharp' ? 240 : light ? 480 : 270)) out.push(at('large'));
     return out;
+  }
+  const kitsu = kitsuSizes(url);
+  if (kitsu) {
+    if (need <= 110) return [kitsu[0]];
+    const banner = wide > 1000;
+    const fit = kitsu.slice(0, banner || (want !== 'fast' && !light && need > (want === 'sharp' ? 390 : 480)) ? undefined : 2);
+    return light ? fit : fit.slice(1);
   }
   if (MANGADEX.test(url)) return need > (want === 'sharp' ? 256 : 400) && !light ? [url.replace(MANGADEX, '$1.256.jpg'), url] : [url.replace(MANGADEX, '$1.256.jpg')];
   if (TVDB.test(url) && need <= 700) return [url.replace(TVDB, '$1_t.jpg')];
   if (CRUNCHY.test(url) && (need <= 230 || light)) return [url.replace(CRUNCHY, '$1_large.jpg')];
   return [url];
+}
+
+/** The 8 KB version of a cover, for when the bigger one keeps you waiting. '' when there is none or `url` is it. */
+export const tinyCover = (url: string) => {
+  if (ANILIST.test(url)) return url.includes('/cover/small/') ? '' : url.replace(ANILIST, '$1small/');
+  const tiny = kitsuSizes(url)?.[0] ?? '';
+  return tiny === url ? '' : tiny;
+};
+
+// ── A video is playing ──
+// The pages behind the player keep their pictures for later: a banner is ten seconds of a slow line, taken from the video.
+let playing = false;
+const after = new Set<() => void>();
+export function videoOn(on: boolean) {
+  playing = on;
+  if (on) return;
+  for (const go of [...after]) go();
+  after.clear();
+  pump();
 }
 
 // ── What's on screen first ──
@@ -113,6 +160,12 @@ function observer(margin: string): IntersectionObserver {
  */
 export function whenNear(el: Element, go: () => void): () => void {
   if (typeof IntersectionObserver === 'undefined') return go(), () => {};
+  if (playing && !el.closest('.player')) {
+    let stop = () => {};
+    const start = () => void (stop = whenNear(el, go));
+    after.add(start);
+    return () => (after.delete(start), stop());
+  }
   // On screen already: no waiting for the observer's first report.
   const r = el.getBoundingClientRect();
   if (r.width && r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth) return go(), () => {};
@@ -159,12 +212,12 @@ export function quiet(always = false): Promise<void> {
 function pump() {
   if (first.size === 0) for (const go of quietly.splice(0)) go();
   const lanes = slowLine() ? 2 : 6;
-  while (sharper.length && sharpening < lanes && (first.size === 0 || !slowLine())) sharper.shift()!();
+  while (!playing && sharper.length && sharpening < lanes && (first.size === 0 || !slowLine())) sharper.shift()!();
 }
 /** Times a first picture and holds the sharper ones back until it's there. Call the result when it loaded or failed. */
 export function firstLoad(url: string): (ok: boolean) => void {
   // A banner is as big as ten covers: it says nothing about them, and they don't wait for it.
-  if (/\/banner\//.test(url)) return (ok) => void (ok && shown.add(url));
+  if (/\/banner\/|\/cover_images?\//.test(url)) return (ok) => void (ok && shown.add(url));
   const me = {};
   const t0 = performance.now();
   first.add(me);
@@ -179,7 +232,7 @@ export function firstLoad(url: string): (ok: boolean) => void {
     first.delete(me);
     if (ok) {
       shown.add(url);
-      noteLoad(performance.now() - t0, /\/cover\/small\//.test(url), together);
+      noteLoad(performance.now() - t0, /\/cover\/small\/|\/tiny[.-]/.test(url), together);
     }
     pump();
   };
@@ -219,6 +272,44 @@ export function sharpen(url: string): { ready: Promise<boolean>; stop: () => voi
     pump();
   });
   return { ready, stop: () => stop() };
+}
+
+// ── Ahead of the page they are for ──
+/** Pictures fetched ahead. Held on to, so the page that shows them has them in the same moment. */
+const held = new Map<string, HTMLImageElement>();
+const HELD_MAX = 30;
+/** Fetches a picture that will be wanted in a moment (a banner before its title is opened). */
+export function warm(url?: string | null, now = false): Promise<void> {
+  if (!url || navigator.onLine === false || (playing && !now)) return Promise.resolve();
+  const had = held.get(url);
+  if (had) {
+    held.delete(url);
+    held.set(url, had);
+    return Promise.resolve();
+  }
+  const pic = new Image();
+  pic.dataset.noretry = '';
+  pic.decoding = 'async';
+  (pic as { fetchPriority?: string }).fetchPriority = now ? 'high' : 'low';
+  held.set(url, pic);
+  if (held.size > HELD_MAX) held.delete(held.keys().next().value!);
+  return new Promise((res) => {
+    pic.onload = () => void pic.decode().catch(() => {}).then(() => (shown.add(url), res()));
+    pic.onerror = () => (held.delete(url), res());
+    pic.src = coverUrl(url);
+  });
+}
+let warming = 0;
+/** The banners of the first results, two at a time once the covers on screen are there. Not on mobile data or a slow line. */
+export async function warmBanners(list: { bannerImage?: string | null }[], most = 6) {
+  const mine = ++warming;
+  await quiet(true);
+  const urls = [...new Set(list.slice(0, most).flatMap((m) => m.bannerImage ?? []))];
+  const go = async () => {
+    // Another search since: those come first.
+    while (urls.length && mine === warming && roomy() && !slowLine()) await warm(urls.shift());
+  };
+  await Promise.all([go(), go()]);
 }
 
 // ── Trying again ──

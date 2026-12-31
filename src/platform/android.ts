@@ -1,5 +1,6 @@
 // Android implementation of window.lumina, backed by Capacitor and the LuminaNative plugin
 // (android/app/src/main/java/app/lumina/player/). Mirrors what electron/preload.ts + main.ts provide.
+import { PLAYER_FROM, PLAYER_TAKE, PLAYER_URL, playerStart, playerUrl } from '../lib/playerScript';
 import { Capacitor, CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import type { DownloadRequest, DownloadTask, ExtMeta, RepoResult } from '../types';
@@ -13,15 +14,21 @@ import { getState } from '../state';
 interface NativePlugin {
   cfSolve(o: { url: string; userAgent?: string; old?: string }): Promise<{ ok: boolean; later?: boolean; refused?: boolean; userAgent: string; cookie: string }>;
   cfMayShow(o: { watching?: boolean; host?: string }): Promise<void>;
-  startServer(): Promise<{ port: number; coverPort: number }>;
+  startServer(): Promise<{ port: number; coverPorts: number[] }>;
   pictures(o: { act: 'usage' | 'clear' | 'limit'; mb?: number }): Promise<{ used: number }>;
   setVolumeKeys(o: { on: boolean }): Promise<void>;
   registerHeaders(o: { headers: Record<string, string> }): Promise<{ key: string }>;
+  playerOpen(o: { url: string; from: string; script: string }): Promise<void>;
+  playerRun(o: { script: string }): Promise<{ value: string | null }>;
+  playerClose(): Promise<void>;
   anilistLogin(o: { clientId: string }): Promise<{ token: string }>;
   anilistBrowserLogin(o: { clientId: string }): Promise<{ token: string }>;
   saveFile(o: { name: string; text: string }): Promise<{ path: string }>;
+  keepPicture(o: { how: string; name: string; data: string }): Promise<{ path: string }>;
   setWatchList(o: { list: string; enabled: boolean; ask: boolean }): Promise<void>;
   takeOpen(): Promise<{ open: string }>;
+  setReminders(o: { list: string; ask: boolean }): Promise<{ allowed: boolean }>;
+  takeReminded(): Promise<{ said: string }>;
   takeShare(): Promise<{ text?: string; image?: string; video?: string; error?: boolean }>;
   setSyncJob(o: { job: string }): Promise<void>;
   takeSynced(): Promise<{ list: string }>;
@@ -109,6 +116,18 @@ const isLocal = (url: string) => !/^https?:\/\//.test(url) || url.startsWith(loc
 // Time limits on every request: without them a phone on a bad connection waited minutes on one repository.
 const NET_LIMITS = { connectTimeout: 15_000, readTimeout: 30_000 };
 
+/** A page that is only read is asked for again when the line breaks for a moment (not when the site can't be found or says no). */
+async function again<T>(job: () => Promise<T>): Promise<T> {
+  for (let n = 0; ; n++) {
+    try {
+      return await job();
+    } catch (e) {
+      if (n >= 3 || !/reset|abort|unexpected end|broken pipe|timed? ?out|unreachable|closed/i.test(String((e as Error)?.message ?? e))) throw e;
+      await new Promise((r) => setTimeout(r, 300 + 900 * n));
+    }
+  }
+}
+
 async function httpText(url: string, headers?: Record<string, string>): Promise<string> {
   if (isLocal(url)) {
     const r = await fetch(url);
@@ -118,7 +137,7 @@ async function httpText(url: string, headers?: Record<string, string>): Promise<
   // GitHub files fall back to jsDelivr's mirror when raw.githubusercontent.com can't be found ("No address
   // associated with hostname" on some providers' DNS): see netFallback.ts.
   return getWithFallback(url, async (u) => {
-    const r = await CapacitorHttp.get({ url: u, headers, responseType: 'text', ...NET_LIMITS });
+    const r = await again(() => CapacitorHttp.get({ url: u, headers, responseType: 'text', ...NET_LIMITS }));
     if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
     checkNotBlockPage(u, r.headers?.['Content-Type'] ?? r.headers?.['content-type']);
     return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
@@ -132,7 +151,7 @@ async function httpBytes(url: string): Promise<Uint8Array> {
     return new Uint8Array(await r.arrayBuffer());
   }
   return getWithFallback(url, async (u) => {
-    const r = await CapacitorHttp.get({ url: u, responseType: 'arraybuffer', ...NET_LIMITS });
+    const r = await again(() => CapacitorHttp.get({ url: u, responseType: 'arraybuffer', ...NET_LIMITS }));
     if (r.status >= 400) throw new Error(`HTTP ${r.status} for ${u}`);
     checkNotBlockPage(u, r.headers?.['Content-Type'] ?? r.headers?.['content-type']);
     if (typeof r.data === 'string') return base64Bytes(r.data); // the native layer sends binary as base64
@@ -317,8 +336,11 @@ function solveCf(url: string, ua: string | undefined): Promise<CfPass | null> {
   return job;
 }
 async function extRequest(m: { url: string; method: string; headers?: Record<string, string>; body?: string }) {
-  const ask = (headers: Record<string, string> | undefined) =>
-    CapacitorHttp.request({ url: m.url, method: m.method, headers, data: m.body, responseType: 'text', connectTimeout: 15_000, readTimeout: 30_000 });
+  const once = (headers: Record<string, string> | undefined, ms = 0) =>
+    CapacitorHttp.request({ url: m.url, method: m.method, headers, data: m.body, responseType: 'text', connectTimeout: ms || 15_000, readTimeout: 30_000 });
+  let n = 0;
+  // Something that is sent goes out once. A page: not 15 s for a connection that never comes.
+  const ask = (headers: Record<string, string> | undefined) => (/^(GET|HEAD)$/i.test(m.method) ? ((n = 0), again(() => once(headers, [6000, 10_000][n++]))) : once(headers));
   let r = await ask(withPass(m.url, m.headers));
   const text = () => (typeof r.data === 'string' ? r.data : JSON.stringify(r.data ?? ''));
   if (isCfCheck(r.status, lower(r.headers), text())) {
@@ -489,7 +511,7 @@ function sure<T>(ask: () => Promise<T>): Promise<T> {
 }
 
 export async function installAndroidBridge() {
-  const { port, coverPort } = await sure(() => Native.startServer());
+  const { port, coverPorts } = await sure(() => Native.startServer());
   const base = `http://127.0.0.1:${port}`;
   document.documentElement.classList.add('touch-device');
 
@@ -498,7 +520,7 @@ export async function installAndroidBridge() {
 
   window.lumina = {
     platform: 'android',
-    coverBase: `http://127.0.0.1:${coverPort}/proxy/`,
+    coverBases: coverPorts.map((p) => `http://127.0.0.1:${p}/proxy/`),
     storage: {
       usage: async () => ({ covers: (await Native.pictures({ act: 'usage' })).used, web: 0 }),
       clear: async () => void (await Native.pictures({ act: 'clear' })),
@@ -528,14 +550,25 @@ export async function installAndroidBridge() {
       const ok = (u: unknown) => typeof u === 'string' && /^https:\/\/(?:(?:www|m|vm|vt)\.)?(?:tiktok\.com|youtube\.com|youtu\.be|instagram\.com)\//i.test(u);
       if (!ok(url)) throw new Error('Bad video link.');
       const r = await CapacitorHttp.get({ url, headers: { Accept: 'text/html', 'Accept-Language': 'en', 'User-Agent': 'Lumina' }, responseType: 'text', connectTimeout: 15_000, readTimeout: 20_000 });
+      if (r.status === 429) throw new Error('The video site answered 429.');
       if (r.status >= 400 || !ok(r.url || url) || /\/accounts\/login/.test(r.url ?? '')) throw new Error("The video's page can't be read.");
-      return String(r.data).slice(0, 4_000_000);
+      const pass = Object.entries(r.headers ?? {}).filter(([k]) => /^set-cookie$/i.test(k)).map(([, x]) => String(x).match(/\btt_chain_token=[^;,\s]+/)?.[0]).find(Boolean);
+      return String(r.data).slice(0, 4_000_000) + (pass ? `<!--pass ${pass}-->` : '');
     },
     videoGet: async (url, o) => {
-      if (!/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
+      if (!/^https:\/\/(?:www\.youtube\.com\/youtubei\/v1\/next\?|www\.tiktok\.com\/api\/comment\/list\/|[\w-]+-webapp[\w-]*\.tiktok\.com\/|[\w.-]+\.tiktokcdn(?:-[a-z]+)?\.com\/|i\d?\.ytimg\.com\/|www\.(?:tiktok|youtube)\.com\/oembed\?|[\w.-]+\.(?:cdninstagram\.com|fbcdn\.net)\/)/.test(url)) throw new Error('Bad video link.');
       const r = await CapacitorHttp.request({ url, method: o?.json ? 'POST' : 'GET', data: o?.json ? JSON.parse(o.json) : undefined, headers: { 'Accept-Language': 'en', 'User-Agent': 'Lumina', ...(o?.json ? { 'Content-Type': 'application/json' } : {}) }, responseType: o?.bytes ? 'arraybuffer' : 'text', disableRedirects: true, connectTimeout: 15_000, readTimeout: 20_000 });
       if (r.status >= 400) throw new Error(`The video site answered ${r.status}.`);
       return typeof r.data === 'string' ? r.data : JSON.stringify(r.data);
+    },
+    player: {
+      open: (id, most) => {
+        const url = playerUrl(id);
+        if (!PLAYER_URL.test(url)) throw new Error('Bad video link.');
+        return Native.playerOpen({ url, from: PLAYER_FROM, script: playerStart(most) });
+      },
+      take: async () => (await Native.playerRun({ script: PLAYER_TAKE })).value,
+      close: () => Native.playerClose(),
     },
     dlBase: `${base}/dl/`,
     canOpenFolder: false,
@@ -562,10 +595,17 @@ export async function installAndroidBridge() {
         ? (await Native.anilistLogin({ clientId: clientId.trim() })).token
         : (await Native.anilistBrowserLogin({ clientId: clientId.trim() })).token,
     saveFile: async (name, text) => (await Native.saveFile({ name, text })).path,
+    keepPicture: async (how, name, png) => {
+      let s = '';
+      for (let i = 0; i < png.length; i += 32768) s += String.fromCharCode(...png.subarray(i, i + 32768));
+      return (await Native.keepPicture({ how, name, data: btoa(s) })).path;
+    },
     watchList: (list, enabled, ask) => Native.setWatchList({ list: JSON.stringify(list), enabled, ask }),
     syncJob: (job) => Native.setSyncJob({ job: JSON.stringify(job) }),
     syncPower: async (ask) => (await Native.syncPower({ ask })).free,
     syncTake: async () => JSON.parse((await Native.takeSynced()).list || '[]'),
+    setReminders: async (list, ask) => (await Native.setReminders({ list: JSON.stringify(list), ask })).allowed,
+    takeReminded: async () => JSON.parse((await Native.takeReminded()).said || '[]'),
     takeOpen: async () => (await Native.takeOpen()).open,
     takeShare: async () => {
       const s = await Native.takeShare();

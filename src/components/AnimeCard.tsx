@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { cleanDescription, formatLabel, fullMedia, isManga, statusLabel, titleOf, unitCount, type Media } from '../lib/anilist';
 import { aboutToOpen } from '../lib/ahead';
+import { roomy, warm } from '../lib/images';
 import { navigate } from '../nav';
 import { getState, useAppState } from '../state';
 import { cap, timeUntil } from '../lib/util';
@@ -54,7 +55,7 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
   const enter = () => {
     if (trailersOn()) warmYouTube();
     clearTimeout(soon.current);
-    soon.current = window.setTimeout(() => aboutToOpen(media), 150);
+    soon.current = window.setTimeout(() => (aboutToOpen(media), roomy() && void warm(media.bannerImage, true)), 80);
     clearTimeout(timer.current);
     timer.current = window.setTimeout(() => {
       if (ref.current) setRect(ref.current.getBoundingClientRect());
@@ -69,6 +70,8 @@ export function AnimeCard({ media, progress, badge, typeTag }: { media: Media; p
 
   // Touch: long-press shows the preview, a normal tap opens the anime.
   const pressStart = (e: React.PointerEvent) => {
+    // A finger or button went down on it: its banner is on the way before the page is.
+    void warm(media.bannerImage, true);
     if (e.pointerType === 'mouse') return void aboutToOpen(media);
     longPressed.current = false;
     clearTimeout(pressTimer.current);

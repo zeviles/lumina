@@ -2,6 +2,7 @@
 // minute) or slow. No login, and nothing of yours is sent. It knows the AniList number of nearly everything, new and
 // announced shows included, so what it finds is an ordinary title in Lumina: opened, saved and synced with AniList.
 import { adultFilter, currentSeason, fromElsewhere, type BrowseOptions, type fetchHome, type Media } from './anilist';
+import { noteSmall } from './images';
 import { titleIndex } from './titleIndex';
 
 const PER_PAGE = 20;
@@ -34,13 +35,18 @@ function toMedia(d: Item, more: Map<string, any>, manga: boolean): Media | null 
   if (!id) return null;
   const names = of('categories').map((c) => OURS[c.title] ?? String(c.title));
   const t = a.titles ?? {};
+  // Its newer pictures have another name in every size.
+  noteSmall(a.posterImage?.large, a.posterImage?.tiny, a.posterImage?.medium);
+  noteSmall(a.posterImage?.medium, a.posterImage?.tiny, a.posterImage?.medium);
+  noteSmall(a.coverImage?.large, a.coverImage?.tiny);
   const [year, month] = String(a.startDate ?? '').split('-').map(Number);
   const kind = String(a.subtype ?? '');
   return {
     id,
     idMal,
     type: manga ? 'MANGA' : 'ANIME',
-    title: { english: t.en ?? t.en_us ?? null, romaji: t.en_jp ?? t.en_kr ?? t.en_cn ?? a.canonicalTitle, native: t.ja_jp ?? t.ko_kr ?? t.zh_cn ?? null, userPreferred: a.canonicalTitle },
+    // (Of many manhwa the English name is only among the other ones.)
+    title: { english: t.en ?? t.en_us ?? ((a.abbreviatedTitles ?? []) as string[]).find((x) => /^[\x20-\x7e’]+$/.test(x) && /\b(?:the|of|is|to|and|my|with|for|an?|i)\b/i.test(x) && !/\b(?:el|la|los|de|que|en|der|die|das|le|les|il|di|ser|un|una)\b/i.test(x)) ?? null, romaji: t.en_jp ?? t.en_kr ?? t.en_cn ?? a.canonicalTitle, native: t.ja_jp ?? t.ko_kr ?? t.zh_cn ?? null, userPreferred: a.canonicalTitle },
     synonyms: [...new Set([a.canonicalTitle, ...(a.abbreviatedTitles ?? []), ...Object.values(t)].filter(Boolean) as string[])],
     coverImage: { extraLarge: a.posterImage?.large ?? a.posterImage?.original, large: a.posterImage?.medium ?? a.posterImage?.small },
     bannerImage: a.coverImage?.large ?? a.coverImage?.original ?? null,
@@ -65,9 +71,28 @@ function toMedia(d: Item, more: Map<string, any>, manga: boolean): Media | null 
   };
 }
 
+/** Only what toMedia reads: the whole answer is three times as big, and its pictures wait behind it. A field a kind doesn't have (manga: nsfw) is answered with an error. */
+const FIELDS = 'titles,canonicalTitle,abbreviatedTitles,startDate,subtype,posterImage,coverImage,synopsis,status,averageRating,userCount,ageRating,mappings,categories';
+const lean = (site: string) =>
+  `fields[${site}]=${FIELDS},${site === 'manga' ? 'chapterCount,volumeCount' : 'nsfw,episodeCount,episodeLength'}&fields[mappings]=externalSite,externalId&fields[categories]=title`;
+
 const ask = async (what: string): Promise<Answer | null> => {
-  const r = await fetch(`https://kitsu.app/api/edge/${what}`, { headers: { Accept: 'application/vnd.api+json' }, signal: AbortSignal.timeout(12_000) });
-  return r.ok ? r.json() : null;
+  // A line that drops things: asked again instead of waiting for an answer that won't come.
+  for (let n = 0; ; n++) {
+    const ctl = new AbortController();
+    const late = setTimeout(() => ctl.abort(), [4500, 8000, 12_000][n]);
+    try {
+      const r = await fetch(`https://kitsu.app/api/edge/${what}`, { headers: { Accept: 'application/vnd.api+json' }, signal: ctl.signal });
+      clearTimeout(late);
+      const body = setTimeout(() => ctl.abort(), 12_000);
+      return r.ok ? await r.json().finally(() => clearTimeout(body)) : null;
+    } catch (e) {
+      if (n >= 2 || navigator.onLine === false) throw e;
+      await new Promise((res) => setTimeout(res, 400 + 900 * n));
+    } finally {
+      clearTimeout(late);
+    }
+  }
 };
 const read = (j: Answer | null, manga: boolean): Media[] => {
   const more = new Map((j?.included ?? []).map((i) => [`${i.type}:${i.id}`, i.attributes]));
@@ -81,7 +106,7 @@ export async function kitsuByIds(kind: 'anime' | 'manga', ids: number[], malIds:
   const items = (await Promise.all([find('anilist', ids), find('myanimelist', malIds)])).flat().filter((i) => i.type === kind);
   const their = [...new Set(items.map((i) => i.id))].slice(0, PER_PAGE);
   if (!their.length) return [];
-  const got = read(await ask(`${kind}?filter[id]=${their.join(',')}&include=mappings,categories&page[limit]=${PER_PAGE}`), kind === 'manga');
+  const got = read(await ask(`${kind}?filter[id]=${their.join(',')}&include=mappings,categories&page[limit]=${PER_PAGE}&${lean(kind)}`), kind === 'manga');
   return own ? got : fromElsewhere(got);
 }
 
@@ -110,7 +135,7 @@ export async function kitsuBrowse(o: BrowseOptions, adult: boolean | null): Prom
     p.set('filter[status]', 'tba');
     asks.push(`${p}&page[offset]=${first / 2}`);
   }
-  const pages = await Promise.all(asks.map((x) => ask(`${site}?${x}`).catch(() => null)));
+  const pages = await Promise.all(asks.map((x) => ask(`${site}?${x}&${lean(site)}`).catch(() => null)));
   if (!pages.some(Boolean)) return null;
   const media = pages.flatMap((x) => read(x, manga));
   return { media: fromElsewhere([...new Map(media.map((m) => [m.id, m])).values()]), pageInfo: { hasNextPage: pages.slice(1).some((x) => x?.links?.next) } };

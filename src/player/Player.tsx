@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { slowLine } from '../lib/images';
+import { slowLine, videoOn } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
 import { shelveDone, shelveSpot } from '../lib/shelf';
 import { IncognitoPill } from '../components/Incognito';
+import { EndScene } from '../components/EndScene';
+import { noteDone, noteTime, saveDiary } from '../lib/diary';
 import { clearSpot, noteSpot } from '../lib/spot';
 import Hls, { FetchLoader } from 'hls.js';
 import { followPieces, PieceLoader } from '../lib/pieceLoader';
-import { closePlayer, navigate, openPlayer, type PlayerProps } from '../nav';
+import { closePlayer, openPlayer, type PlayerProps } from '../nav';
 import { addHistory, getState, isIncognito, markWatchedLocal, persistNow, setState, subscribeState, updateSettings, useAppState, type WatchPos } from '../state';
 import { pickWatch } from '../lib/progressMerge';
 import { forgetStreams, loadSubtitleTrack, markMirrorDead, playableUrl, preferMirror, rankStreams, stopMeasuring, type Ranked, rememberMirror, sortStreams, sourceStreams, streamUrl, notePlayback, findMapping } from '../lib/extensions';
@@ -17,11 +19,14 @@ import { checkedStreams, dropChecked, findBestSource, forgetPick, isManualSource
 import { splitAudio } from '../lib/audio';
 import { knownSpeed, startLevel } from '../lib/warmVideo';
 import { useActiveArt } from '../lib/backdrop';
-import { nextInStory, storyOf, type Season, type Story } from '../lib/seasons';
+import { storyOf } from '../lib/seasons';
 import { dismissToast, toast } from '../lib/toast';
 import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
-import { SubLines } from './SubLines';
+import { CUT_NAMES, streamCut } from '../lib/uncut';
+import { SubLines, type SubRow } from './SubLines';
+import { lendNames, meetSpeakers, namesHold, plainSpeakers, speakerKey, type Speaker } from '../lib/speakers';
+import { SourceImg } from '../components/Cover';
 import { nightSound, type NightSound } from './nightSound';
 import { canSharpen, SHARP_MAX, sharpen } from './sharp';
 import Signs from './Signs';
@@ -172,6 +177,8 @@ export function pickSkips(results: any[], length: number): SkipRange[] {
 
 /** Shows you chose to play from a source that doesn't say its audio (until Lumina closes). */
 const allowUnlabelled = new Set<string>();
+/** Episodes in a row that started by themselves, when the last one did, and when somebody last touched the player. */
+const byItself = { count: 0, last: 0, touched: 0 };
 
 export function Player(props: PlayerProps) {
   const audio = useAppState((s) => s.settings.audio);
@@ -281,20 +288,20 @@ export function Player(props: PlayerProps) {
       const v = Math.round((voiceLag + by) * 10) / 10;
       setVoiceLag(v);
       saveDelay(`${delayK}:voice`, v);
-      return toast(`Spoken words ${v ? `${Math.abs(v).toFixed(1)} s ${v > 0 ? 'later' : 'earlier'}` : 'on time'}`, 'info', undefined, 1500);
+      return toast(`Spoken words ${v ? `${Math.abs(v).toFixed(1)} s ${v > 0 ? 'later' : 'earlier'}` : 'on time'}`, 'info', undefined, 'brief');
     }
     if (shift && !trustOwn) {
       // Lined up by itself: yours comes on top of that, for this show.
       const f = Math.round((fine + by) * 10) / 10;
       setFine(f);
       saveDelay(`${delayK}:fine`, f);
-      toast(`Subtitles ${f ? `${Math.abs(f).toFixed(1)} s ${f > 0 ? 'later' : 'earlier'} than automatic` : 'as lined up automatically'}`, 'info', undefined, 1500);
+      toast(`Subtitles ${f ? `${Math.abs(f).toFixed(1)} s ${f > 0 ? 'later' : 'earlier'} than automatic` : 'as lined up automatically'}`, 'info', undefined, 'brief');
       return;
     }
     const v = Math.round((subDelay + by) * 10) / 10;
     setSubDelay(v);
     saveDelay(delayK, v);
-    toast(`Subtitle delay ${v > 0 ? '+' : ''}${v.toFixed(1)} s${v ? ' (kept for this show)' : ''}`, 'info', undefined, 1500);
+    toast(`Subtitle delay ${v > 0 ? '+' : ''}${v.toFixed(1)} s${v ? ' (kept for this show)' : ''}`, 'info', undefined, 'brief');
   };
   // Automatic sync (subSync.ts): the shift it found for the subtitles on screen, null while it isn't sure.
   const autoSubs = useAppState((s) => s.settings.subAutoSync);
@@ -389,26 +396,31 @@ export function Player(props: PlayerProps) {
   const [upNext, setUpNext] = useState<number | null>(null);
   /** The season (or everything the source has) is watched: the end screen is up. */
   const [finished, setFinished] = useState(false);
-  const mirrorSaved = useRef('');
-  /** Where this entry sits in the show ("Season 3", Part 1), for what comes after it on the end screen. */
-  const [place, setPlace] = useState<{ here: Season | null; story: Story } | null>(null);
+  /** "Still watching?" is up. */
+  const [still, setStill] = useState(false);
   useEffect(() => {
-    setPlace(null);
-    if (mediaId <= 0) return;
-    let alive = true;
-    const set = (story: Story | null) => alive && story && setPlace({ here: story.seasons.find((x) => x.id === mediaId) ?? null, story });
-    storyOf(mediaId, set).then(set, () => {});
+    const touched = () => ((byItself.count = 0), (byItself.touched = Date.now()));
+    // Opened by you, not by the episode before it.
+    if (Math.abs(Date.now() - byItself.last) > 60_000) touched();
+    window.addEventListener('pointerdown', touched, true);
+    window.addEventListener('keydown', touched, true);
     return () => {
-      alive = false;
+      window.removeEventListener('pointerdown', touched, true);
+      window.removeEventListener('keydown', touched, true);
     };
+  }, []);
+  // The pages behind it leave the line to the video.
+  useEffect(() => {
+    if (!online) return;
+    videoOn(true);
+    return () => videoOn(false);
+  }, [online]);
+  const mirrorSaved = useRef('');
+  // The series this belongs to, so the end scene has it at once.
+  useEffect(() => {
+    if (mediaId > 0) void storyOf(mediaId).catch(() => {});
   }, [mediaId]);
-  useEffect(() => setFinished(false), [epNumber, mediaId]);
-  // What comes next in the story, whatever it's called: the next part, season, or a film in between
-  // (adult entries only if shown).
-  const showAdultPlace = useAppState((st) => st.settings.showAdult);
-  const nextEntry = place ? nextInStory(place.story, mediaId, (e) => showAdultPlace || !e.isAdult) : null;
-  const nextSeason = place?.story.seasons.find((x) => x.id === nextEntry?.id);
-  const samePart = !!nextSeason?.part && nextSeason.group === place?.here?.group;
+  useEffect(() => (setFinished(false), setStill(false)), [epNumber, mediaId]);
   const [pip, setPip] = useState(false);
   /** What the player is waiting for, shown under the spinner. */
   const [phase, setPhase] = useState<'streams' | 'mirror' | 'connecting' | 'switch' | 'audio' | 'repos'>('streams');
@@ -472,7 +484,7 @@ export function Player(props: PlayerProps) {
       const spot = getParty().status === 'live' ? pickWatch(prev, { ...here, b: undefined })! : here;
       myLast.current = { at: spot.at, t: spot.t };
       setState('watch', { ...getState().watch, [watchKey]: spot });
-      if (final) (persistNow('watch', 'watchLocal', 'history'), clearSpot());
+      if (final) (saveDiary(true), persistNow('watch', 'watchLocal', 'history'), clearSpot());
     },
     [watchKey],
   );
@@ -522,7 +534,7 @@ export function Player(props: PlayerProps) {
       if (toastId) dismissToast(toastId);
       // Nothing watched here yet: just go there.
       if (v.currentTime < 8 || (!myLast.current && v.currentTime < w.t)) jump();
-      else toastId = toast(`Watched up to ${formatTime(w.t)} on another device`, 'info', { label: `Jump to ${formatTime(w.t)}`, run: jump }, 12_000);
+      else toastId = toast(`Watched up to ${formatTime(w.t)} on another device`, 'info', { label: `Jump to ${formatTime(w.t)}`, run: jump });
     });
     return () => void unsub();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -752,7 +764,7 @@ export function Player(props: PlayerProps) {
     const id = searchId.current;
     const current = () => id === searchId.current;
     const name = extId === 'auto' ? '' : (getState().installed[extId]?.name ?? 'that source');
-    const note = toast(extId === 'auto' ? 'Checking every source for the best video…' : `Looking on ${name}…`, 'info', undefined, 30_000);
+    const note = toast(extId === 'auto' ? 'Checking every source for the best video…' : `Looking on ${name}…`, 'info', undefined, 'busy');
     try {
       const media = await savedMedia(mediaId, title);
       let found: FoundSource | null = null;
@@ -930,7 +942,7 @@ export function Player(props: PlayerProps) {
           );
           // Files you added to this download yourself.
           const own = await Promise.all((await ownSubs(task.id).catch(() => [])).map(async (o) => ({ label: `${o.label} · Yours`, src: `own:${o.id}`, ownId: o.id, ...(await readSubs(o.vtt)) })));
-          return [...named, ...own];
+          return lendNames([...named, ...own]);
         });
       } else {
         src = await streamUrl(stream!);
@@ -946,9 +958,11 @@ export function Player(props: PlayerProps) {
         ).then((l) => {
           // A source listing the same file twice shows it once.
           const ok = l.filter((x): x is NonNullable<typeof x> => !!x).filter((x, i, all) => all.findIndex((y) => y.s.url === x.s.url) === i);
-          return nameTracks(
-            ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.url, src: s.url, cues: got.cues, ass: got.ass })),
-            ok.map(({ got }) => got.detected),
+          return lendNames(
+            nameTracks(
+              ok.map(({ s, got }) => ({ label: s.label, lang: s.lang, url: s.url, src: s.url, cues: got.cues, ass: got.ass }) as SubTrack),
+              ok.map(({ got }) => got.detected),
+            ),
           );
         });
       }
@@ -1019,7 +1033,7 @@ export function Player(props: PlayerProps) {
           enableWorker: true,
           startLevel: -1,
           // Buffer well ahead so slow hosts don't stall mid-episode; drop what's far behind.
-          maxBufferLength: 90,
+          maxBufferLength: slowNet ? 200 : 90,
           maxMaxBufferLength: phone ? 180 : 300,
           maxBufferSize: (phone ? 100 : 250) * 1000 * 1000,
           // What was watched is dropped, so hours of episodes don't fill the memory.
@@ -1060,7 +1074,7 @@ export function Player(props: PlayerProps) {
         let mediaRetries = 0;
         let frags = 0;
         /** When the quality was last capped for stalling (0: never), and when the cap was last eased. */
-        let cappedAt = 0;
+        cappedAt.current = 0;
         pieceAt.current = 0;
         // On a line known to be slow, a server that answers gets the time one piece takes (see the watchdog).
         hls.once(Hls.Events.LEVEL_LOADED, () => {
@@ -1071,10 +1085,10 @@ export function Player(props: PlayerProps) {
           netRetries = 0;
           // A cap from stalling isn't for the whole episode: after a few calm minutes, allow one step higher
           // again (ABR still only climbs if the connection really carries it).
-          if (hls && cappedAt && hls.autoLevelCapping !== -1 && Date.now() - cappedAt > 180_000) {
+          if (hls && cappedAt.current && hls.autoLevelCapping !== -1 && Date.now() - cappedAt.current > 180_000) {
             const top = hls.levels.length - 1;
             hls.autoLevelCapping = hls.autoLevelCapping + 1 >= top ? -1 : hls.autoLevelCapping + 1;
-            cappedAt = hls.autoLevelCapping === -1 ? 0 : Date.now();
+            cappedAt.current = hls.autoLevelCapping === -1 ? 0 : Date.now();
           }
           // Remember this connection's speed for the next episode's starting quality.
           if (++frags % 4 === 0 && hls && hls.bandwidthEstimate > 0) localStorage.setItem('lumina.bw', String(Math.round(hls.bandwidthEstimate)));
@@ -1095,7 +1109,7 @@ export function Player(props: PlayerProps) {
             hls.autoLevelCapping = cur - 1;
             hls.nextLoadLevel = cur - 1;
             stalls.length = 0;
-            cappedAt = now;
+            cappedAt.current = now;
           }
         };
         v.addEventListener('seeking', onSeeking);
@@ -1205,7 +1219,7 @@ export function Player(props: PlayerProps) {
       if (!s) return;
       apply(s);
       if (from) saveShift(from, { ...s, lag: s.lag + clockRef.current });
-      if (!told && now && (Math.abs(now.lag) >= 0.5 || now.scale !== 1)) toast('Subtitles lined up with the voices.', 'success', undefined, 2200);
+      if (!told && now && (Math.abs(now.lag) >= 0.5 || now.scale !== 1)) toast('Subtitles lined up with the voices.', 'success');
       told = true;
     };
     look();
@@ -1257,12 +1271,33 @@ export function Player(props: PlayerProps) {
 
   // Subtitles are drawn by Lumina itself: they can move above the control bar and take a delay.
   const signs = useAppState((s) => s.settings.signs) ?? 'place';
-  const [shown, setShown] = useState({ text: '', top: '', signs: '' });
+  const [shown, setShown] = useState<ReturnType<typeof subsAt>>({ text: '', top: '', signs: '' });
+  const subWho = useAppState((s) => s.settings.subWho) ?? 'name';
+  const [speakers, setSpeakers] = useState<Map<string, Speaker>>(() => new Map());
+  // Who is who in the chosen file: colours at once, faces and full names when AniList has answered.
+  useEffect(() => {
+    const cues = subs[fileSub]?.cues;
+    if (!cues || !namesHold(cues)) return setSpeakers((m) => (m.size ? new Map() : m));
+    let alive = true;
+    setSpeakers(plainSpeakers(cues));
+    void meetSpeakers(cues, mediaId).then((m) => alive && setSpeakers(m)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [subs, fileSub, mediaId]);
+  const spoken = (text: string, cues?: SubCue[]): SubRow[] => (!text ? [] : speakers.size && cues?.length && cues.map((c) => c.text).join('\n') === text ? cues.map((c) => ({ text: c.text, by: c.who ? speakers.get(speakerKey(c.who)) : undefined })) : [{ text }]);
+  /** Paused: everyone who spoke in the last minute and a half, the latest first. */
+  const scene = (() => {
+    const cues = subs[fileSub]?.cues;
+    if (playing || !speakers.size || subWho === 'off' || !cues) return [];
+    const t = ((videoRef.current?.currentTime ?? 0) - cueAt.lag) / cueAt.scale;
+    return [...new Set(cues.filter((c) => c.who && c.start <= t && c.end > t - 90).reverse().map((c) => speakerKey(c.who!)))].slice(0, 6).flatMap((k) => speakers.get(k) ?? []);
+  })();
   const inPlace = activeSub >= 0 && signs === 'place' ? subs[fileSub]?.ass : undefined;
   useEffect(() => {
     const v = videoRef.current;
     if (!v) return;
-    const none = { text: '', top: '', signs: '' };
+    const none: ReturnType<typeof subsAt> = { text: '', top: '', signs: '' };
     setShown(none);
     let raf = 0;
     let last = none;
@@ -1271,6 +1306,7 @@ export function Player(props: PlayerProps) {
     // Lines inside the stream arrive bit by bit.
     let streamed: SubCue[] = [];
     let had = -1;
+    let named = 0;
     const file = subs[fileSub]?.cues;
     const tick = () => {
       raf = requestAnimationFrame(tick);
@@ -1283,7 +1319,9 @@ export function Player(props: PlayerProps) {
         for (const t of Array.from(v.textTracks)) {
           if (t.mode === 'disabled' || (t.kind !== 'subtitles' && t.kind !== 'captions') || !t.cues || t.cues.length === had) continue;
           had = t.cues.length;
-          streamed = fromStream(Array.from(t.cues, (c) => ({ start: c.startTime, end: c.endTime, text: (c as VTTCue).text })));
+          streamed = lendNames([{ cues: fromStream(Array.from(t.cues, (c) => ({ start: c.startTime, end: c.endTime, text: (c as VTTCue).text }))) }])[0].cues ?? [];
+          const all = namesHold(streamed) ? plainSpeakers(streamed) : new Map<string, Speaker>();
+          if (all.size !== named) setSpeakers(all), (named = all.size);
         }
         cues = streamed;
       }
@@ -1293,9 +1331,10 @@ export function Player(props: PlayerProps) {
       if (voiceOn && earsRef.current?.covers(heardAt)) {
         now.text = earsRef.current.at(heardAt);
         now.top = '';
+        now.who = undefined;
       }
       if (inPlace || signs === 'off') now.signs = '';
-      if (now.text !== last.text || now.top !== last.top || now.signs !== last.signs) setShown((last = now));
+      if (now.who?.map((c) => c.who).join() !== last.who?.map((c) => c.who).join() || now.text !== last.text || now.top !== last.top || now.signs !== last.signs) setShown((last = now));
     };
     tick();
     return () => cancelAnimationFrame(raf);
@@ -1369,6 +1408,7 @@ export function Player(props: PlayerProps) {
     if (cur <= 0) return false;
     h.autoLevelCapping = cur - 1;
     h.nextLoadLevel = cur - 1;
+    cappedAt.current = Date.now(); // goes up again after calm minutes
     return true;
   };
   /** Moves to a server of this source that was just measured, at the same moment. */
@@ -1403,6 +1443,70 @@ export function Player(props: PlayerProps) {
       .catch(() => {});
   };
 
+  /** When the quality was last held down for a slow line (0: it isn't). */
+  const cappedAt = useRef(0);
+  /**
+   * Filling up. A line slower than the video would stop it every few seconds: after a stop it waits until there is
+   * enough to play on for a good while (a few seconds the first time, more when it stops again), then goes on.
+   */
+  const [filling, setFilling] = useState<number | null>(null);
+  const stopHold = useRef<() => void>(() => {});
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v || !sourceKey || !online) return;
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stops: number[] = [];
+    let jumped = Date.now();
+    let rateWas = 1;
+    const end = () => {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = undefined;
+      v.playbackRate = v.defaultPlaybackRate || rateWas || 1; // (another speed may have been picked meanwhile)
+      setFilling(null);
+    };
+    stopHold.current = end;
+    const onWaiting = () => {
+      const now = Date.now();
+      if (timer || v.paused || v.seeking || swapRef.current || now - jumped < 6000 || v.currentTime < 1 || getParty().status === 'live' || v.playbackRate === 0) return;
+      stops.push(now);
+      while (now - stops[0] > 240_000) stops.shift();
+      const from = bufferAhead(v);
+      rateWas = v.playbackRate;
+      v.playbackRate = 0;
+      timer = setInterval(() => {
+        if (v.paused || v.seeking || v.ended || swapRef.current) return end();
+        const waited = (Date.now() - now) / 1000;
+        const b = bufferAhead(v);
+        const left = Math.max(0, (v.duration || 0) - v.currentTime);
+        // How many seconds of video come in per second. Under 1 the rest has to be there before.
+        const gain = Math.max(0, (b - from) / Math.max(waited, 0.5)) / rateWas;
+        const last = stops.length > 1 ? 150 : 45;
+        // Pieces of ten seconds arrive all at once, so a line that is only just quick enough needs one to spare as well.
+        const least = gain > 2.5 ? 4 : stops.length > 1 ? 22 : 12;
+        const need = Math.min(left - 0.5, Math.max(least, (1 - gain) * Math.min(left, last)));
+        const longest = stops.length > 1 ? 45 : 20;
+        if (b >= need || (waited > longest && b > 6)) return end();
+        if (waited > 1) setFilling(Math.min(1, Math.max(b / need, waited / longest)));
+      }, 400);
+    };
+    const onSeeking = () => ((jumped = Date.now()), end());
+    // Back online: go on loading at once, not at the next retry.
+    const onBack = () => hlsRef.current?.startLoad(v.currentTime || -1);
+    v.addEventListener('waiting', onWaiting);
+    v.addEventListener('seeking', onSeeking);
+    v.addEventListener('pause', end);
+    window.addEventListener('online', onBack);
+    return () => {
+      end();
+      v.removeEventListener('waiting', onWaiting);
+      v.removeEventListener('seeking', onSeeking);
+      v.removeEventListener('pause', end);
+      window.removeEventListener('online', onBack);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey, freshTry]);
+
   /** When the last piece of this stream came in (on a slow line: or when its playlist did). */
   const pieceAt = useRef(0);
   /** The piece of video coming in right now (see followPieces). */
@@ -1427,6 +1531,7 @@ export function Player(props: PlayerProps) {
     let kicked = false;
     let check: { at: number; done: boolean; rank: Ranked | null } | null = null;
     const stops: number[] = [];
+    const lowAt = { at: 0, b: 0, eased: 0 };
     // A video that is one file: its own sign that data comes in.
     let fileAt = 0;
     // A file that is coming in counts like a piece of a playlist: the watchdog only leaves a server that sends nothing.
@@ -1442,6 +1547,9 @@ export function Player(props: PlayerProps) {
     const measure = () => {
       const { list, idx } = streamsRef.current;
       if (!list) return;
+      // Pieces do come in: with no other server to go to (or a line that is slow by itself), measuring would only take
+      // more of it away.
+      if ((list.length < 2 || slowLine()) && quiet(Date.now()) < 8000) return void (check = { at: Date.now(), done: true, rank: null });
       const c: NonNullable<typeof check> = (check = { at: Date.now(), done: false, rank: null });
       void rankStreams([...list.slice(idx, idx + 4), ...list.slice(0, idx)].slice(0, 4), 3000)
         .catch(() => null)
@@ -1484,6 +1592,12 @@ export function Player(props: PlayerProps) {
           // Running low: know where to go before it stops.
           if (b < 8 && !(coming && coming.eta < b) && now - jumped > 5000 && !check && goodSince && now - goodSince > 1200) measure();
           if (b >= 8) goodSince = now;
+          // Shrinking towards nothing: a step lower in quality now, before it stops.
+          if (now - lowAt.at > 6000) {
+            if (b < 14 && lowAt.b - b > 2.5 && now - jumped > 10_000 && now - lowAt.eased > 20_000 && ease()) lowAt.eased = now;
+            lowAt.at = now;
+            lowAt.b = b;
+          }
           // Playing well, with video to spare: find a second source if this one has no other good server.
           if (!lookedAround && b > 40 && t > 5) {
             lookedAround = true;
@@ -1581,6 +1695,8 @@ export function Player(props: PlayerProps) {
     if (upNext == null) return;
     if (upNext <= 0) {
       setUpNext(null);
+      byItself.count++;
+      byItself.last = Date.now();
       goNext();
       return;
     }
@@ -1699,9 +1815,14 @@ export function Player(props: PlayerProps) {
     if (v && (v.readyState >= 3 || (v.paused && v.readyState >= 2))) setLoading(false);
   };
 
+  /** When the picture last moved on: the diary counts the time that really went by, at any speed. */
+  const tickAt = useRef(0);
   const onTimeUpdate = () => {
     const v = videoRef.current!;
     setTime(v.currentTime);
+    const tick = Date.now();
+    if (!v.paused && tick - tickAt.current < 3000) noteTime('w', mediaId, (tick - tickAt.current) / 1000, props.kind === 'online' ? props.extId : undefined);
+    tickAt.current = tick;
     updateBuffered();
     // Seeked back from the end screen: put it away.
     if (!v.ended && v.duration - v.currentTime > 3) {
@@ -1750,6 +1871,7 @@ export function Player(props: PlayerProps) {
     if (isIncognito()) shelveDone(mediaId, epNumber, totalEpisodes);
     // Kept on this device (and your others) whether or not AniList is linked.
     markWatchedLocal(mediaId, epNumber);
+    noteDone('w', mediaId, 0, props.kind === 'online' ? props.extId : undefined);
     // Next episodes for offline, on Wi-Fi, if that's turned on.
     if (props.kind === 'online' && mediaId > 0 && (s.settings.autoDownloadNext ?? 0) > 0) {
       void downloadAhead({ extId: props.extId, itemId: props.itemId, mediaId, title, cover, total: totalEpisodes }, props.episodes, epNumber, audio).then(
@@ -1783,7 +1905,10 @@ export function Player(props: PlayerProps) {
       setFinished(true);
       return;
     }
-    if (getState().settings.autoNext) setUpNext(5);
+    if (!getState().settings.autoNext) return;
+    // A long run nobody touched: maybe you fell asleep. Not in a party, where the others are there.
+    if (getState().settings.stillThere !== false && pt.status !== 'live' && byItself.count >= 4 && Date.now() - byItself.touched > 90 * 60_000) return setStill(true);
+    setUpNext(5);
   };
 
   // Watch party: let the party read and steer this player, and tell it what the user does.
@@ -1943,6 +2068,16 @@ export function Player(props: PlayerProps) {
     for (let l = now; l >= 0 && secs(to) > 0.6; l--) if (h.levels[l].details) to = l;
     if (to < now) h.nextAutoLevel = to;
   };
+  /** Missed what was said: back to where the last line starts (the one before, right after it began), or 6 seconds. */
+  const again = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    const t = (v.currentTime - cueAt.lag) / cueAt.scale;
+    const said = (activeSub >= 0 ? subs[fileSub]?.cues : undefined)?.filter((c) => !c.sign && c.start < t - 1.2 && c.start > t - 25);
+    const from = said?.length ? Math.max(...said.map((c) => c.start)) * cueAt.scale + cueAt.lag - 0.25 : v.currentTime - 6;
+    seek(Math.max(0, from));
+    if (v.paused) void v.play().catch(() => {});
+  };
   const seek = (t: number) => {
     const v = videoRef.current;
     if (!v || !(v.duration > 0)) return;
@@ -1982,7 +2117,7 @@ export function Player(props: PlayerProps) {
     closePlayer();
     // Still in the party: nothing reopens the episode by itself while it just plays on, so offer the way back.
     const pt = getParty();
-    if (pt.status === 'live' && pt.playing) toast('You left the screening. The party goes on.', 'info', { label: 'Back to it', run: () => void backToScreening() }, 20_000);
+    if (pt.status === 'live' && pt.playing) toast('You left the screening. The party goes on.', 'alert', { label: 'Back to it', run: () => void backToScreening() });
   };
 
   useEffect(() => {
@@ -2049,6 +2184,9 @@ export function Player(props: PlayerProps) {
           break;
         case ']':
           setRate((r) => SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(r) + 1)] ?? 1);
+          break;
+        case 'r':
+          again();
           break;
         case 'z':
           nudgeDelay(-0.1);
@@ -2356,6 +2494,7 @@ export function Player(props: PlayerProps) {
                 ['[ / ]', 'Slower / faster'],
                 ['Hold the picture', 'Double speed'],
                 [', / .', 'Frame back / forward (paused)'],
+                ['R', 'Hear the last line again'],
                 ['Z / X', 'Subtitles earlier / later'],
                 ['A', 'Fit, Zoom, Stretch'],
                 ['F', 'Fullscreen'],
@@ -2394,41 +2533,39 @@ export function Player(props: PlayerProps) {
           </button>
         </div>
       )}
+      {filling != null && !error && (
+        <div className="filling" role="status">
+          <b>Your internet is slower than this video</b>
+          <span className="muted">Loading some ahead, so it doesn’t keep stopping.</span>
+          <div className="filling-bar"><i style={{ transform: `scaleX(${filling})` }} /></div>
+          <button className="btn sm glass" onClick={() => stopHold.current()}>Play now</button>
+        </div>
+      )}
+      {still && !finished && !error && (
+        <div className="still" role="dialog" aria-label="Still watching?">
+          <div className="glass strong">
+            <h2>Still watching?</h2>
+            <span className="muted">The next episode waits until you say so.</span>
+            <div className="row-actions">
+              <button className="btn primary" autoFocus onClick={() => (setStill(false), goNext())}>Yes, go on</button>
+              <button className="btn glass" onClick={close}>That's it for today</button>
+            </div>
+          </div>
+        </div>
+      )}
       {finished && !error && (
-        <div className="player-center season-end-wrap">
-          <div className="season-end glass strong" role="dialog" aria-label="Season finished">
-            <span className="season-end-badge">
-              {seasonEnd
-                ? place?.here?.part
-                  ? `${place.here.group} · Part ${place.here.part} finished`
-                  : `${place?.here?.label ?? 'Season'} finished`
-                : totalEpisodes && epNumber < totalEpisodes
-                  ? 'End of this source'
-                  : "You're all caught up"}
-            </span>
-            <b className="season-end-title">{title}</b>
-            <span className="muted small">
-              {seasonEnd
-                ? `You've watched all ${totalEpisodes} episodes${place?.here?.part ? ` of Part ${place.here.part}` : ''}.${
-                    nextEntry ? (samePart ? ` ${nextSeason!.group} carries on in Part ${nextSeason!.part}.` : '') : ' Nothing comes after this yet.'
-                  }`
-                : totalEpisodes && epNumber < totalEpisodes
-                  ? `This source stops at episode ${epNumber} of ${totalEpisodes}. Pick another source on the show's page for the rest.`
-                  : `Episode ${epNumber} is the newest one out. New episodes show up in your library when they're released.`}
-            </span>
-            <div className="season-end-actions">
-              {(seasonEnd || !totalEpisodes) && nextEntry && (
-                <button
-                  className="btn primary"
-                  onClick={() => {
-                    close();
-                    navigate({ name: 'anime', id: nextEntry.id });
-                  }}
-                >
-                  <INext size={16} />{' '}
-                  {samePart ? `Continue: ${nextSeason!.label}` : `Next: ${nextSeason ? [...new Set([nextSeason.label, nextSeason.arc])].filter(Boolean).join(' · ') : nextEntry.title}`}
-                </button>
-              )}
+        <EndScene
+          kind="anime"
+          mediaId={mediaId}
+          title={title}
+          cover={props.kind === 'online' ? props.cover : props.task.cover}
+          at={epNumber}
+          total={totalEpisodes}
+          done={!!seasonEnd}
+          onBack={() => setFinished(false)}
+          onLeave={close}
+          actions={
+            <>
               {hasNext && seasonEnd && (
                 <button className="btn glass" onClick={() => (setFinished(false), goNext())}>
                   Keep going: episode {online ? props.episodes[nextIndex]?.number : ''}
@@ -2447,9 +2584,9 @@ export function Player(props: PlayerProps) {
               <button className="btn ghost" onClick={close}>
                 <IBack size={16} /> Back to episodes
               </button>
-            </div>
-          </div>
-        </div>
+            </>
+          }
+        />
       )}
       {error && (
         <div className="player-center">
@@ -2490,8 +2627,19 @@ export function Player(props: PlayerProps) {
 
       {inPlace && <Signs key={fileSub} ass={inPlace} video={videoRef} fit={fit} clock={cueAt} />}
       {activeSub >= 0 && shown.signs && <div className={cx('signs-small', showControls && 'lift')}>{shown.signs}</div>}
-      {activeSub >= 0 && <SubLines text={shown.top} top lift={showControls || !playing} />}
-      {activeSub >= 0 && <SubLines text={shown.text} lift={showControls || !playing} />}
+      {activeSub >= 0 && <SubLines rows={spoken(shown.top, shown.topWho)} top lift={showControls || !playing} />}
+      {activeSub >= 0 && <SubLines rows={spoken(shown.text, shown.who)} lift={showControls || !playing} />}
+      {scene.length > 0 && showControls && !finished && !still && menu === 'none' && !loading && (
+        <div className="scene-cast" aria-label="In this scene">
+          <span>In this scene</span>
+          {scene.map((x) => (
+            <div key={x.name}>
+              {x.face ? <SourceImg src={x.face} wide={48} none={null} /> : <i style={{ background: x.color }}>{x.name.slice(0, 1)}</i>}
+              <b style={{ color: x.color }}>{x.full ?? x.name}</b>
+            </div>
+          ))}
+        </div>
+      )}
       {gesture && (
         <div className="gesture-hud glass strong">
           {gesture.kind === 'vol' ? <IVolume size={18} /> : <span>☀</span>}
@@ -2691,6 +2839,7 @@ export function Player(props: PlayerProps) {
                 {dubbed && <div className="sub-note">{voiceOn ? 'Written down from the voices on this device. A word can be misheard.' : 'Subtitles from the source are often translated from the Japanese and differ from the Dub.'}</div>}
                 {!allSubs.length && <span className="muted small">No subtitle tracks</span>}
                 <button onClick={() => subFileRef.current?.click()}>{task ? 'Add a file to this download… (SRT / VTT / ASS)' : 'Load file… (SRT / VTT / ASS)'}</button>
+                {activeSub >= 0 && <button onClick={() => (setMenu('none'), again())} title="R">Hear the last line again</button>}
                 <div className="menu-row">
                   <span>Delay</span>
                   <button onClick={() => nudgeDelay(-0.1)} title="Z">−</button>
@@ -2702,6 +2851,14 @@ export function Player(props: PlayerProps) {
                     Auto-sync: {!autoSubs ? 'Off' : shift ? 'lined up' : 'listening…'}
                   </button>
                 )}
+                {activeSub >= 0 &&
+                  (speakers.size ? (
+                    <button className={cx(subWho !== 'off' && 'on')} onClick={() => updateSettings({ subWho: subWho === 'name' ? 'color' : subWho === 'color' ? 'off' : 'name' })}>
+                      Who is speaking: {subWho === 'name' ? 'Name' : subWho === 'color' ? 'Colour' : 'Off'}
+                    </button>
+                  ) : (
+                    <div className="sub-note">These subtitles don’t say who is speaking.</div>
+                  ))}
                 <div className="menu-row">
                   <span>Size</span>
                   <button onClick={() => updateSettings({ subScale: Math.max(0.6, Math.round((subScale - 0.1) * 10) / 10) })}>−</button>
@@ -2748,7 +2905,7 @@ export function Player(props: PlayerProps) {
                         setMenu('none');
                       }}
                     >
-                      {s.quality ?? `Stream ${i + 1}`} {s.audio ? `· ${s.audio.toUpperCase()}` : ''}
+                      {s.quality ?? `Stream ${i + 1}`} {streamCut(s) && !/censor|uncut|bd|blu/i.test(s.quality ?? '') ? `· ${CUT_NAMES[streamCut(s) as 'uncut']}` : ''} {s.audio ? `· ${s.audio.toUpperCase()}` : ''}
                     </button>
                   ))}
                   {window.lumina.castVideo && stream && (

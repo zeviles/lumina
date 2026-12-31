@@ -3,12 +3,12 @@
 // the same name, which is usually the whole series at once.
 import { gql, peekMedia, titleOf, type Media } from './anilist';
 import { getState } from '../state';
-import { buildStory, chainLinks, kindOf, nextInStory, parentOf, unlinked, type Season, type Story, type StoryNode, type StoryTitle } from './story';
+import { buildStory, chainLinks, kindOf, kinOf, mainOf, nextInStory, parentOf, unlinked, type Kin, type Season, type Story, type StoryNode, type StoryTitle } from './story';
 
-export type { Season, Story, StoryEntry } from './story';
+export type { Kin, Season, Story, StoryEntry } from './story';
 export { nextInStory };
 
-const FIELDS = `id type format status isAdult duration episodes chapters seasonYear startDate { year month day } synonyms
+const FIELDS = `id type format status isAdult duration episodes chapters seasonYear popularity countryOfOrigin startDate { year month day } synonyms
   title { romaji english native userPreferred } coverImage { large }`;
 const LINKS = (inner: string) => `relations { edges { relationType(version: 2) node { ${inner} } } }`;
 const BY_ID = `media(id_in: $ids) { ${FIELDS} ${LINKS(`${FIELDS} ${LINKS(FIELDS)}`)} }`;
@@ -25,6 +25,10 @@ interface Kept {
   nodes: StoryNode[];
   /** Entry id → its links, as [type, id]. */
   links: Record<number, [string, number][]>;
+  /** What else belongs to it (see Story.kin). Records from before 1.0.25 don't have it: asked again when used. */
+  kin?: Kin[];
+  /** Entry id → the main comic it hangs off. */
+  up?: Record<number, number>;
 }
 
 // Entries with their links, kept for every series opened. Read once, then in memory.
@@ -72,7 +76,8 @@ function workOut(k: Kept, id: number): Story | null {
     const edges = (k.links[n.id] ?? []).flatMap(([relationType, to]) => (bare.has(to) ? [{ relationType, node: bare.get(to)! }] : []));
     nodes.set(n.id, { ...n, relations: { edges } });
   }
-  return buildStory(nodes, id, name);
+  const s = buildStory(nodes, id, name);
+  return s && { ...s, kin: k.kin, parent: k.up?.[id] };
 }
 
 /** Every entry of the series with all its names, as far as it has been loaded. */
@@ -167,6 +172,11 @@ async function load(id: number): Promise<Kept> {
     out.links[n.id] = edges.map((e) => [e.relationType, e.node.id]);
     if (n.id !== id && buildStory(nodes, n.id, name)?.seasons[0]?.id === (story?.seasons[0]?.id ?? 0) && story?.seasons.length) out.ids.push(n.id);
   }
+  if (story) out.kin = kinOf(nodes, story);
+  for (const x of out.ids) {
+    const up = mainOf(nodes, x);
+    if (up && !out.ids.includes(up)) (out.up ??= {})[x] = up;
+  }
   return out;
 }
 /** The show's name as far as its first subtitle or season, to find the rest of the series by. */
@@ -198,7 +208,7 @@ export async function storyOf(id: number, onFresh?: (s: Story) => void): Promise
     return p.then((got) => storyFrom(got, id));
   };
   if (!k) return fetchIt();
-  if (Date.now() - k.at > FRESH) void fetchIt().then((s) => s && onFresh?.(s), () => {});
+  if (Date.now() - k.at > FRESH || !k.kin) void fetchIt().then((s) => s && onFresh?.(s), () => {});
   return storyFrom(k, id);
 }
 

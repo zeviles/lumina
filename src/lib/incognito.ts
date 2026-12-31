@@ -72,10 +72,10 @@ let warnedAt = 0;
 export function warnIncognito() {
   if (!isIncognito() || Date.now() - warnedAt < 10 * 60_000) return;
   warnedAt = Date.now();
-  toast('You’re still in Incognito, so your progress isn’t saved.', 'info', off, 12_000);
+  toast('You’re still in Incognito, so your progress isn’t saved.', 'alert', off);
 }
 
 /** After a start: Incognito was still on when Lumina closed. */
 export function tellIncognitoEnded() {
-  if (incognitoEnded()) toast('Incognito ended when Lumina closed. What you watch and read is saved again.', 'info', { label: 'Turn on again', run: () => setIncognito(true) }, 12_000);
+  if (incognitoEnded()) toast('Incognito ended when Lumina closed. What you watch and read is saved again.', 'info', { label: 'Turn on again', run: () => setIncognito(true) });
 }

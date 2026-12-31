@@ -2,6 +2,8 @@
 import { useSyncExternalStore } from 'react';
 import { BACKUP_KEYS, getState, isExtOff, setState, stampNow, withoutStamps, type AppState, type Category, type LocalEntry, type MediaKind, type UpdateItem } from '../state';
 import { findMapping, sourceChapters, sourceEpisodes, supports } from './extensions';
+import { pickDay } from './diary';
+import { mergeBy } from './progressMerge';
 import { toast } from './toast';
 
 export const alKey = (mediaId: number) => `al:${mediaId}`;
@@ -278,6 +280,8 @@ export async function restoreBackup(text: string, password?: string): Promise<{ 
     if (k === 'settings') setState('settings', { ...keep.settings, ...data.settings, pinHash: keep.settings.pinHash });
     // What the backup doesn't have wasn't removed by you: your other devices keep theirs.
     else if (k === 'categories' || k === 'entryCategories') withoutStamps(() => setState(k, data[k]));
+    // The diary only ever grows: what this device noted since the backup stays.
+    else if (k === 'diary') setState('diary', mergeBy(keep.diary ?? {}, data.diary, pickDay) ?? keep.diary);
     else setState(k, data[k] as AppState[typeof k]);
   }
   // Reinstall the extensions (their code isn't in the backup).

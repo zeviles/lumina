@@ -15,7 +15,9 @@ import { askDevices } from '../lib/devices';
 import { roomy } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
 import { shelveDone, shelveSpot } from '../lib/shelf';
+import { EndScene } from '../components/EndScene';
 import { IncognitoPill } from '../components/Incognito';
+import { noteDone, noteTime, saveDiary } from '../lib/diary';
 import { clearSpot, noteSpot } from '../lib/spot';
 import { downloadsLoaded, findDownload, getDownloadTasks } from '../lib/downloads';
 import { Segmented, Spinner, Toggle } from '../components/ui';
@@ -281,7 +283,7 @@ export function Reader(props: ReaderProps) {
   const saveY = useRef(() => {});
   // Leaving or hiding the app: what was read is written to disk at once.
   useEffect(() => {
-    const now = () => (saveY.current(), persistNow('readPos', 'readLocal', 'history'), clearSpot());
+    const now = () => (saveY.current(), saveDiary(true), persistNow('readPos', 'readLocal', 'history'), clearSpot());
     const onVis = () => document.visibilityState === 'hidden' && now();
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pagehide', now);
@@ -291,6 +293,22 @@ export function Reader(props: ReaderProps) {
       now();
     };
   }, []);
+
+  // Reading time for the diary: only while something happens. A page left open over lunch isn't read.
+  const extOf = props.kind === 'online' ? props.extId : undefined;
+  useEffect(() => {
+    let moved = Date.now();
+    const touch = () => void (moved = Date.now());
+    const what = ['scroll', 'wheel', 'pointerdown', 'keydown', 'touchmove'] as const;
+    for (const w of what) window.addEventListener(w, touch, { passive: true, capture: true });
+    const t = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && Date.now() - moved < 75_000) noteTime('r', mediaId, 5, extOf);
+    }, 5000);
+    return () => {
+      clearInterval(t);
+      for (const w of what) window.removeEventListener(w, touch, { capture: true });
+    };
+  }, [mediaId, extOf]);
 
   // The first time the reader opens (each launch), show where to tap.
   const [tapHint, setTapHint] = useState(() =>
@@ -519,6 +537,7 @@ export function Reader(props: ReaderProps) {
     noteSpot(() => ({ key: 'readPos', id: posKey, pos: getState().readPos[posKey], mediaId, title, number, manga: true }));
     if (readEnough && !markedRead.current) {
       markedRead.current = true;
+      noteDone('r', mediaId, pages.length, extOf);
       const st = getState();
       setState('readLocal', { ...st.readLocal, [mediaId]: Math.max(st.readLocal[mediaId] ?? 0, Math.floor(number)) });
       if (st.settings.readerSync && st.auth && mediaId > 0) {
@@ -554,7 +573,7 @@ export function Reader(props: ReaderProps) {
       };
       // Not a page turned here yet: just go there.
       if (pageRef.current === startPage) (jump(), toast(`Carrying on at page ${to + 1}, from your other device`));
-      else toast(`Read up to page ${to + 1} on another device`, 'info', { label: `Go to page ${to + 1}`, run: jump }, 12_000);
+      else toast(`Read up to page ${to + 1} on another device`, 'info', { label: `Go to page ${to + 1}`, run: jump });
     });
     return () => void off();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -732,7 +751,9 @@ export function Reader(props: ReaderProps) {
     if (s.readerBackTo === 'stay') return void toast('First page of this chapter', 'info', { label: 'Previous chapter', run: () => goChapter(-1) });
     goChapter(-1, s.readerBackTo === 'start' ? 'start' : 'end');
   }, [hasPrev, goChapter, s.readerBackTo]);
-  const pastEnd = useCallback(() => (hasNext ? goChapter(1) : void toast('That was the last chapter')), [hasNext, goChapter]);
+  /** The last chapter is read: the end scene is up. */
+  const [finished, setFinished] = useState(false);
+  const pastEnd = useCallback(() => (hasNext ? goChapter(1) : setFinished(true)), [hasNext, goChapter]);
 
   /** Webtoon: at the top of the first page (the button to the chapter before is above it). */
   const atTop = () => (scroller.current?.scrollTop ?? 0) <= (scroller.current?.querySelector<HTMLElement>('[data-index="0"]')?.offsetTop ?? 0) + 4;
@@ -1126,6 +1147,20 @@ export function Reader(props: ReaderProps) {
     io.observe(el);
     return () => io.disconnect();
   }, [paged, hasNext, s.readerAutoNext, pages, auto]);
+  // The very last chapter read to the bottom: the end scene comes up, once. Gone back from it, the page stays yours.
+  const sceneShown = useRef(false);
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || paged || hasNext || !pages || !s.readerAutoNext) return;
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const look = () => {
+      clearTimeout(t);
+      if (sceneShown.current || !(moved.current || auto) || el.scrollTop < 300 || el.scrollTop + el.clientHeight < el.scrollHeight - 6) return;
+      t = setTimeout(() => ((sceneShown.current = true), setFinished(true)), 900);
+    };
+    el.addEventListener('scroll', look, { passive: true });
+    return () => (clearTimeout(t), el.removeEventListener('scroll', look));
+  }, [paged, hasNext, s.readerAutoNext, pages, auto]);
   useEffect(() => {
     if (nextIn == null) return;
     if (nextIn <= 0) {
@@ -1329,10 +1364,29 @@ export function Reader(props: ReaderProps) {
                 )}
               </>
             ) : (
-              <span className="muted">You're all caught up.</span>
+              <button className="btn primary" onClick={(e) => (e.stopPropagation(), setFinished(true))}>
+                See what's next
+              </button>
             )}
           </div>
         </div>
+      )}
+      {finished && !hasNext && (
+        <EndScene
+          kind="manga"
+          mediaId={mediaId}
+          title={props.kind === 'online' ? props.title : props.task.title}
+          cover={props.kind === 'online' ? props.cover : props.task.cover}
+          at={number}
+          total={total}
+          onBack={() => setFinished(false)}
+          onLeave={close}
+          actions={
+            <button className="btn ghost" onClick={close}>
+              <IBack size={16} /> Back to chapters
+            </button>
+          }
+        />
       )}
       {s.readerNight > 0 && <div className="night-tint" style={{ opacity: s.readerNight * 0.35 }} />}
       {tapHint && (

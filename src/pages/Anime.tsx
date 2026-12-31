@@ -5,6 +5,7 @@ import { fitsLang, langName } from '../lib/lang';
 import { Banner, SourceImg } from '../components/Cover';
 import { SourcePicker } from '../components/SourcePicker';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Talks } from '../components/Talks';
 import {
   cleanDescription,
   deleteEntry,
@@ -32,7 +33,7 @@ import { bestEntry, dropTrial, findInRepos, findOnInstalled, findSeasonSlice, fi
 import { sourcesFor } from '../lib/coverage';
 import { useActiveArt } from '../lib/backdrop';
 import { checkLinks, checkNow, doubtful, dropLink, wrongKind } from '../lib/savedLinks';
-import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, setManualSource } from '../lib/autoSource';
+import { findBestSource, forgetPick, lastPick, linkSource, rememberPick, isManualSource, setManualSource } from '../lib/autoSource';
 import { cap, cx, timeUntil } from '../lib/util';
 import { navigate } from '../nav';
 import { getState, setState, useAppState, watchedUpTo, type MediaKind } from '../state';
@@ -42,7 +43,12 @@ import { TrailerPlayer } from '../components/TrailerPlayer';
 import { dropTrailer, useTrailers } from '../lib/trailers';
 import { Row } from '../components/Row';
 import { ChapterList, EpisodeList } from '../components/Units';
-import { SeriesSection, useStory } from '../components/SeriesSection';
+import { UncutDialog } from '../components/UncutDialog';
+import { CUT_NAMES, cutOf } from '../lib/uncut';
+import { ComingSoon, NovelNote, RemindButton, StartHere } from '../components/Remind';
+import { notOut } from '../lib/reminders';
+import { WORLD_NAMES, worldGroups, worldOf, type WorldGroup } from '../lib/world';
+import { SeriesSection, useWholeStory } from '../components/SeriesSection';
 import { TitleMenu } from '../components/TitleMenu';
 import { CastRow } from './People';
 import { SeriesDialog } from '../components/SeriesDialog';
@@ -68,7 +74,9 @@ export function AnimePage({ id }: { id: number }) {
   const [menu, setMenu] = useState(false);
   useEffect(() => setDlOpen(false), [id]);
   const trailers = useTrailers(media && media.description !== undefined ? media : null);
-  const story = useStory(id);
+  const story = useWholeStory(id);
+  const [searchFor, setSearchFor] = useState(0);
+  const [worldGroup, setWorldGroup] = useState<WorldGroup | 'all'>('all');
   const [trailerAt, setTrailerAt] = useState(0);
   useEffect(() => (setShowTrailer(false), setTrailerAt(0)), [id]);
   const auth = useAppState((s) => s.auth);
@@ -151,10 +159,14 @@ export function AnimePage({ id }: { id: number }) {
   const kind: MediaKind = manga ? 'manga' : 'anime';
   const total = unitCount(media);
   const desc = cleanDescription(media.description);
+  // Folded, the empty lines and "(Source: …)" would only push a lone "…" into the last line.
+  const short = desc.replace(/\s*\((?:Source|Written by)[^)]*\)\s*$/i, '').replace(/\n{2,}/g, '\n') || desc;
   // Seasons, films and the rest of the story have their own section above.
-  const main = story?.entries.filter((e) => e.main) ?? [];
-  const inStory = new Set(main.length > 1 ? main.map((e) => e.id) : []);
-  const relations = media.relations.edges.filter((e) => visible(e.node) && !inStory.has(e.node.id));
+  // Not out yet: nothing to look for, unless you want to (a source may be early, or AniList late).
+  const unreleased = notOut(media);
+  const world = worldOf(story, id, { main: false, related: media.relations.edges });
+  const groups = worldGroups(world);
+  const around = groups.includes(worldGroup as WorldGroup) ? world.filter((x) => x.group === worldGroup) : world;
   const recs = media.recommendations.nodes.map((n) => n.mediaRecommendation).filter((m): m is NonNullable<typeof m> => !!m && visible(m));
   const trailer = trailers[trailerAt] ?? trailers[0];
   const key = alKey(media.id);
@@ -192,8 +204,11 @@ export function AnimePage({ id }: { id: number }) {
             {media.isAdult && <span className="chip adult inline">18+</span>}
           </div>
           {media.nextAiringEpisode && (
+            <div className="airing-row">
             <div className="airing glass">
               Episode {media.nextAiringEpisode.episode} airs in {timeUntil(media.nextAiringEpisode.airingAt)}
+            </div>
+            {!unreleased && <RemindButton media={media} small />}
             </div>
           )}
           </div>
@@ -205,7 +220,7 @@ export function AnimePage({ id }: { id: number }) {
             ))}
           </div>
           <p className={cx('desc', expanded && 'open')} onClick={() => setExpanded(!expanded)}>
-            {desc || (media.description === undefined ? 'Loading…' : 'No description available.')}
+            {(expanded ? desc : short) || (media.description === undefined ? 'Loading…' : 'No description available.')}
           </p>
           <div className="anime-actions">
             {trailer && (
@@ -243,17 +258,40 @@ export function AnimePage({ id }: { id: number }) {
 
       <SeriesSection id={media.id} manga={manga} story={story} progress={progress} />
 
-      <SourcesPanel media={media} kind={kind} progress={progress} />
+      {!unreleased && <StartHere story={story} media={media} progress={progress} />}
+      {unreleased && searchFor !== media.id ? (
+        <ComingSoon media={media} story={story} onSearch={() => setSearchFor(media.id)} />
+      ) : media.format === 'NOVEL' ? (
+        <NovelNote media={media} story={story} />
+      ) : (
+        <SourcesPanel media={media} kind={kind} progress={progress} />
+      )}
 
-      <CastRow key={media.id} id={media.id} title={titleOf(media)} />
-
-      {relations.length > 0 && (
-        <Row title="Related">
-          {relations.map((e) => (
-            <AnimeCard key={e.node.id} media={e.node} badge={cap(e.relationType)} typeTag={isManga(e.node) !== isManga(media)} />
+      {world.length > 0 && (
+        <Row
+          key={`world:${media.id}`}
+          title={`More of ${story?.name ?? titleOf(media)}`}
+          action={
+            groups.length > 0 ? (
+              <div className="es-filter" role="group" aria-label="Show only">
+                {(['all', ...groups] as const).map((g) => (
+                  <button key={g} className={cx('pill', (g === worldGroup || (g === 'all' && around === world)) && 'on')} onClick={() => setWorldGroup(g)}>
+                    {g === 'all' ? 'All' : WORLD_NAMES[g]}
+                  </button>
+                ))}
+              </div>
+            ) : undefined
+          }
+        >
+          {around.map((x) => (
+            <AnimeCard key={x.media.id} media={x.media} badge={x.label} />
           ))}
         </Row>
       )}
+
+      <CastRow key={media.id} id={media.id} title={titleOf(media)} />
+      <Talks key={`talks:${media.id}`} id={media.id} manga={manga} progress={progress} />
+
       {recs.length > 0 && (
         <Row title="You might also like">
           {recs.map((m) => (
@@ -791,6 +829,7 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
   // A saved link is only used once it's clear that it isn't another season's (savedLinks.ts): at once when the series is
   // known, else after a short wait; a wrong one found later is still let go.
   const [cleared, setCleared] = useState(0);
+  const [uncutOpen, setUncutOpen] = useState(false);
   const [autoRound, setAutoRound] = useState(0);
   useEffect(() => {
     let alive = true;
@@ -1218,6 +1257,10 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
             <IGlobe size={14} /> Open site
           </button>
         )}
+        {mapping && ['uncut', 'disc'].includes(cutOf(mapping.title)) && <span className="cut-tag" style={{ margin: 0 }}>{CUT_NAMES[cutOf(mapping.title) as 'uncut']}</span>}
+        <button className="btn sm glass" onClick={() => setUncutOpen(true)} title="Asks all your sources for an uncensored or Blu-ray version">
+          Uncensored?
+        </button>
         <button className="btn sm glass" onClick={() => setMatcher(true)}>
           <ISearch size={14} /> {mapping ? 'Wrong match?' : 'Search manually'}
         </button>
@@ -1296,6 +1339,16 @@ function SourcesPanel({ media, kind, progress }: { media: MediaDetail; kind: Med
         </>
       )}
 
+      {uncutOpen && (
+        <UncutDialog
+          media={media}
+          onClose={() => {
+            setUncutOpen(false);
+            const now = getState().preferredSource[media.id];
+            if (now && isManualSource(media.id)) setExtId(now);
+          }}
+        />
+      )}
       {matcher && (
         <Matcher
           extId={extId}

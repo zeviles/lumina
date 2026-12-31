@@ -4,7 +4,7 @@ import { quiet, slowLine } from '../lib/images';
 import { addToLibrary, alKey } from '../lib/library';
 import { toast } from '../lib/toast';
 import { cap, cx } from '../lib/util';
-import { carryOn, navigate } from '../nav';
+import { carryOn, navigate, usePlayer, useReader } from '../nav';
 import { useAppState } from '../state';
 import { Banner, Cover, SourceImg } from './Cover';
 import { IBook, ICheck, IPlay, IPlus, IStar } from './icons';
@@ -27,12 +27,16 @@ export function Spotlight({ items }: { items: Media[] }) {
   const [at, setAt] = useState(0);
   const i = at % items.length;
   const [paused, setPaused] = useState(false);
+  /** The player or the reader is open: nobody sees this, and its pictures would take the line away from them. */
+  const watching = usePlayer();
+  const reading = useReader();
+  const behind = !!watching || !!reading;
   const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   useEffect(() => {
-    if (paused || still || items.length < 2) return;
+    if (paused || still || behind || items.length < 2) return;
     const t = setTimeout(() => setAt((x) => x + 1), SHOW_MS);
     return () => clearTimeout(t);
-  }, [at, paused, still, items.length]);
+  }, [at, paused, still, behind, items.length]);
 
   // Only the art on screen and the next one are loaded, after the covers when the line is slow.
   const [reach, setReach] = useState(0);

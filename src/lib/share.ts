@@ -6,8 +6,8 @@ import { getState, setState, type MediaKind, type VideoShare } from '../state';
 import { deleteEntry, gql, isManga, saveEntry, titleOf, type ListEntry, type ListStatus, type Media } from './anilist';
 import { addToLibrary, alKey, removeFromLibrary, setLocalList } from './library';
 import { dismissToast, toast } from './toast';
-import { embedVideo, fileFrames, inTime, instagramEmbed, jpeg, pageFrames, pagesOf, readComments, readSpoken, readText, scenesOf, toCanvas, whichScene, type Comment, type Frame, type Scene } from './videoClues';
-import { findTitles, NO_CLUES, readVideoPage, siteOf, videoLink, type Clues, type Found, type FoundTitle, type VideoText } from './videoTitles';
+import { embedVideo, facesIn, fileFrames, inTime, instagramEmbed, instagramItem, jpeg, keepScenes, pageFrames, pagesOf, plainLetters, playerFrames, readComments, readLogos, readSpoken, readText, readyReaders, scenesAgree, scenesBefore, scenesOf, sceneShare, standsOut, stillTitles, tiktokVideo, toCanvas, whichScene, worthMention, youtubeBoard, type Comment, type Faces, type Frame, type Scene } from './videoClues';
+import { ALIKE, findTitles, NO_CLUES, readyTitles, readVideoPage, siteOf, videoLink, type Clues, type Found, type FoundTitle, type VideoText } from './videoTitles';
 
 export interface ShareView {
   id: string;
@@ -22,6 +22,8 @@ export interface ShareView {
   own?: boolean;
   frames?: Frame[];
   clues?: Clues;
+  /** What couldn't be looked at this time: the site or the scene search has had enough questions. */
+  missed?: string[];
   /** Its scenes have been compared. */
   looked?: boolean;
   /** It recommends several. */
@@ -44,7 +46,7 @@ const emit = () => {
 };
 export const useShare = () =>
   useSyncExternalStore((l) => (listeners.add(l), () => void listeners.delete(l)), () => snap);
-export const openShares = () => ((open = 'list'), emit());
+export const openShares = () => (readyTitles(), (open = 'list'), emit());
 export const closeShares = () => ((open = null), emit());
 /** Changes a share that may no longer be the one on screen. */
 function patch(v: ShareView, p: Partial<ShareView>): ShareView {
@@ -124,22 +126,76 @@ const uniq = (l: string[]) => [...new Set(l)];
 /** What was found out about a video while the app is open: opening it again asks nobody. */
 const known = new Map<string, Clues>();
 
-/** Asks trace.moe about some scenes, one after the other, until two are of the same show. */
-async function compareScenes(v: ShareView, frames: Frame[], most: number): Promise<{ scenes: Scene[]; error?: string }> {
-  const pics = scenesOf(frames, most);
+/** "Romance anime in 2026", "wholesome anime moments": scenes of many shows, most likely. */
+const MIX = /\b(?:moments|scenes|compilation|edits|fights|couples|characters|girls|boys|openings|animes|every|best|top|favou?rites?|underrated|recommendations?|recs?)\b|\banime\s+(?:in|of|from|to|that|where|with)\b/i;
+/** A mix is looked at more closely: that many pictures at most. (100 questions a day are free.) */
+const MIX_MOST = 8;
+
+/**
+ * Asks trace.moe about some scenes, one after the other and from all over the video: until two are of the same show, or, when
+ * they are of different ones, until every part of it was looked at.
+ */
+const flipped = (pic: HTMLCanvasElement) => {
+  const c = document.createElement('canvas');
+  c.width = pic.width;
+  c.height = pic.height;
+  const g = c.getContext('2d')!;
+  g.translate(c.width, 0);
+  g.scale(-1, 1);
+  g.drawImage(pic, 0, 0);
+  return c;
+};
+
+async function compareScenes(v: ShareView, frames: Frame[], most: number, told = '', till = Infinity, stop = () => false): Promise<{ scenes: Scene[]; faces?: Faces; error?: string }> {
+  // Shared before, on whatever day: known already.
+  const before = v.link ? scenesBefore(v.link) : undefined;
+  if (before) return before;
+  const all = scenesOf(frames, Math.max(most, MIX_MOST));
+  // Beginning, end, middle, and then between those.
+  const order: number[] = [];
+  for (let step = Math.max(1, all.length - 1); order.length < all.length; step /= 2) for (let i = 0; i <= all.length - 1; i += step) if (!order.includes(Math.round(i))) order.push(Math.round(i));
+  if (localStorage.getItem('lumina.debugShare')) console.log('share scenes to compare', all.length, 'of', frames.length, 'may ask', sceneShare(most));
   const scenes: Scene[] = [];
-  for (const [n, f] of pics.entries()) {
-    patch(v, { step: `Comparing scene ${n + 1} of ${pics.length} with anime…` });
+  let answered = 0;
+  // Edits are often mirrored, and trace.moe finds no mirrored picture. Tried in place of a third scene, not on top of it.
+  let mirrored = false;
+  // The second opinion looks at the same pictures at the same time, but only where nothing else gave a hint.
+  let done = false;
+  const second = most > 2 ? facesIn(order.slice(0, 4).map((i) => all[i].canvas), () => done || stop() || Date.now() > till).catch((): Faces => []) : Promise.resolve<Faces>([]);
+  let mix = most > 2 && MIX.test(told);
+  let error: string | undefined;
+  for (let n = 0; n < Math.min(all.length, sceneShare(mix ? MIX_MOST : most)) && Date.now() < till && !stop(); n++) {
+    const turn = !mix && n === 2 && !mirrored && !scenes.some((s) => s.alike >= 0.8);
+    // (The first scene again, the other way round.)
+    const f = all[order[turn ? 0 : n]];
+    patch(v, { step: `Comparing scene ${n + 1} of ${Math.min(all.length, mix ? MIX_MOST : most)} with anime…` });
     try {
-      const s = await whichScene(await jpeg(f.canvas));
+      const s = await whichScene(turn || mirrored ? flipped(f.canvas) : f.canvas);
+      if (turn && s && (s.alike >= ALIKE || standsOut(s))) mirrored = true;
+      answered++;
       if (s) scenes.push({ ...s, at: f.at });
     } catch (e) {
-      return { scenes, error: errText(e) };
+      // (Its own words, or a plain one instead of "Failed to fetch".)
+      error = /used up/.test(errText(e)) ? errText(e) : "The scene search couldn't be reached.";
+      break;
     }
-    const good = scenes.filter((s) => s.alike >= 0.9).map((s) => s.id);
-    if (good.length > new Set(good).size) break;
+    const shows = new Set(scenes.filter(worthMention).map((s) => s.id));
+    if (most > 2 && shows.size > 1) mix = true;
+    if (scenesAgree(scenes.filter((s) => s.alike >= 0.9 || standsOut(s))) && (!mix || (shows.size === 1 && n >= 4))) {
+      done = true;
+      break;
+    }
+    // Three from all over it that are like nothing known: this isn't out of an anime, or not out of one trace.moe has.
+    if (!mix && n === 2 && !scenes.some((s) => s.alike >= 0.8)) break;
   }
-  return { scenes };
+  const faces = await second;
+  // (Nobody could be asked: another day it may work.)
+  if (stop()) return { scenes, faces };
+  // (Kept only when it was really asked: time may have run out before.)
+  if (!error && answered && sceneShare(1)) keepScenes(v.link, scenes, faces);
+  else if (!error && !scenes.length && all.length && !sceneShare(1)) error = 'The scene search is used up for now: it answers 100 questions a day from one connection, and with a VPN everyone on it shares them.';
+  if (faces.length) error = undefined;
+  return { scenes, faces, error };
 }
 
 /** Your own picture or video: its scenes leave this device only when you ask for it. */
@@ -147,9 +203,9 @@ export async function searchPicture(v: ShareView) {
   if (!v.frames?.length) return;
   patch(v, { state: 'looking', step: 'Comparing it with anime scenes…', note: undefined });
   try {
-    const { scenes, error } = await compareScenes(v, v.frames, 5);
+    const { scenes, faces, error } = await compareScenes(v, v.frames, 5, v.caption);
     // One picture is all there is: what trace.moe calls a match is offered, not called sure.
-    const clues: Clues = { ...(v.clues ?? NO_CLUES), scenes, asked: true };
+    const clues: Clues = { ...(v.clues ?? NO_CLUES), scenes, faces, asked: true };
     const { found, list } = await findTitles({ caption: v.caption, extra: '', shown: [] }, clues);
     patch(v, { state: 'done', step: undefined, looked: !error, clues, found, list, note: error ?? (found.length ? undefined : 'No anime scene looks enough like this.') });
   } catch (e) {
@@ -209,51 +265,192 @@ export const shareBusy = () => looking > 0;
 
 /** The pictures of an Instagram video, taken while it loads; the video isn't kept. */
 async function instagramVideo(link: string, html: string): Promise<string | null> {
+  // (Without a second page to wait for, when the first one has it.)
+  const own = instagramItem(link, html).video;
+  if (own) return own;
   const page = instagramEmbed(link, html);
   return (page && embedVideo(await window.lumina.videoPage(page))) || null;
 }
 /** A phone needs about twice as long for the same video: less time there would lose titles. */
 const slow = (ms: number) => (window.lumina.takeShare ? ms * 2 : ms);
 /** Goes through a video and reads its text at the same time. */
-async function watchAndRead(v: ShareView, url: string, stopped: () => boolean): Promise<{ all: Frame[]; screen: string[] }> {
-  const all: Frame[] = [];
-  const seen = fileFrames(url, (n, of) => patch(v, { step: `Going through the video: ${n} of ${of}…` }), stopped, all);
-  const screen = readText(all, slow(100_000), (n, of) => patch(v, { step: `Reading the text in it: ${n} of ${of}…` }), seen).catch((): string[] => []);
+async function watchAndRead(v: ShareView, url: string | null, stopped: () => boolean, o: { more?: (lines: string[]) => void; stop?: () => boolean } = {}, all: Frame[] = []): Promise<{ all: Frame[]; screen: string[] }> {
+  const step = (n: number, of: number) => patch(v, { step: `Going through the video: ${n} of ${of}…` });
+  const end = () => stopped() || !!o.stop?.();
+  const seen = url ? fileFrames(url, step, end, all) : playerFrames(step, end, all);
+  const screen = readText(all, slow(100_000), (n, of) => patch(v, { step: `Reading the text in it: ${n} of ${of}…` }), seen, o).catch((): string[] => []);
   await seen;
   return { all, screen: await screen };
 }
+/** The page is refused now and then (too many looks at once): what the site tells any other website about a video, its caption
+ * and its cover, is there all the same. */
+async function shortPage(link: string): Promise<VideoText> {
+  const site = siteOf(link);
+  if (site === 'Instagram') throw new Error('No such answer');
+  const d = JSON.parse(await window.lumina.videoGet(`https://www.${site === 'TikTok' ? 'tiktok' : 'youtube'}.com/oembed?format=json&url=${encodeURIComponent(link)}`));
+  const cover = String(d.thumbnail_url ?? '');
+  return { caption: String(d.title ?? ''), extra: '', cover: cover.startsWith('https://') ? cover : undefined };
+}
+
+/** How many it says it shows: "Top 10 …", "3 anime you should watch". */
+const promised = (caption: string) => Number(caption.match(/\btop\s*(\d{1,2})\b/i)?.[1] ?? caption.match(/(?<![#\d])\b(\d{1,2})\s+(?!(?:epi\p{L}*|eps?|seasons?|cours?|minutes?|hours?|years?|months?|days?|chapters?)(?!\p{L}))(?:[\p{L}'-]+\s+){0,5}(?:animes?|mangas?|manhwas?|shows?|series|movies)\b/iu)?.[1]) || 0;
+
+/**
+ * Everything a video gives away is looked at side by side, and weighed again whenever something new comes in: what is
+ * found shows at once. It ends as soon as two different things say the same show and nothing speaks against it, or when a
+ * list has as many as it promises. What counts as certain is the same as ever (findTitles).
+ */
 async function study(v: ShareView, link: string, html: string, page: VideoText): Promise<Found> {
   const old = known.get(link);
   if (old) return findTitles(page, old);
+  const site = siteOf(link);
+  const debug = import.meta.env.DEV || !!localStorage.getItem('lumina.debugShare');
+  const from = Date.now();
+  const tell = (what: string) => debug && console.log('share time', Date.now() - from, what);
   patch(v, { step: 'Reading the comments, the speech and the text in it…' });
-  const small = inTime(20_000, pageFrames(link, html)).catch(() => ({ sharp: [] as Frame[], all: [] as Frame[] }));
+  const clues: Clues = { comments: [], spoken: '', screen: [], scenes: [] };
+  const most = promised(page.caption);
+  let talked = false;
+  let settled = false;
+  let finish = () => {};
+  const early = new Promise<void>((ok) => (finish = ok));
+  let got: Found = { found: [], one: null, kinds: 0, list: false };
+  const sure = () => got.found.filter((f) => f.sure).length;
+
+  let again = false;
+  let judging: Promise<void> | null = null;
+  const weigh = (): Promise<void> => {
+    again = true;
+    return (judging ??= (async () => {
+      while (again && !settled) {
+        again = false;
+        const at = Date.now();
+        got = await findTitles(page, { ...clues, comments: [...clues.comments], screen: [...clues.screen] }, false);
+        tell(`weighed in ${Date.now() - at} ms: ${sure()} sure of ${got.found.length}, ${got.kinds} kinds`);
+        if (got.found.length) patch(v, { found: got.found, list: got.list });
+        if (sure() > had) [had, grew] = [sure(), Date.now()];
+        // (The comments come first: they are what would speak against it.)
+        if (talked && (got.list ? sure() >= Math.min(most >= 2 ? most : 25, 25) : got.one && got.kinds >= 2)) {
+          settled = true;
+          finish();
+        }
+      }
+      judging = null;
+    })().catch((e) => {
+      judging = null;
+      throw e;
+    }));
+  };
+  let last = 0;
+  let count = 0;
+  /** When the last new title came: a long video isn't watched to its end for nothing. */
+  let grew = Date.now();
+  let had = 0;
+  const lines = (l: string[]) => {
+    clues.screen = uniq([...clues.screen, ...l]);
+    // Not for every line: each time costs a moment, and now and then a question to AniList.
+    if (Date.now() - last < 2500 || clues.screen.length < count + 3) return;
+    last = Date.now();
+    count = clues.screen.length;
+    void weigh().catch(() => {});
+  };
+  // (A "Top 10" of which only four are known yet is worth the wait.)
+  const stale = () => {
+    const short = !had || (got.list && sure() < Math.min(most >= 2 ? most : 3, 25));
+    return Date.now() - from > slow(short ? 30_000 : 20_000) && Date.now() - grew > slow(short ? 14_000 : 8000);
+  };
+  const stop = () => settled || stale();
+  const how = { more: lines, stop };
+
+  const talk = inTime(20_000, readComments(link, html)).catch((): Comment[] => []).then((c) => {
+    clues.comments = c;
+    talked = true;
+    tell(`${c.length} comments`);
+    return weigh();
+  });
+  const speech = inTime(10_000, readSpoken(link, html)).catch(() => '').then((t) => {
+    clues.spoken = t;
+    return t ? weigh() : undefined;
+  });
+  const small = inTime(20_000, pageFrames(link, html)).catch(() => ({ sharp: [] as Frame[], all: [] as Frame[] })).then(async (f) => {
+    if (f.sharp.length || !page.cover) return f;
+    const b = await window.lumina.videoGet(page.cover, { bytes: true }).catch(() => '');
+    if (!b) return f;
+    const i = await createImageBitmap(new Blob([Uint8Array.from(atob(b), (c) => c.charCodeAt(0))]));
+    const pic = [{ canvas: toCanvas(i, i.width, i.height) }];
+    return { sharp: pic, all: pic };
+  }).catch(() => ({ sharp: [] as Frame[], all: [] as Frame[] }));
+  const film: Frame[] = [];
   const until = Date.now() + slow(70_000);
-  const film = (siteOf(link) === 'Instagram' ? instagramVideo(link, html) : Promise.resolve(null)).then((url) => (url ? watchAndRead(v, url, () => Date.now() > until) : null)).catch(() => null);
-  const frames = film.then((f) => (f?.all.length ? { sharp: [], all: f.all } : small));
-  const [comments, spoken, screen] = await Promise.all([
-    inTime(20_000, readComments(link, html)).catch((): Comment[] => []),
-    inTime(10_000, readSpoken(link, html)).catch(() => ''),
-    film.then(async (f) => (f?.all.length ? f.screen : readText((await small).sharp, 12_000))).catch((): string[] => []),
-  ]);
-  const clues: Clues = { comments, spoken, screen: uniq(screen), scenes: [] };
-  let got = await findTitles(page, clues);
-  // YouTube's small pictures of the whole video: a title card stands in them for what the description leaves out.
-  if (siteOf(link) === 'YouTube' && got.kinds < 2 && !(got.list && got.found.length >= 3)) {
+  let done = false;
+  // Begun at once: opening the player takes the longest.
+  const watched = site === 'YouTube' && window.lumina.player ? watchAndRead(v, null, () => done || stale() || Date.now() > until, how, film).then((f) => f.screen, (): string[] => []) : null;
+  const board = site === 'YouTube' ? youtubeBoard(html) : Promise.resolve([] as Frame[]);
+  const pictures = (async () => {
+    const url = site === 'YouTube' ? null : await (site === 'TikTok' ? tiktokVideo(html) : instagramVideo(link, html)).catch(() => null);
+    if (url) {
+      // A slow phone that has found nothing yet goes on to the end: the names may stand in the second half.
+      const enough = () => stale() && (!window.lumina.takeShare || had > 0 || Date.now() - from > 110_000);
+      const f = await watchAndRead(v, url, () => enough() || Date.now() > until, { more: lines, stop: () => settled || enough() }, film).catch(() => null);
+      tell(`film: ${film.length} pictures`);
+      if (f?.all.length) return void (clues.screen = uniq([...clues.screen, ...f.screen]));
+    }
+    lines(await readText((await small).sharp, 15_000, undefined, undefined, how).catch((): string[] => []));
+    tell('sharp pictures read');
+    await Promise.all([talk, weigh()]);
+    // The rest of a YouTube video is for what is still open: a title card stands in it for what the description leaves out.
+    if (settled || got.kinds >= 2 || (got.list && got.found.length >= 3 && sure() >= Math.min(most, 25))) return;
+    if (watched) {
+      const f = await watched;
+      tell(`player: ${film.length} pictures`);
+      if (film.length >= 6) return void (clues.screen = uniq([...clues.screen, ...f]));
+    }
+    const b = pagesOf(await board, 140);
+    if (!b.length) return;
     patch(v, { step: 'Reading the titles in the pictures…' });
-    const more = await readText(pagesOf((await frames).all, 140), slow(45_000), (n, of) => patch(v, { step: `Reading the text in it: ${n} of ${of}…` })).catch((): string[] => []);
-    if (more.length) {
+    lines(await readText([0, 2, 1, 3].flatMap((o) => b.filter((_, i) => i % 4 === o)), slow(45_000), (n, of) => patch(v, { step: `Reading the text in it: ${n} of ${of}…` }), undefined, how).catch((): string[] => []));
+    tell('small pictures read');
+  })();
+  await Promise.race([Promise.all([talk, speech, pictures]), early]);
+  done = true;
+  if (!settled) await weigh();
+  const scenesNow = async (need: number) => {
+    const s = await small;
+    return compareScenes(v, film.length ? film : [...s.all, ...(await board)], need, [page.caption, ...clues.screen.slice(0, 40)].join('\n'), from + slow(27_000), () => settled || got.kinds > 0);
+  };
+  // Nothing at all to go by so far: the scenes are compared while the logos are read.
+  const early1 = !settled && film.length >= 8 && !got.found.length ? scenesNow(5).catch(() => null) : null;
+  // Logos over the running scene, which stand still while it moves: names nothing else could read.
+  if (!settled && film.length >= 8 && (!sure() || got.list || MIX.test(page.caption))) {
+    patch(v, { step: 'Reading the logos in it…' });
+    // (A phone looks at fewer of them.)
+    const logos: HTMLCanvasElement[] = [];
+    const put = (l: HTMLCanvasElement[]) => void logos.push(...l);
+    // Ready within half a minute altogether, where the video itself didn't take that long.
+    const left = Math.max(slow(4000), Math.min(slow(12_000), from + slow(27_000) - Date.now()));
+    const making = window.lumina.takeShare ? stillTitles(film, Math.min(10_000, left * 0.7), 20, put) : stillTitles(film, Math.min(8000, left * 0.7), 40, put);
+    const { lines: more, rough } = await readLogos(logos, left, making).catch(() => ({ lines: [] as string[], rough: [] as string[] }));
+    tell(`${logos.length} logos: ${more.slice(0, 30).join(' | ')} (${rough.slice(0, 30).join(' | ')})`);
+    if (more.length || rough.length) {
       clues.screen = uniq([...clues.screen, ...more]);
-      got = await findTitles(page, clues);
+      clues.logos = uniq([...more, ...rough]);
+      await weigh();
     }
   }
-  // Scenes are for what is still open: two to check one single hint, four when there is none. (100 a month are free.)
-  const most = got.list && got.kinds ? 0 : got.kinds >= 2 ? 0 : got.kinds === 1 ? 2 : 4;
-  if (most) {
-    const { scenes } = await compareScenes(v, (await frames).all, most);
+  // Scenes are for what is still open: two to check one single hint, five when there is none. (100 a day are free.)
+  const need = settled || (got.list && got.kinds) || got.kinds >= 2 ? 0 : got.kinds === 1 ? 2 : 5;
+  if (need) {
+    const { scenes, faces, error } = (await early1) ?? (await scenesNow(need));
     clues.scenes = scenes;
-    if (scenes.length) got = await findTitles(page, clues);
+    clues.faces = faces;
+    tell(`${scenes.length} scenes compared, faces: ${faces?.map((f) => `${f.work} ${f.pictures}`).join(', ')}`);
+    if (error) patch(v, { missed: [...(v.missed ?? []), error] });
   }
-  if (import.meta.env.DEV || localStorage.getItem('lumina.debugShare')) console.log('share clues', JSON.stringify(clues));
+  settled = true;
+  got = await findTitles(page, clues, true, from + slow(29_000));
+  tell('done');
+  if (debug) console.log('share page', JSON.stringify({ ...page, cover: undefined }));
+  if (debug) console.log('share clues', JSON.stringify(clues));
   if (known.size > 30) known.clear();
   // A poor try (bad line, no question left) is not kept: sharing it again looks again.
   if (got.found.some((f) => f.sure)) known.set(link, clues);
@@ -276,7 +473,7 @@ export async function shareText(text: string, again?: VideoShare, ask = !!again)
   }
   looking++;
   // Stays until there is an answer: a long video takes a while, and nothing else says that it's being worked on.
-  const working = ask ? (show(v), 0) : toast(link ? `Looking through this ${siteOf(link)} video…` : 'Looking for the title…', 'info', { label: 'Show', run: () => show(v) }, 300_000);
+  const working = ask ? (show(v), 0) : toast(link ? `Looking through this ${siteOf(link)} video…` : 'Looking for the title…', 'info', { label: 'Show', run: () => show(v) }, 'busy');
   try {
     let note: string | undefined;
     let html = '';
@@ -284,11 +481,28 @@ export async function shareText(text: string, again?: VideoShare, ask = !!again)
     if (link) {
       try {
         // The page of a Short leaves its comments out; the normal page of the same video has them.
-        html = await window.lumina.videoPage(link.replace(/^https:\/\/(?:www\.|m\.)?youtube\.com\/shorts\/([\w-]+).*$/, 'https://www.youtube.com/watch?v=$1'));
-        page = readVideoPage(link, html);
+        readyTitles();
+        readyReaders();
+        const id = link.match(/(?:[?&]v=|\/shorts\/|\/live\/|youtu\.be\/)([\w-]{6,20})/)?.[1];
+        if (id && siteOf(link) === 'YouTube') void window.lumina.player?.open(id, window.lumina.takeShare ? 80 : 120).catch(() => {});
+        const at = link.replace(/^https:\/\/(?:www\.|m\.)?youtube\.com\/shorts\/([\w-]+).*$/, 'https://www.youtube.com/watch?v=$1');
+        // A page sometimes comes without the video in it, or not at all: the second one nearly always has it.
+        for (let n = 0; n < 2 && !page.caption; n++) {
+          if (n) await new Promise((ok) => setTimeout(ok, 700));
+          html = await window.lumina.videoPage(at).catch((e) => {
+            // It said that it is asked too much: asking again at once only makes that worse.
+            const busy = /answered 429/.test(errText(e));
+            if (busy) patch(v, { missed: [`${siteOf(link)} is getting too many questions from your connection right now, so only the video's title could be read. Try it again later.`] });
+            if (n || busy) throw e;
+            return '';
+          });
+          if (html) page = readVideoPage(link, html);
+        }
+        page = { ...page, caption: plainLetters(page.caption), extra: plainLetters(page.extra) };
       } catch {
         /* said below */
       }
+      if (!page.caption) page = await shortPage(link).catch(() => page);
       if (!page.caption) note = siteOf(link) === 'Instagram' ? "Instagram doesn't let apps read this post. Save the video or record your screen and share that to Lumina, or type the name." : `${siteOf(link)} didn't show what this video is called. Type the name, or share a screenshot of it.`;
     }
     // What came along with the link is often just "Check out this video": the page's own words count more.
@@ -296,20 +510,22 @@ export async function shareText(text: string, again?: VideoShare, ask = !!again)
     patch(v, { caption, picture: page.cover });
     remember(v);
     const text = { ...page, caption };
-    const { found, one, list } = html && page.caption ? await study(v, link, html, text) : await findTitles(text);
+    const { found, one, list } = page.caption && (html || page.cover) ? await study(v, link, html, text) : await findTitles(text);
     if (one && !ask) {
       patch(v, { found, list, state: 'done', step: undefined });
       const how = await saveShared(v, one);
       toast(how === 'new' ? `${titleOf(one)} saved to ${listName(kindOf(one))}` : `${titleOf(one)} is already on your list`, 'success', { label: how === 'new' ? 'Wrong one?' : 'Show', run: () => show(v) });
       return;
     }
-    patch(v, { found, list, note: found.length ? undefined : (note ?? 'Nothing in this video, its comments or its scenes says for certain what it is.'), state: 'done', step: undefined });
+    const missed = found.some((f) => f.sure) ? '' : (v.missed ?? []).join(' ');
+    patch(v, { found, list, note: missed || found.length ? missed || undefined : (note ?? 'Nothing in this video, its comments or its scenes says for certain what it is.'), state: 'done', step: undefined });
     if (!ask) show(v);
   } catch (e) {
     patch(v, { state: 'done', step: undefined, note: `Couldn't look it up: ${errText(e)}. The video is kept in your list.` });
     if (!ask) show(v);
   } finally {
     looking--;
+    void window.lumina.player?.close().catch(() => {});
     if (working) dismissToast(working);
   }
 }

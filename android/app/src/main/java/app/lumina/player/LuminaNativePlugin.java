@@ -136,7 +136,7 @@ public class LuminaNativePlugin extends Plugin {
         try {
             JSObject r = new JSObject();
             r.put("port", server.start());
-            r.put("coverPort", server.coverPort);
+            r.put("coverPorts", new com.getcapacitor.JSArray(server.coverPorts));
             call.resolve(r);
         } catch (Exception e) {
             call.reject("Could not start the media server: " + e.getMessage());
@@ -219,6 +219,81 @@ public class LuminaNativePlugin extends Plugin {
         if (call.getData().has("watching")) app.lumina.apkhost.CfSolver.INSTANCE.setWatching(Boolean.TRUE.equals(call.getBoolean("watching", false)));
         else app.lumina.apkhost.CfSolver.INSTANCE.allow(call.getString("host", ""));
         call.resolve();
+    }
+
+    /** YouTube's own player for other apps, out of sight and silent: pictures of a shared video (src/lib/playerScript.ts). */
+    private WebView player;
+    private final android.os.Handler playerClock = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    private void endPlayer() {
+        playerClock.removeCallbacksAndMessages(null);
+        WebView w = player;
+        player = null;
+        if (w == null) return;
+        if (w.getParent() instanceof android.view.ViewGroup) ((android.view.ViewGroup) w.getParent()).removeView(w);
+        w.stopLoading();
+        w.destroy();
+    }
+
+    @PluginMethod
+    public void playerOpen(PluginCall call) {
+        String url = call.getString("url", "");
+        String script = call.getString("script", "");
+        if (!url.startsWith("https://www.youtube-nocookie.com/embed/")) { call.reject("Bad video link."); return; }
+        Activity act = getActivity();
+        act.runOnUiThread(() -> {
+            endPlayer();
+            WebView w = new WebView(act);
+            player = w;
+            w.getSettings().setJavaScriptEnabled(true);
+            w.getSettings().setDomStorageEnabled(true);
+            w.getSettings().setMediaPlaybackRequiresUserGesture(false);
+            w.setWebViewClient(new WebViewClient() {
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return request.isForMainFrame(); }
+                @Override
+                public void onPageStarted(WebView view, String at, android.graphics.Bitmap icon) { view.evaluateJavascript(script, null); }
+                @Override
+                public void onPageFinished(WebView view, String at) { view.evaluateJavascript(script, null); }
+                @Override
+                public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) { endPlayer(); return true; }
+            });
+            // Behind the app's own page: a view that isn't in the window doesn't play. It can't be seen, touched or read out.
+            w.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            w.setFocusable(false);
+            android.view.ViewGroup root = act.findViewById(android.R.id.content);
+            root.addView(w, 0, new android.widget.FrameLayout.LayoutParams(640, 640));
+            Map<String, String> h = new HashMap<>();
+            h.put("Referer", call.getString("from", ""));
+            w.loadUrl(url, h);
+            playerClock.postDelayed(this::endPlayer, 180_000);
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void playerRun(PluginCall call) {
+        String script = call.getString("script", "");
+        getActivity().runOnUiThread(() -> {
+            JSObject none = new JSObject();
+            none.put("value", JSObject.NULL);
+            if (player == null) { call.resolve(none); return; }
+            player.evaluateJavascript(script, (v) -> {
+                JSObject r = new JSObject();
+                try {
+                    Object x = new org.json.JSONTokener(v == null ? "null" : v).nextValue();
+                    r.put("value", x instanceof String ? x : "");
+                } catch (Exception e) {
+                    r.put("value", JSObject.NULL);
+                }
+                call.resolve(r);
+            });
+        });
+    }
+
+    @PluginMethod
+    public void playerClose(PluginCall call) {
+        getActivity().runOnUiThread(() -> { endPlayer(); call.resolve(); });
     }
 
     @PluginMethod
@@ -434,6 +509,49 @@ public class LuminaNativePlugin extends Plugin {
         } catch (Exception e) {
             call.reject("Couldn't save the file: " + e.getMessage());
         }
+    }
+
+    /** A picture Lumina drew (a recap): into Pictures/Lumina ("save"), or to the app you pick ("share"). */
+    @PluginMethod
+    public void keepPicture(PluginCall call) {
+        String name = call.getString("name", "lumina.png").replaceAll("[\\\\/:*?\"<>|]", "_");
+        boolean share = "share".equals(call.getString("how"));
+        String text = call.getString("data", "");
+        apkPool.execute(() -> {
+            try {
+                byte[] data = android.util.Base64.decode(text, android.util.Base64.DEFAULT);
+                JSObject r = new JSObject();
+                if (share) {
+                    File dir = new File(getContext().getCacheDir(), "shared");
+                    dir.mkdirs();
+                    File f = new File(dir, "lumina-recap.png");
+                    try (OutputStream out = new FileOutputStream(f)) { out.write(data); }
+                    Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+                    Intent i = new Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    i.setClipData(android.content.ClipData.newRawUri(null, uri));
+                    getActivity().startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                    r.put("path", "shared");
+                } else if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                    v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                    v.put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Lumina");
+                    Uri uri = getContext().getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                    if (uri == null) throw new Exception("could not create the file");
+                    try (OutputStream out = getContext().getContentResolver().openOutputStream(uri)) { out.write(data); }
+                    r.put("path", "Pictures/Lumina/" + name);
+                } else {
+                    File dir = new File(getContext().getExternalFilesDir(null), "pictures");
+                    dir.mkdirs();
+                    File f = new File(dir, name);
+                    try (OutputStream out = new FileOutputStream(f)) { out.write(data); }
+                    r.put("path", f.getAbsolutePath());
+                }
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject("Couldn't save the picture: " + e.getMessage());
+            }
+        });
     }
 
     /** Pictures kept on the phone: how much room they take ("usage"), throwing them away ("clear"), and the limit. */
@@ -766,6 +884,37 @@ public class LuminaNativePlugin extends Plugin {
             ActivityCompat.requestPermissions(getActivity(), new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4203);
         }
         call.resolve();
+    }
+
+    /** "Remind me" while the app is closed (see ReminderWorker). Resolves whether notifications can be shown at all. */
+    @PluginMethod
+    public void setReminders(PluginCall call) {
+        android.content.Context ctx = getContext().getApplicationContext();
+        ctx.getSharedPreferences(ReminderWorker.PREFS, android.content.Context.MODE_PRIVATE).edit().putString("list", call.getString("list", "[]")).apply();
+        try {
+            ReminderWorker.schedule(ctx);
+        } catch (Exception e) {
+            call.reject("Couldn't schedule the reminders: " + e.getMessage());
+            return;
+        }
+        boolean allowed = androidx.core.app.NotificationManagerCompat.from(ctx).areNotificationsEnabled();
+        if (!allowed && Build.VERSION.SDK_INT >= 33 && Boolean.TRUE.equals(call.getBoolean("ask", false)) && getActivity() != null
+            && ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(getActivity(), new String[]{Manifest.permission.POST_NOTIFICATIONS}, 4204);
+        }
+        JSObject r = new JSObject();
+        r.put("allowed", allowed);
+        call.resolve(r);
+    }
+
+    /** What was said while the app was closed, once ("id:out", "id:12"), so it isn't said again. */
+    @PluginMethod
+    public void takeReminded(PluginCall call) {
+        android.content.SharedPreferences p = getContext().getSharedPreferences(ReminderWorker.PREFS, android.content.Context.MODE_PRIVATE);
+        JSObject r = new JSObject();
+        r.put("said", p.getString("said", "[]"));
+        p.edit().remove("said").apply();
+        call.resolve(r);
     }
 
     /** Device sync in the background: sealed snapshots to leave on the relays, and what to fetch (see SyncWorker). */

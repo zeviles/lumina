@@ -1,4 +1,5 @@
 // Settings → Profile picture: characters from what you watch and read, built-in pets, or a picture of your own.
+import { Avatar } from './Cover';
 import { useEffect, useRef, useState } from 'react';
 import { characterPictures, petPictures, pictureFromFile, setProfilePic, useProfileName, useProfilePic, type CharacterPic } from '../lib/profile';
 import { toast } from '../lib/toast';
@@ -19,7 +20,7 @@ export function ProfileSection() {
       <h2>Profile picture</h2>
       <div className="setting-row profile-row">
         <div className="profile-current">
-          {pic ? <img src={pic} alt="" referrerPolicy="no-referrer" /> : <span className="avatar-ph big">{name.slice(0, 1).toUpperCase()}</span>}
+          <Avatar src={pic} none={<span className="avatar-ph big">{name.slice(0, 1).toUpperCase()}</span>} />
           <div>
             <div className="account-name">{name}</div>
             <div className="muted small">

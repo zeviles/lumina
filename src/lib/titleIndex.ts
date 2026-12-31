@@ -23,6 +23,9 @@ export interface IndexedTitle {
 
 const KEY = 'lumina.titleIndex.v1';
 const MAX_AGE = 90 * 60_000;
+/** The whole seasons around today and what is announced: asked for once a day. */
+const SEASONS_KEY = 'lumina.titleIndex.seasons.v1';
+const DAY = 24 * 3600_000;
 
 let memo: { at: number; items: IndexedTitle[] } | null = null;
 
@@ -37,9 +40,58 @@ function load(): { at: number; items: IndexedTitle[] } {
   return (memo ??= { at: 0, items: [] });
 }
 
+let seasons: { at: number; items: IndexedTitle[] } | null = null;
+function loadSeasons() {
+  if (seasons) return seasons;
+  try {
+    const raw = localStorage.getItem(SEASONS_KEY);
+    if (raw) seasons = JSON.parse(raw);
+  } catch {
+    /* corrupt or unavailable: start empty */
+  }
+  return (seasons ??= { at: 0, items: [] });
+}
+
+let both: { a: unknown; b: unknown; items: IndexedTitle[] } | null = null;
 /** The indexed titles (possibly empty before the first refresh). */
 export function titleIndex(): IndexedTitle[] {
-  return load().items;
+  const a = load().items;
+  const b = loadSeasons().items;
+  if (both?.a !== a || both.b !== b) {
+    const have = new Set(a.map((e) => `${e.kind}:${e.id}`));
+    both = { a, b, items: [...a, ...b.filter((e) => !have.has(`${e.kind}:${e.id}`))] };
+  }
+  return both.items;
+}
+
+/** The season of a day and the ones beside it: -1 the last one, 1 the next one. */
+export function seasonOf(day: Date, by = 0): { season: string; year: number } {
+  const n = day.getFullYear() * 4 + Math.floor(day.getMonth() / 3) + by;
+  return { season: ['WINTER', 'SPRING', 'SUMMER', 'FALL'][n % 4], year: Math.floor(n / 4) };
+}
+
+/** The anime of the last year, this season and the next two, and the 300 best known ones that are announced. */
+async function refreshSeasons() {
+  if (Date.now() - loadSeasons().at < DAY) return false;
+  const page = (name: string, p: number, what: string) => `${name}${p}: Page(page: ${p}, perPage: 50) { media(type: ANIME, format_in: [TV, TV_SHORT, MOVIE, ONA, OVA, SPECIAL], isAdult: false, sort: POPULARITY_DESC, ${what}) { ${FIELDS} } }`;
+  const around = [-4, -3, -2, -1, 0, 1, 2].flatMap((by, i) => {
+    const { season, year } = seasonOf(new Date(), by);
+    return (by === 2 ? [1] : by < -1 ? [1, 2] : [1, 2, 3]).map((p) => page('s' + i, p, `season: ${season}, seasonYear: ${year}`));
+  });
+  const soon = [1, 2, 3, 4, 5, 6].map((p) => page('soon', p, 'status: NOT_YET_RELEASED'));
+  const items = new Map<number, IndexedTitle>();
+  for (const pages of [around.slice(0, 8), around.slice(8), soon]) {
+    const d = await gql<Record<string, { media: any[] }>>(`query { ${pages.join(' ')} }`, {}, { useCache: false });
+    for (const m of Object.values(d).flatMap((p) => p.media)) items.set(m.id, toEntry(m, 'anime'));
+  }
+  if (!items.size) return false;
+  seasons = { at: Date.now(), items: [...items.values()] };
+  try {
+    localStorage.setItem(SEASONS_KEY, JSON.stringify(seasons));
+  } catch {
+    /* storage full: keep it in memory only */
+  }
+  return true;
 }
 
 const STOP = new Set(['the', 'a', 'an', 'of', 'to', 'and', 'in', 'on', 'no', 'wa', 'ga', 'wo', 'ni', 'de', 'x', 'season', 'part']);
@@ -103,9 +155,11 @@ let running: Promise<boolean> | null = null;
  * changed. Safe to call often: one refresh runs at a time, and failures keep the old index.
  */
 export function refreshTitleIndex(force = false): Promise<boolean> {
-  if (!force && Date.now() - load().at < MAX_AGE) return Promise.resolve(false);
+  if (!force && Date.now() - load().at < MAX_AGE && Date.now() - loadSeasons().at < DAY) return Promise.resolve(false);
   running ??= (async () => {
+    const wide = refreshSeasons().catch(() => false);
     try {
+      if (!force && Date.now() - load().at < MAX_AGE) return await wide;
       const lists = await Promise.all([fetchKind('anime'), fetchKind('manga')]);
       const byId = new Map<string, IndexedTitle>();
       for (const e of lists.flat()) byId.set(`${e.kind}:${e.id}`, e);

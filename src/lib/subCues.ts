@@ -4,6 +4,7 @@
 //
 // Sites often turn ASS into WebVTT themselves and lose what was a sign: `untangle` finds them again by how they behave.
 import { cueToText } from './subtitles';
+import { captionName, tidyName } from './speakers';
 
 export interface SubCue {
   start: number;
@@ -13,6 +14,10 @@ export interface SubCue {
   sign?: boolean;
   /** Speech the file puts at the top, out of the way of something. */
   top?: boolean;
+  /** Who says it, as the file writes it (lib/speakers.ts). */
+  who?: string;
+  /** The name stood in the line itself ("EREN: …"), as captions write it. */
+  cap?: boolean;
 }
 export interface SubFile {
   cues: SubCue[];
@@ -33,6 +38,7 @@ interface Event {
   style: string;
   body: string;
   text: string;
+  who: string;
 }
 /** Names fansubbers and studios give the styles of what isn't speech. */
 const SIGN_STYLE = /sign|typeset|\bts\b|^ts|title|logo|eye ?catch|screen|card|note|credit|staff|letter|phone|board/i;
@@ -47,6 +53,7 @@ function readAss(text: string): SubFile {
   const events = at < 0 ? text : text.slice(at);
   const format = /^Format:\s*(.*)$/m.exec(events)?.[1]?.split(',').map((s) => s.trim().toLowerCase()) ?? ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
   const [iS, iE, iY, iT] = ['start', 'end', 'style', 'text'].map((k) => format.indexOf(k));
+  const iN = Math.max(format.indexOf('name'), format.indexOf('actor'));
   const old = /^\[V4 Styles\]/im.test(head);
   const align = new Map<string, number>();
   const styleFormat = /^Format:\s*(.*)$/m.exec(head)?.[1]?.split(',').map((s) => s.trim().toLowerCase()) ?? [];
@@ -68,7 +75,7 @@ function readAss(text: string): SubFile {
     const end = time(p[iE]);
     if (!(end > start)) continue;
     const drawing = /\{[^}]*\\p[1-9]/.test(body);
-    all.push({ line, start, end, style: (p[iY] ?? '').trim().replace(/^\*/, ''), body, text: drawing ? '' : cueToText(body.replace(/\{[^}]*\}/g, '')).replace(/\n\s*\n/g, '\n') });
+    all.push({ line, start, end, style: (p[iY] ?? '').trim().replace(/^\*/, ''), who: iN >= 0 ? tidyName(p[iN]) : '', body, text: drawing ? '' : cueToText(body.replace(/\{[^}]*\}/g, '')).replace(/\n\s*\n/g, '\n') });
   }
   // The style most sentences are in is speech, whatever its name. Some files place even that line by line (made from
   // pictures or from TV captions): then a place says nothing.
@@ -90,7 +97,7 @@ function readAss(text: string): SubFile {
     const named = e.style !== main?.[0] && !SPEECH_STYLE.test(e.style);
     const song = named && SONG_STYLE.test(e.style);
     const speech = !!e.text && !song && (e.style === always || (!PLACED.test(e.body) && !(named && SIGN_STYLE.test(e.style)) && !/\\k[of]?\d/i.test(e.body) && (an < 4 || an === 8)));
-    if (speech) cues.push({ start: e.start, end: e.end, text: e.text, ...(an === 8 ? { top: true } : {}) });
+    if (speech) cues.push({ start: e.start, end: e.end, text: e.text, ...(an === 8 ? { top: true } : {}), ...(e.who ? { who: e.who } : {}) });
     else {
       signs.push(e);
       if (e.text && !song) cues.push({ start: e.start, end: e.end, text: e.text, sign: true });
@@ -139,11 +146,13 @@ function readVtt(text: string): SubFile {
     const rows: string[] = [];
     for (let k = i + 1; k < lines.length && lines[k].trim() && !lines[k].includes('-->'); k++) rows.push(lines[k]);
     const raw = rows.join('\n');
+    const voice = /<v(?:\.[^\s>]*)?\s+([^>]+)>/i.exec(raw)?.[1];
     const body = /(^|\})\s*m\s+-?\d+(\.\d+)?\s+-?\d+(\.\d+)?\s+[lbn]\s/.test(raw) ? '' : cueToText(raw); // a drawing left as text
     if (!(end > start) || !body) continue;
     const row = /\bline:(-?[\d.]+)(%?)/.exec(m[3]);
     const top = /\{\\an[789]\}/.test(raw) || (!!row && (row[2] ? Number(row[1]) < 40 : Number(row[1]) >= 0 && Number(row[1]) < 6));
-    cues.push({ start, end, text: body, ...(top ? { top: true } : {}) });
+    const said = voice ? { who: tidyName(cueToText(voice)), text: body } : captionName(body);
+    cues.push({ start, end, text: said.text || body, ...(top ? { top: true } : {}), ...(said.who ? { who: said.who, ...(voice ? {} : { cap: true }) } : {}) });
   }
   return { cues: untangle(cues, false) };
 }
@@ -173,7 +182,7 @@ function untangle(list: SubCue[], known: boolean): SubCue[] {
   // Moving text is one cue per frame; layers (glow, outline) are copies at the same moment.
   const open = new Map<string, SubCue>();
   for (const c of sorted) {
-    const k = `${c.sign ? 1 : 0}${flat(c.text).toLowerCase()}`;
+    const k = `${c.sign ? 1 : 0}${c.who ?? ''}${flat(c.text).toLowerCase()}`;
     const o = open.get(k);
     if (o && c.start <= o.end + 0.09) {
       o.end = Math.max(o.end, c.end);
@@ -225,10 +234,20 @@ export async function readSubs(raw: string): Promise<SubFile> {
 }
 
 /** Lines that come inside the video stream, already read by hls.js. */
-export const fromStream = (list: { start: number; end: number; text: string }[]): SubCue[] => untangle(list.map((c) => ({ ...c, text: cueToText(c.text) })).filter((c) => c.text), false);
+export const fromStream = (list: { start: number; end: number; text: string }[]): SubCue[] =>
+  untangle(
+    list.flatMap((c) => {
+      const voice = /<v(?:\.[^\s>]*)?\s+([^>]+)>/i.exec(c.text)?.[1];
+      const text = cueToText(c.text);
+      if (!text) return [];
+      const said = voice ? { who: tidyName(cueToText(voice)), text } : captionName(text);
+      return [{ start: c.start, end: c.end, text: said.text || text, ...(said.who ? { who: said.who, ...(voice ? {} : { cap: true }) } : {}) }];
+    }),
+    false,
+  );
 
 /** What to show at `t`: speech at the bottom, speech at the top, and signs as short text. */
-export function subsAt(cues: SubCue[], t: number): { text: string; top: string; signs: string } {
+export function subsAt(cues: SubCue[], t: number): { text: string; top: string; signs: string; who?: SubCue[]; topWho?: SubCue[] } {
   const bottom: SubCue[] = [];
   const top: SubCue[] = [];
   const signs: SubCue[] = [];
@@ -242,6 +261,8 @@ export function subsAt(cues: SubCue[], t: number): { text: string; top: string; 
     // More than three people at once can't be read either: the newest lines count.
     text: rows(bottom, 3),
     top: rows(top, 2),
+    who: bottom.slice(-3),
+    topWho: top.slice(-2),
     signs: short.length > SIGN_ROWS ? `${short.slice(0, SIGN_ROWS).join('\n')} …` : short.join('\n'),
   };
 }

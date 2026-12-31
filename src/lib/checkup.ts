@@ -4,8 +4,11 @@ import { aniBreak, flushPendingSync, gql } from './anilist';
 import { syncDevicesNow } from './devices';
 import { getDownloadTasks, isPaused, isFailed, retryFailed } from './downloads';
 import { autoUpdateExtensions } from './repos';
+import { daysOf, recapList } from './recap';
 import { getState, isExtOff } from '../state';
 import type { ExtMeta } from '../types';
+import { peekStory } from './seasons';
+import { checkReminders, pushReminders, reminders } from './reminders';
 
 export type CheckState = 'busy' | 'ok' | 'fixed' | 'warn' | 'bad';
 export interface Check {
@@ -99,6 +102,39 @@ export async function checkUp(show: (list: Check[]) => void) {
     if (broken.length === all.length) return ['bad', `None of your ${many(all.length, 'source')} answers.${up}`];
     if (broken.length) return ['warn', `${all.length - broken.length} of ${all.length} work. Not answering: ${names(broken)}. Lumina uses the others.${up}`];
     return [updated.length ? 'fixed' : 'ok', `${all.length === 1 ? 'Your source works' : `All ${all.length} work`}.${up}`];
+  });
+
+  await run('stats', 'Stats and recaps', async () => {
+    const days = daysOf(getState());
+    const list = recapList(getState());
+    if (!days.size) return ['ok', 'Nothing to count yet: they fill up as you watch and read.'];
+    return ['ok', `${many(days.size, 'day')} counted, ${many(list.filter((r) => r.enough).length, 'recap')} ready.`];
+  });
+
+  await run('series', 'Series and reading order', async () => {
+    // Worked out from what is on this device already, so it asks nobody.
+    const ids = [...new Set(getState().history.map((h) => h.mediaId))].filter((id) => id > 0).slice(0, 40);
+    const known = ids.map((id) => peekStory(id)).filter((s) => !!s);
+    const more = known.filter((s) => s!.entries.length > 1).length;
+    if (!known.length) return ['ok', 'Nothing started yet. The order is worked out for what you watch and read.'];
+    return ['ok', `${many(known.length, 'title')} looked at, ${more} with more to watch or read in the same series.`];
+  });
+
+  await run('reminders', 'Reminders', async () => {
+    const live = Object.values(reminders()).filter((r) => !r.out);
+    if (!live.length) return ['ok', 'None set. “Remind me” is on titles that aren’t out yet or are airing.'];
+    if (!(await pushReminders())) return ['warn', `${many(live.length, 'reminder')} set, but notifications are off for Lumina in Android's settings, so you only see them in the app.`];
+    await checkReminders();
+    return ['ok', `${many(live.length, 'reminder')} set.`];
+  });
+
+  await run('scenes', 'Scene search', async () => {
+    // Asking how many are left isn't a search and costs none.
+    const me = (await within(fetch('https://api.trace.moe/me').then((r) => r.json()), 12_000).catch(() => null)) as { quota?: number; quotaUsed?: number } | null;
+    if (!me?.quota) return ['warn', 'The scene search doesn’t answer right now. Shared videos are still recognised by their text, comments and characters.'];
+    const left = Math.max(0, me.quota - (me.quotaUsed ?? 0));
+    if (!left) return ['warn', `Today's ${me.quota} free searches of your connection are used up. With a VPN on, everyone on it shares them. A second service stands in.`];
+    return ['ok', `${left} of ${me.quota} free searches left today.`];
   });
 
   await run('devices', 'Sync between devices', async () => {

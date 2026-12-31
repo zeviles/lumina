@@ -124,7 +124,7 @@ function fail(j: SeriesJob, why: string) {
   strikes.set(j.key, n);
   if (n >= 6) {
     patch(j.key, { paused: why });
-    toast(`${j.title}: downloading is paused. ${why}`, 'error');
+    toast(`${j.title}: downloading is paused. ${why}`, 'alert');
   } else {
     waits.set(j.key, Date.now() + Math.min(5, n) * 20_000);
     patch(j.key, { note: why });
@@ -150,7 +150,7 @@ async function pump() {
       if (!(await roomLeft())) {
         const why = `Only ${formatBytes(space.free)} is free on this device.`;
         save(queue().map((x) => (x.paused == null ? { ...x, paused: why } : x)));
-        toast(`Queued downloads are paused. ${why}`, 'error');
+        toast(`Queued downloads are paused. ${why}`, 'alert');
         return;
       }
       // Still wanted? You may have canceled or changed it while its source answered.

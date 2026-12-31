@@ -22,19 +22,22 @@ import okhttp3.Response;
  */
 final class Pictures {
     /** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
-    private static final long LEFT_MS = 1500;
+    private static final long LEFT_MS = 400;
     /** No answer after this long: asked a second time next to it, and the first to answer is used. */
-    private static final long HURRY_MS = 2500;
+    private static final long HURRY_MS = 900;
+    /** The line broke (no answer at all, not a refusal): asked again after these, as long as someone waits for it. */
+    private static final long[] AGAIN = {250, 600, 1200, 2000, 3000};
     /** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
-    private static final long STALL_MS = 4000;
-    private static final int RESTARTS = 2;
+    private static final long STALL_MS = 2500;
+    private static final int RESTARTS = 4;
     private static final String OTHER = "Another picture came the second time";
     /**
      * How long an answer usually takes right now. On a line where everything takes seconds those limits stretch along:
      * asking for every picture twice there only makes all of them later.
      */
     private static volatile double usual = 0;
-    private static void noteAnswer(long ms) { usual = usual > 0 ? usual * 0.6 + ms * 0.4 : ms; }
+    // One that hung for long says nothing about the others.
+    private static void noteAnswer(long all) { long ms = Math.min(all, 1500); usual = usual > 0 ? usual * 0.6 + ms * 0.4 : ms; }
     private static long patient(long ms, double times, long max) { return Math.min(max, Math.max(ms, (long) (usual * times))); }
     private static final int ITEM_MAX = 16 * 1024 * 1024;
     /** Covers bigger than this are kept as a smaller copy. */
@@ -67,6 +70,8 @@ final class Pictures {
     Pictures(File cacheDir) {
         covers = new Shelf(new File(cacheDir, "covers"), 150L * 1024 * 1024);
         pages = new Shelf(new File(cacheDir, "pages"), 120L * 1024 * 1024);
+        // Gone through before the first cover is asked for.
+        net.execute(covers::load);
         // The way to AniList's covers is open before the first one is asked for.
         net.execute(() -> {
             try (Response r = client.newCall(new Request.Builder().url("https://s4.anilist.co/").head().build()).execute()) {
@@ -212,7 +217,7 @@ final class Pictures {
             int open = 1;
             start(client, q, answers);
             try {
-                Answer a = answers.poll(patient(HURRY_MS, 2.5, 5000), TimeUnit.MILLISECONDS);
+                Answer a = answers.poll(patient(usual > 0 ? HURRY_MS : HURRY_MS * 2, 2.5, 5000), TimeUnit.MILLISECONDS);
                 if (a == null) {
                     open++;
                     start(other, q, answers);
@@ -225,6 +230,23 @@ final class Pictures {
                 return a.r;
             } catch (InterruptedException e) {
                 throw new IOException("interrupted");
+            }
+        }
+
+        /** An answer, also when the line breaks for a moment. */
+        private Response sure(String referer) throws IOException {
+            for (int n = 0; ; n++) {
+                try {
+                    return ask(referer);
+                } catch (IOException e) {
+                    if (n >= AGAIN.length || stopped()) throw e;
+                    try {
+                        Thread.sleep(AGAIN[n]);
+                    } catch (InterruptedException x) {
+                        throw e;
+                    }
+                    if (stopped()) throw e;
+                }
             }
         }
 
@@ -264,13 +286,7 @@ final class Pictures {
             Response r = null;
             try {
                 for (int go = 0; ; go++) {
-                    try {
-                        r = ask(null);
-                    } catch (IOException e) {
-                        if (go >= 1 || stopped()) throw e;
-                        Thread.sleep(400);
-                        continue;
-                    }
+                    r = sure(null);
                     int s = r.code();
                     if (go < 1 && (s == 408 || s == 425 || s == 429 || s >= 500)) {
                         r.close();
@@ -300,7 +316,7 @@ final class Pictures {
                     // Only the same picture can be carried on with: without a length there's no telling.
                     if (whole || OTHER.equals(error) || go >= RESTARTS || status != 200 || length <= 0 || stopped()) break;
                     r.close();
-                    r = ask(referer);
+                    r = sure(referer);
                     if (r.code() != 200 || r.body().contentLength() != length) break;
                 }
                 finish(!whole);

@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { cutRank } from './uncut';
 import { slowLine, thinLine } from './images';
 import { getState, isExtOff } from '../state';
 import type {
@@ -1048,7 +1049,8 @@ export async function rankStreams(sorted: ExtStream[], budgetMs = slowLine() ? 1
   const smooth = ok.filter((s) => m(s).speed * alone >= SMOOTH);
   // Equal quality: the clearly faster server first, else the order they came in.
   const tier = (s: ExtStream) => (m(s).speed >= 4 ? 2 : m(s).speed >= 2 ? 1 : 0);
-  smooth.sort((a, b) => q(b, m(b)) - q(a, m(a)) || tier(b) - tier(a));
+  const cut = (s: ExtStream) => (q(s, m(s)) >= 720 && cutRank(s) === 2 ? 1 : 0);
+  smooth.sort((a, b) => cut(b) - cut(a) || q(b, m(b)) - q(a, m(a)) || cutRank(b) - cutRank(a) || tier(b) - tier(a));
   const slow = ok.filter((s) => !smooth.includes(s)).sort((a, b) => m(b).speed - m(a).speed);
   const unknown = sorted.filter((s) => !got.has(s));
   const dead = sorted.filter((s) => got.get(s) === null);
@@ -1109,7 +1111,10 @@ export const compareStreams = (audio: Audio) => (a: ExtStream, b: ExtStream) => 
   const am = matchesAudio(a, audio) ? 2 : !a.audio ? 1 : 0;
   const bm = matchesAudio(b, audio) ? 2 : !b.audio ? 1 : 0;
   if (am !== bm) return bm - am;
-  return qualityNum(b.quality) - qualityNum(a.quality);
+  // The uncensored version first, as long as its picture is good enough or says nothing about it.
+  // The Blu-ray one only among equals.
+  const cut = (s: ExtStream) => ((qualityNum(s.quality) >= 720 || !qualityNum(s.quality)) && cutRank(s) === 2 ? 1 : 0);
+  return cut(b) - cut(a) || qualityNum(b.quality) - qualityNum(a.quality) || cutRank(b) - cutRank(a);
 };
 export const sortStreams = (streams: ExtStream[], audio: Audio): ExtStream[] => [...streams].sort(compareStreams(audio));
 

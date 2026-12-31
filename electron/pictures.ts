@@ -8,14 +8,16 @@ import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 
-type Get = (url: string, headers: Record<string, string>, signal: AbortSignal) => Promise<Response>;
+type Get = (url: string, headers: Record<string, string>, signal: AbortSignal, second?: boolean) => Promise<Response>;
 type Head = { status: number; type: string; length: number };
 
 /** No answer after this long: asked a second time next to it, and the first to answer is used. */
-const HURRY_MS = 2500;
+const HURRY_MS = 900;
+/** The line broke (no answer at all, not a refusal): asked again after these, as long as someone waits for it. */
+const AGAIN = [250, 600, 1200, 2000, 3000];
 /** It stopped in the middle for this long: the connection hangs. The rest is asked for again. */
-const STALL_MS = 4000;
-const RESTARTS = 2;
+const STALL_MS = 2500;
+const RESTARTS = 4;
 /** Nothing at all for this long: given up. */
 const SILENT_MS = 20_000;
 /**
@@ -23,20 +25,33 @@ const SILENT_MS = 20_000;
  * next to it) those limits stretch along: asking for every picture twice there only makes all of them later.
  */
 let usual = 0;
-const noteAnswer = (ms: number) => void (usual = usual ? usual * 0.6 + ms * 0.4 : ms);
+// One that hung for long says nothing about the others.
+const noteAnswer = (all: number, ms = Math.min(all, 1500)) => void (usual = usual ? usual * 0.6 + ms * 0.4 : ms);
 const patient = (ms: number, times: number, max: number) => Math.min(max, Math.max(ms, usual * times));
 
 /** An answer from a server that is sometimes silent for one request (a dead connection, one bad server of many). */
+/** An answer, also when the line breaks for a moment. */
+async function sure(get: Get, url: string, headers: Record<string, string>, all: AbortSignal) {
+  for (let n = 0; ; n++) {
+    try {
+      return await hurried(get, url, headers, all);
+    } catch (e) {
+      if (all.aborted || n >= AGAIN.length) throw e;
+      await new Promise((r) => setTimeout(r, AGAIN[n]));
+      if (all.aborted) throw e;
+    }
+  }
+}
 async function hurried(get: Get, url: string, headers: Record<string, string>, all: AbortSignal): Promise<{ r: Response; stop: () => void }> {
   const ctls: AbortController[] = [];
-  const ask = async () => {
+  const ask = async (second = false) => {
     const t0 = Date.now();
     const c = new AbortController();
     ctls.push(c);
     const stop = () => c.abort();
     if (all.aborted) stop();
     all.addEventListener('abort', stop, { once: true });
-    const r = await get(url, headers, c.signal);
+    const r = await get(url, headers, c.signal, second);
     noteAnswer(Date.now() - t0);
     return { r, c, stop };
   };
@@ -44,7 +59,7 @@ async function hurried(get: Get, url: string, headers: Record<string, string>, a
   let t: NodeJS.Timeout | undefined;
   let both = false;
   const second = new Promise<Awaited<ReturnType<typeof ask>>>((res, rej) => {
-    t = setTimeout(() => ((both = true), ask().then(res, rej)), patient(HURRY_MS, 2.5, 5000));
+    t = setTimeout(() => ((both = true), ask(true).then(res, rej)), patient(usual ? HURRY_MS : HURRY_MS * 2, 2.5, 5000));
     // Refused at once: no second one. Failed later: the second may still make it.
     first.catch((e) => both || (clearTimeout(t), rej(e)));
   });
@@ -60,7 +75,7 @@ async function hurried(get: Get, url: string, headers: Record<string, string>, a
   }
 }
 /** Nobody waits for it any more (scrolled past, chapter closed): stopped after this long. */
-const LEFT_MS = 1500;
+const LEFT_MS = 400;
 /** Pages kept in memory, so turning back and opening the next chapter are instant. */
 const PAGES_MAX = 128 * 1024 * 1024;
 /** And on disk. */
@@ -139,7 +154,7 @@ class Flight {
       }
       return true;
     };
-    this.head = hurried(get, url, headers, this.ctl.signal).then(
+    this.head = sure(get, url, headers, this.ctl.signal).then(
       (first) => {
         const head = headOf(first.r);
         clearTimeout(silent);
@@ -150,7 +165,7 @@ class Flight {
             if (whole && !(head.length && this.size < head.length)) return stop('done', head);
             // Only the same picture can be carried on with: without a length there's no telling.
             if (go >= RESTARTS || this.ctl.signal.aborted || head.status !== 200 || !head.length) return stop('failed', head);
-            ans = await hurried(get, url, headers, this.ctl.signal);
+            ans = await sure(get, url, headers, this.ctl.signal);
             const again = headOf(ans.r);
             if (again.status !== 200 || again.length !== head.length) return ans.stop(), stop('failed', head);
           }
@@ -217,6 +232,7 @@ const fileOf = (ck: string) => crypto.createHash('sha1').update(ck).digest('hex'
 function shelf(dir: string, limit: () => number) {
   const kept = new Map<string, { size: number; at: number }>();
   let keptBytes = 0;
+  let listed = false;
   const ready = (async () => {
     await fsp.mkdir(dir, { recursive: true });
     const names = await fsp.readdir(dir);
@@ -226,10 +242,13 @@ function shelf(dir: string, limit: () => number) {
         void fsp.rm(path.join(dir, n), { force: true }).catch(() => {});
         continue;
       }
+      if (kept.has(n)) continue; // saved meanwhile
       kept.set(n, { size: st.size, at: st.mtimeMs });
       keptBytes += st.size;
     }
-  })().catch(() => {});
+  })()
+    .catch(() => {})
+    .then(() => void (listed = true));
   const drop = (n: string) => {
     keptBytes -= kept.get(n)?.size ?? 0;
     kept.delete(n);
@@ -253,7 +272,12 @@ function shelf(dir: string, limit: () => number) {
     trim();
   };
   const read = async (n: string): Promise<Buffer | null> => {
-    await ready;
+    // Right after the start the folder is still being gone through: the file itself says whether it is there.
+    if (!listed) {
+      const early = await fsp.readFile(path.join(dir, n)).catch(() => null);
+      if (early?.length && !early.includes('HTTP/1.1 502 Error')) return early;
+      if (!early) return null;
+    }
     const e = kept.get(n);
     if (!e) return null;
     const body = await fsp.readFile(path.join(dir, n)).catch(() => null);

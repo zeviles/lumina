@@ -138,6 +138,10 @@ export interface Settings {
   subFont?: import('./lib/subStyle').SubFont;
   subColor?: string;
   subLook?: import('./lib/subStyle').SubLook;
+  /** Servers and versions that say they are uncensored (or from the Blu-ray) first. Unset = on. */
+  uncut?: boolean;
+  /** Who is speaking, when the subtitles say so: the name above the line (unset), the line in their colour, or nothing. */
+  subWho?: 'name' | 'color' | 'off';
   /** Theme id from lib/themes, or 'custom'. */
   theme?: string;
   bgStyle?: import('./lib/themes').BgStyle;
@@ -164,10 +168,22 @@ export interface Settings {
   hideSpoilers: boolean;
   /** Home's rows: order, hidden, folded and added ones (lib/homeRows.ts). */
   homeRows?: import('./lib/homeRows').HomeRowPrefs;
+  /** Greeting, memories and small celebrations. Unset = on. */
+  friendly?: boolean;
+  /** What you want to watch or read in a week. */
+  weekGoal?: import('./lib/friendly').Goal;
+  /** "Remind me" (lib/reminders.ts), by AniList id. */
+  reminders?: Record<number, import('./lib/reminders').Reminder>;
+  /** "There are parts before this one": put away for these titles, and when. */
+  startHints?: Record<number, number>;
+  /** Asks whether you're still there after a long run of episodes that started by themselves. Unset = on. */
+  stillThere?: boolean;
   /** Titles Home doesn't show, and since when. */
   notInterested?: Record<number, number>;
   /** How big covers are in rows and lists. */
   coverSize?: 'normal' | 'large' | 'huge';
+  /** Episodes of an anime: with pictures, or numbers only. */
+  epView?: 'list' | 'grid';
   /** Taken off Continue watching / reading: title and when. Watching or reading it again brings it back. */
   contHidden?: Record<number, number>;
 
@@ -473,6 +489,8 @@ export interface AppState {
   /** Videos shared to Lumina, newest first (lib/share.ts). */
   videoShares: VideoShare[];
   history: HistoryItem[];
+  /** How long you watched and read, per device, day and title (lib/diary.ts). */
+  diary: import('./lib/diary').Diary;
   pendingSync: PendingMutation[];
   /** Last known episode/chapter count per library key + source. */
   knownCounts: Record<string, number>;
@@ -483,6 +501,8 @@ export interface AppState {
   downloadRules: Record<string, DownloadRule>;
   downloadQueue: SeriesJob[];
   lastUpdateCheck: number;
+  /** The last look at the reminders (lib/reminders.ts). */
+  remindersAt: number;
   /** A Lumina version the user chose to skip. */
   skippedAppVersion: string;
   /** The Lumina version an update was started for (checked at the next start: did it install?). */
@@ -519,6 +539,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   localLibrary: {},
   videoShares: [],
   history: [],
+  diary: {},
   pendingSync: [],
   knownCounts: {},
   aniSeen: {},
@@ -526,6 +547,7 @@ const DEFAULTS: Omit<AppState, 'settings' | 'auth'> = {
   downloadRules: {},
   downloadQueue: [],
   lastUpdateCheck: 0,
+  remindersAt: 0,
   skippedAppVersion: '',
   pendingAppUpdate: '',
   lastAniUser: null,
@@ -564,8 +586,8 @@ export async function initState() {
     s.syncStamps = stamps;
     void window.lumina.store.set('syncStamps', stamps);
   }
-  // What was taken off History long ago: no device still has it.
-  const old = Object.entries(s.syncStamps as Record<string, number>).filter(([k, at]) => k.startsWith('-h:') && at < Date.now() - 90 * 24 * 3600_000);
+  // What was taken off History long ago: no device still has it. (The recaps leave it out too, so it's known for two years.)
+  const old = Object.entries(s.syncStamps as Record<string, number>).filter(([k, at]) => k.startsWith('-h:') && at < Date.now() - 800 * 24 * 3600_000);
   if (old.length) {
     s.syncStamps = { ...s.syncStamps };
     for (const [k] of old) delete s.syncStamps[k];

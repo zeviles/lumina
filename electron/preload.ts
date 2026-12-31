@@ -9,11 +9,24 @@ contextBridge.exposeInMainWorld('lumina', {
     ipcRenderer.on('app:closing', l);
     return () => ipcRenderer.removeListener('app:closing', l);
   },
+  streamOnDiscord: () => invoke('app:stream'),
+  tell: (title: string, text: string, id: number) => invoke('app:tell', title, text, id),
+  onOpenTitle: (cb: (id: number) => void) => {
+    const l = (_e: unknown, id: number) => cb(id);
+    ipcRenderer.on('app:title', l);
+    return () => ipcRenderer.off('app:title', l);
+  },
   platform: process.platform,
   proxyBase: 'lumina-media://proxy/',
   dlBase: 'lumina-media://dl/',
   canOpenFolder: true,
   saveFile: (name: string, text: string) => invoke('file:save', name, text),
+  onAway: (cb: (a: { away: boolean; battery: boolean }) => void) => {
+    const l = (_e: unknown, a: { away: boolean; battery: boolean }) => cb(a);
+    ipcRenderer.on('app:away', l);
+    return () => void ipcRenderer.off('app:away', l);
+  },
+  keepPicture: (_how: 'save', name: string, png: Uint8Array) => invoke('picture:keep', name, png),
   store: {
     getAll: () => invoke('store:getAll'),
     set: (key: string, value: unknown) => invoke('store:set', key, value),
@@ -103,6 +116,12 @@ contextBridge.exposeInMainWorld('lumina', {
   videoPage: (url: string) => invoke('video:page', url),
   /** Its comments, transcript (text) or pictures (base64). */
   videoGet: (url: string, o?: { json?: string; bytes?: boolean }) => invoke('video:get', url, o),
+  /** YouTube's own player, out of sight: pictures of a shared video (lib/playerScript.ts). */
+  player: {
+    open: (id: string, most: number) => invoke('player:open', id, most),
+    take: () => invoke('player:take'),
+    close: () => invoke('player:close'),
+  },
   update: {
     ...(ipcRenderer.sendSync('update:info') as { target: string; canInstall: boolean; lastLog?: string }),
     fetchJson: (url: string) => invoke('update:fetchJson', url),

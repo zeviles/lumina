@@ -110,7 +110,7 @@ function BackgroundSync() {
     };
   }, []);
   if (free !== false)
-    return <p className="small muted">Closed or with the screen off, this device still syncs about every 15 minutes, when Android allows it.</p>;
+    return <p className="small muted">Closed or with the screen off, this device still syncs by itself, with very little battery: about every 15 minutes while things change, less often when nothing does or the battery is low.</p>;
   return (
     <div className="device-tray">
       <span>

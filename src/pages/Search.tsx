@@ -5,14 +5,14 @@ import { RowScroller } from '../components/Row';
 import { ADULT_GENRES, browse, currentSeason, FORMAT_LABEL, GENRES, MANGA_FORMAT_LABEL, THEMES, titleOf, visible, type BrowseOptions, type Media } from '../lib/anilist';
 import { AnimeCard, SourceCard } from '../components/AnimeCard';
 import { Cover } from '../components/Cover';
-import { knownMatches, rankByTitle, searchSourceLoose, smartBrowse } from '../lib/smartSearch';
+import { knownMatches, rankByTitle, searchSourceLoose, seenMatches, smartBrowse } from '../lib/smartSearch';
 import { usableExtensions } from '../lib/extensions';
 import { navigate, useKept } from '../nav';
 import type { ExtSearchItem } from '../types';
 import { ErrorBox, Segmented, SkeletonCards, Spinner } from '../components/ui';
 import { IGrid, IMenu, IShuffle, ISearch, ISliders, IStar, IX } from '../components/icons';
 import { cx } from '../lib/util';
-import { coverSteps, slowLine } from '../lib/images';
+import { coverSteps, slowLine, warmBanners } from '../lib/images';
 import { getState, updateSettings, useAppState, type MediaKind } from '../state';
 import { usePersisted } from '../lib/persist';
 import type { CatalogTitle } from '../lib/catalogs';
@@ -124,32 +124,33 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
   // Your list is only known to searches that go out with your login, which 18+ ones don't.
   const hideMine = loggedIn && notOnList && adult === 'safe';
   const asked = JSON.stringify([q.trim(), genres, notGenres, tags, notTags, format, season, year, status, minScore, hideMine, sort, adult, showAdult, kind, manga ? country : '']);
+  const optionsFor = (p: number): BrowseOptions => ({
+    kind,
+    search: q.trim(),
+    genres,
+    excludeGenres: notGenres,
+    tags,
+    excludeTags: notTags,
+    format,
+    season: manga ? '' : season,
+    seasonYear: year && !manga ? Number(year) : undefined,
+    startYear: year && manga ? Number(year) : undefined,
+    // "Newest" is what came out last, not titles announced for next year.
+    released: !q.trim() && sort === 'START_DATE_DESC',
+    status,
+    minScore: minScore || undefined,
+    notOnList: hideMine,
+    country: kind === 'manga' ? country : '',
+    sort: q.trim() ? 'SEARCH_MATCH' : sort,
+    adult,
+    page: p,
+  });
   const run = (p: number) => {
     const id = ++reqId.current;
     if (p === 1) listId.current = id;
     setLoading(true);
     setError('');
-    const o: BrowseOptions = {
-      kind,
-      search: q.trim(),
-      genres,
-      excludeGenres: notGenres,
-      tags,
-      excludeTags: notTags,
-      format,
-      season: manga ? '' : season,
-      seasonYear: year && !manga ? Number(year) : undefined,
-      startYear: year && manga ? Number(year) : undefined,
-      // "Newest" is what came out last, not titles announced for next year.
-      released: !q.trim() && sort === 'START_DATE_DESC',
-      status,
-      minScore: minScore || undefined,
-      notOnList: hideMine,
-      country: kind === 'manga' ? country : '',
-      sort: q.trim() ? 'SEARCH_MATCH' : sort,
-      adult,
-      page: p,
-    };
+    const o = optionsFor(p);
     // AniList takes its time (or a break): what this device already knows that fits, meanwhile.
     if (p === 1 && !o.search)
       setTimeout(() => {
@@ -197,11 +198,28 @@ export function Search({ initialQuery = '', initialGenre = '' }: { initialQuery?
       setError('');
       return;
     }
+    // What Lumina has seen before is there with the letter just typed, pictures and all.
+    if (q.trim().length >= 3) {
+      const known = seenMatches(optionsFor(1));
+      if (known.length) {
+        reqId.current++;
+        setResults(known);
+        setExtras([]);
+        setHasNext(false);
+        setShownFor(asked);
+      }
+    }
     // Several chips in a row are one question: AniList takes 30 a minute.
     const t = setTimeout(() => run(1), shownFor || q ? 300 : 0);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [asked]);
+  // The banners of the first ones come along, so a title opens with its banner there.
+  const heads = results.slice(0, 6).map((m) => m.id).join();
+  useEffect(() => {
+    if (results.length) void warmBanners(results);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [heads]);
   /** The titles on screen still belong to the filters from before. */
   const updating = shownFor !== asked && !error;
 

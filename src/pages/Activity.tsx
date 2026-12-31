@@ -1,4 +1,5 @@
 import { SourceImg } from '../components/Cover';
+import { inWords, pushReminders } from '../lib/reminders';
 // Updates (new episodes / chapters on your sources) and History (recently watched / read).
 import { checkLibraryUpdates, useCheckingUpdates } from '../lib/library';
 import { navigate, useKept } from '../nav';
@@ -9,7 +10,7 @@ import { spell, watchStats } from '../lib/watchStats';
 import { episodeLabel } from '../lib/episodeMeta';
 import { AiringWeek } from '../components/AiringWeek';
 import { Empty, Segmented, Spinner } from '../components/ui';
-import { IBell, IClock, IEye, IRefresh, ITrash } from '../components/icons';
+import { IBell, IChart, IClock, IEye, IRefresh, ITrash } from '../components/icons';
 
 const ago = (t: number) => {
   const s = (Date.now() - t) / 1000;
@@ -25,13 +26,58 @@ const openTitle = (mediaId: number, extId?: string, itemId?: string, title?: str
   else if (extId && itemId) navigate({ name: 'sourceItem', extId, itemId, title, cover });
 };
 
+/** Everything you asked to be reminded of, the soonest first; what came out stays on top for two weeks. */
+function Reminders() {
+  const all = useAppState((s) => s.settings.reminders) ?? {};
+  const list = Object.entries(all).map(([id, r]) => ({ id: Number(id), ...r })).sort((a, b) => Number(!!b.out) - Number(!!a.out) || (a.due ?? Infinity) - (b.due ?? Infinity) || b.at - a.at);
+  if (!list.length)
+    return (
+      <Empty title="No reminders" icon={<IBell size={34} />}>
+        Open a title that isn't out yet, or one that is airing, and press “Remind me”. Lumina tells you when it's there, on your phone also while it's closed.
+      </Empty>
+    );
+  const drop = (id: number) => {
+    const next = { ...all };
+    delete next[id];
+    updateSettings({ reminders: next });
+    void pushReminders();
+  };
+  return (
+    <div className="activity-list">
+      {list.map((r) => (
+        <div className="activity-row" key={r.id}>
+          <button className="activity glass" onClick={() => navigate({ name: 'anime', id: r.id })}>
+            <SourceImg src={r.cover} wide={46} />
+            <div>
+              <b>{r.title}</b>
+              <div className="small">{r.out ? 'Out now' : r.due ? `${r.ep && r.what === 'each' ? `Episode ${r.ep}` : 'Out'} ${inWords(r.due, r.day)}` : r.what === 'each' ? 'Every new episode' : 'No date yet'}</div>
+              <div className="small muted">{r.due ? new Date(r.due).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'long', year: 'numeric' }) : `Asked for ${ago(r.at)}`}</div>
+            </div>
+          </button>
+          <button className="icon-btn" onClick={() => drop(r.id)} aria-label={`Remove the reminder for ${r.title}`} title="Remove"><ITrash size={16} /></button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function Updates() {
   const updates = useAppState((s) => s.updates);
   const last = useAppState((s) => s.lastUpdateCheck);
   const local = useAppState((s) => s.localLibrary);
   const checking = useCheckingUpdates();
-  const [tab, setTab] = useKept<'new' | 'airing'>('tab', 'new');
-  const tabs = <Segmented<'new' | 'airing'> size="sm" value={tab} onChange={setTab} options={[{ value: 'new', label: 'For you' }, { value: 'airing', label: 'Airing schedule' }]} />;
+  const [tab, setTab] = useKept<'new' | 'airing' | 'remind'>('tab', 'new');
+  const tabs = <Segmented<'new' | 'airing' | 'remind'> size="sm" value={tab} onChange={setTab} options={[{ value: 'new', label: 'For you' }, { value: 'airing', label: 'Airing' }, { value: 'remind', label: 'Reminders' }]} />;
+  if (tab === 'remind')
+    return (
+      <div className="page">
+        <div className="page-head">
+          <h1>Updates</h1>
+          <div className="row-actions">{tabs}</div>
+        </div>
+        <Reminders />
+      </div>
+    );
   if (tab === 'airing')
     return (
       <div className="page">
@@ -48,7 +94,7 @@ export function Updates() {
         <h1>Updates</h1>
         <div className="row-actions">
           {tabs}
-          <span className="muted small">{last ? `Checked ${ago(last)}` : 'Not checked yet'}</span>
+          <span className="muted small checked">{last ? `Checked ${ago(last)}` : 'Not checked yet'}</span>
           {updates.length > 0 && (
             <button className="btn sm glass" onClick={() => setState('updates', [])}>
               Clear
@@ -149,6 +195,10 @@ export function History() {
               <span className="muted small">{what}</span>
             </div>
           ))}
+          <button className="stat glass stat-more" onClick={() => navigate({ name: 'stats' })}>
+            <b><IChart size={20} /></b>
+            <span className="small">Stats, badges and recaps</span>
+          </button>
         </div>
       )}
       {manage && (

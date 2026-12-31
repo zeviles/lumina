@@ -25,7 +25,9 @@ import { Relay, wrap } from './relay';
 import { availableMap, refreshRepos } from './repos';
 import { beforeClose } from './closing';
 import { acceptLogin, queueFinishedElsewhere } from './anilist';
+import { getParty } from './party';
 import { toast } from './toast';
+import { pickDay } from './diary';
 import { mergeBy, mergeMax, pickHistory, pickRead, pickWatch } from './progressMerge';
 
 const STORE = 'lumina.devices.v1';
@@ -36,6 +38,12 @@ const TICK_MS = 15_000;
  * delayed while the app was in the background) doesn't show a device that is on as offline.
  */
 const ONLINE_MS = 90_000;
+/** In the tray, minimised or locked: a sign of life this often is enough. Changes still go out and come in at once. */
+const REST_TICK_MS = 5 * 60_000;
+const REST_BATTERY_MS = 10 * 60_000;
+/** Devices whose last sign of life said they are resting: they count as online for longer. */
+const restful = new Set<string>();
+const isOnline = (id: string, p: { seen: number }, now = Date.now()) => now - p.seen < (restful.has(id) ? REST_BATTERY_MS + 120_000 : ONLINE_MS);
 const CODE_ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'; // Crockford base32: no I, L, O, U
 
 export interface DevicePeer {
@@ -251,7 +259,7 @@ function getView(): DevicesView {
     kept: snapState().at,
     on: s.on,
     peers: Object.entries(s.peers)
-      .map(([id, p]) => ({ id, name: p.name, online: now - p.seen < ONLINE_MS, seen: p.seen, synced: p.synced }))
+      .map(([id, p]) => ({ id, name: p.name, online: isOnline(id, p, now), seen: p.seen, synced: p.synced }))
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name)),
     pairing,
     pairMsg,
@@ -272,7 +280,7 @@ setInterval(() => {
 }, 10_000);
 
 // ───── what is synced ─────
-const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'watch', 'readPos', 'readLocal', 'watchLocal', 'mappings', 'preferredSource', 'manualSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
+const FULL_KEYS = ['localLibrary', 'categories', 'entryCategories', 'history', 'diary', 'watch', 'readPos', 'readLocal', 'watchLocal', 'mappings', 'preferredSource', 'manualSource', 'repos', 'installed', 'disabledExts', 'extSettings', 'readerSeries'] as const;
 type Full = Partial<Pick<AppState, (typeof FULL_KEYS)[number]>> & { settings?: Partial<Settings>; stamps?: Record<string, number> };
 /** Settings shared with your other devices (Sub / Dub, player, reader, look…). Device-only ones stay. */
 function sharedSettings(): Partial<Settings> {
@@ -280,7 +288,7 @@ function sharedSettings(): Partial<Settings> {
   for (const k of DEVICE_SETTINGS) delete out[k];
   return out;
 }
-type Progress = Partial<Pick<AppState, 'watch' | 'readPos' | 'readLocal' | 'watchLocal' | 'history'>>;
+type Progress = Partial<Pick<AppState, 'watch' | 'readPos' | 'readLocal' | 'watchLocal' | 'history' | 'diary'>>;
 
 /** Everything worth sharing. Extension code isn't sent: each device installs it from the repository. */
 function fullPayload(): Full {
@@ -329,6 +337,8 @@ function absorbProgress(p: Progress) {
   if (w) setState('watch', w);
   const r = mergeBy(s.readPos, p.readPos, pickRead);
   if (r) setState('readPos', r);
+  const d = mergeBy(s.diary ?? {}, p.diary, pickDay);
+  if (d) setState('diary', d);
   const rl = mergeMax(s.readLocal, p.readLocal);
   if (rl) setState('readLocal', rl);
   const wl = mergeMax(s.watchLocal ?? {}, p.watchLocal);
@@ -538,7 +548,8 @@ async function sendGroup(o: Record<string, unknown>, to?: string): Promise<boole
   // Incognito still sends (so this device shows as online and gets everything); only progress is held back (tickOnce).
   if (!gKey || !topics || !st().on) return false;
   const s = st();
-  const msg = { ...o, from: s.me, name: s.name, peers: s.peers };
+  // (r: this one is resting and only says something every few minutes.)
+  const msg = { ...o, ...(resting && { r: 1 }), from: s.me, name: s.name, peers: s.peers };
   const ok = await publish(to ? topics.inbox(to) : topics.all, await seal(gKey, msg));
   if (!ok) setProblem('The sync relay is unreachable right now: changes are kept and sent once it is back.');
   return ok;
@@ -609,7 +620,7 @@ async function handleGroup(raw: any) {
   if (f && f !== st().me && st().peers[f]) {
     const p = st().peers[f];
     if (Date.now() - p.seen > 5_000) {
-      const wasOff = Date.now() - p.seen >= ONLINE_MS;
+      const wasOff = !isOnline(f, p);
       store = { ...st(), peers: { ...st().peers, [f]: { ...p, seen: Date.now() } } };
       if (wasOff) emit();
     }
@@ -618,6 +629,8 @@ async function handleGroup(raw: any) {
   if (!sealed) return;
   const m = await unseal(gKey, sealed);
   if (!m || m.from === st().me) return;
+  if (m.r) restful.add(m.from);
+  else restful.delete(m.from);
   if (isGone(m.from)) return;
   learn(m);
   if (!st().on) return;
@@ -740,7 +753,7 @@ function onLoginAsked(m: any) {
   const name = String(m.name || 'Device').slice(0, 30);
   loginAsks.set(m.from, { name, pub: m.pub });
   emit();
-  if (!known || m.manual) toast(`Log ${name} in to AniList as ${getState().auth!.user.name} too?`, 'info', { label: 'Share login', run: () => answerLoginAsk(m.from, true) }, 20_000);
+  if (!known || m.manual) toast(`Log ${name} in to AniList as ${getState().auth!.user.name} too?`, 'alert', { label: 'Share login', run: () => answerLoginAsk(m.from, true) });
 }
 
 /** Your answer to a device that asked. It is remembered for that device. */
@@ -815,7 +828,7 @@ async function tickOnce() {
   // merging the same change twice is harmless). Devices that confirm what they got (0.8.8+) are also sent
   // everything since their last confirmation, so a change is never dropped by a lost message.
   let since = lastSent - 60_000;
-  const online = Object.entries(st().peers).filter(([, p]) => now - p.seen < ONLINE_MS);
+  const online = Object.entries(st().peers).filter(([id, p]) => isOnline(id, p, now));
   if (!s.auth && online.length) void askForLogin();
   for (const [id] of online) {
     const a = acks.get(id);
@@ -829,11 +842,13 @@ async function tickOnce() {
   const watch = pick(s.watch);
   const readPos = pick(s.readPos);
   const history = s.history.filter((h) => h.at > since);
+  const diary = pick(s.diary ?? {});
   const rl = JSON.stringify([s.readLocal, s.watchLocal]);
   if (!quiet) {
     if (Object.keys(watch).length) p.watch = watch;
     if (Object.keys(readPos).length) p.readPos = readPos;
     if (history.length) p.history = history;
+    if (Object.keys(diary).length) p.diary = diary;
     if (rl !== lastReadLocal || since < lastSent - 60_000) {
       p.readLocal = s.readLocal;
       p.watchLocal = s.watchLocal;
@@ -1171,7 +1186,7 @@ async function pushPlace(): Promise<boolean> {
   const s = getState();
   const later = <T extends { at: number }>(m: Record<string, T>) => Object.fromEntries(Object.entries(m).filter(([, v]) => v.at > since - 5000));
   const risen = (now: Record<string, number>, was: Record<string, number>) => (now === was ? {} : Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== was[k])));
-  const p: Progress = { watch: later(s.watch), readPos: later(s.readPos), history: s.history.filter((h) => h.at > since - 5000), readLocal: risen(s.readLocal, has.rl), watchLocal: risen(s.watchLocal, has.wl) };
+  const p: Progress = { watch: later(s.watch), readPos: later(s.readPos), diary: later(s.diary ?? {}), history: s.history.filter((h) => h.at > since - 5000), readLocal: risen(s.readLocal, has.rl), watchLocal: risen(s.watchLocal, has.wl) };
   const topic = topics.now(st().me);
   const text = wrap({ f: st().me, x: await seal(gKey, { t: 'now', at: Date.now(), from: st().me, p }) });
   if (text.length > CHUNK) return false;
@@ -1440,17 +1455,62 @@ async function begin(announce: boolean, reuse: Relay | null = null) {
     void pushSnapshot();
     handToSystem();
   }, 4000);
+  if (resting) r.rest(true);
+  beat();
+  watchChanges();
+}
+function beat() {
   clearInterval(tick);
   tick = window.setInterval(() => {
     void tickNow();
     void checkSnapshot();
-  }, TICK_MS);
-  watchChanges();
+  }, resting ? (onBattery ? REST_BATTERY_MS : REST_TICK_MS) : TICK_MS);
+}
+
+// ───── resting: as little battery as possible while nobody looks ─────
+let resting = false;
+let onBattery = false;
+/** Phones: the connection is closed a while after you leave, and Android's own job takes over (SyncWorker). */
+let hungUp = false;
+let hangTimer: number | undefined;
+const busyHere = () => getParty().status === 'live' || [...document.querySelectorAll<HTMLMediaElement>('video, audio')].some((v) => !v.paused);
+function setResting(on: boolean) {
+  if (resting === on) return;
+  resting = on;
+  relay?.rest(on);
+  if (!relay || !gKey) return;
+  beat();
+  // The others learn that this one is resting (or back), and not that it's gone.
+  void tickNow();
+}
+/** Desktop: the window went to the tray, was minimised, or the screen was locked (or it came back). */
+function onAway(a: { away: boolean; battery: boolean }) {
+  const changed = onBattery !== a.battery;
+  onBattery = a.battery;
+  clearTimeout(hangTimer);
+  // Nothing moves behind a window nobody sees.
+  document.documentElement.classList.toggle('asleep', a.away);
+  if (!a.away) return setResting(false);
+  if (resting && changed) return beat();
+  const look = () => {
+    if (busyHere()) hangTimer = window.setTimeout(look, 60_000);
+    else setResting(true);
+  };
+  hangTimer = window.setTimeout(look, 20_000);
+}
+function hangUpSoon() {
+  clearTimeout(hangTimer);
+  const look = () => {
+    if (document.visibilityState !== 'hidden') return;
+    if (busyHere() || pushing) hangTimer = window.setTimeout(look, 30_000);
+    else if (relay) ((hungUp = true), stop());
+  };
+  hangTimer = window.setTimeout(look, 45_000);
 }
 
 // ───── sync as you go ─────
 /** The parts of the app's state that other devices get. */
-const SYNCED = ['watch', 'readPos', 'readLocal', 'watchLocal', 'history', 'settings', ...FULL_KEYS] as const;
+const SYNCED = ['watch', 'readPos', 'readLocal', 'watchLocal', 'history', 'diary', 'settings', ...FULL_KEYS] as const;
 let unwatch: (() => void) | null = null;
 let soon: number | undefined;
 let switchSoon: number | undefined;
@@ -1520,7 +1580,13 @@ export function startDevices(): () => void {
     if (document.visibilityState === 'hidden') {
       void tickNow();
       void pushSnapshot();
+      if (window.lumina.syncJob) hangUpSoon();
+    } else if (hungUp) {
+      clearTimeout(hangTimer);
+      hungUp = false;
+      void begin(false);
     } else if (relay) {
+      clearTimeout(hangTimer);
       void takeFetched();
       // Back in front (a phone waking up, say): reconnect if the link died meanwhile, then catch up.
       relay.check();
@@ -1543,6 +1609,7 @@ export function startDevices(): () => void {
   // Closing the app: send the last changes.
   const onLeave = () => (void tickNow(), void pushSnapshot());
   // Desktop: the window waits a moment for this before it closes.
+  const offAway = window.lumina.onAway?.(onAway);
   const offClosing = beforeClose(async () => {
     if (!gKey || !Object.keys(st().peers).length) return;
     await relay?.whenReady(1500);
@@ -1556,6 +1623,8 @@ export function startDevices(): () => void {
   return () => {
     running = false;
     offClosing();
+    offAway?.();
+    clearTimeout(hangTimer);
     document.removeEventListener('visibilitychange', onVis);
     window.removeEventListener('online', onOnline);
     window.removeEventListener('pagehide', onLeave);

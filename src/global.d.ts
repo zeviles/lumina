@@ -52,7 +52,7 @@ declare global {
       /** Pictures and pages kept so they show at once (bytes), and throwing them away. */
       storage?: { usage(): Promise<{ covers: number; web: number }>; clear(): Promise<void>; /** Android: MB for covers (the desktop reads the setting itself). */ limit?(mb: number): void };
       /** Android: covers come from a port of their own, so they never wait behind manga pages. */
-      coverBase?: string;
+      coverBases?: string[];
       /** Android: the volume keys turn pages while `cb` is set (1 = volume down). */
       volumeKeys?(cb: ((dir: 1 | -1) => void) | null): void;
       dl: {
@@ -69,6 +69,10 @@ declare global {
       };
       /** Saves a text file chosen by the user (desktop) or into Downloads (Android). Returns where, or '' if canceled. */
       saveFile(name: string, text: string): Promise<string>;
+      /** Desktop: the window can't be seen (tray, minimised, screen locked), and whether the computer runs on battery. */
+      onAway?(cb: (a: { away: boolean; battery: boolean }) => void): () => void;
+      /** A PNG: saved (gives the place, '' = called off) or handed to another app (Android). */
+      keepPicture?(how: 'save' | 'share', name: string, png: Uint8Array): Promise<string>;
       /** Android: titles to check for new episodes/chapters in the background, while the app is closed. */
       watchList?(list: { key: string; id: string; lang?: string; itemId: string; kind: string; title: string; count: number; latest: number }[], enabled: boolean, ask: boolean): Promise<void>;
       /** Android: what device sync should send and fetch by itself while the app is closed (all sealed already). */
@@ -77,10 +81,19 @@ declare global {
       syncTake?(): Promise<{ topic: string; text: string }[]>;
       /** Android: whether Lumina may work in the background whatever the battery saver thinks; `ask` shows Android's question. */
       syncPower?(ask: boolean): Promise<boolean>;
+      /** Desktop: puts the window back on screen, so Discord can list it, and opens Discord. False: it isn't installed. */
+      streamOnDiscord?(): Promise<boolean>;
       /** Desktop: the window is closing; what `fn` returns is waited for, briefly. */
       onClosing?(fn: () => Promise<unknown>): () => void;
       /** Android: a page a tapped notification asked to open ('updates'), once. */
       takeOpen?(): Promise<string>;
+      /** Android: reminders to look after while the app is closed. False: notifications are off for Lumina. */
+      setReminders?(list: { id: number; title: string; what: string; due: number; ep: number; manga: boolean }[], ask: boolean): Promise<boolean>;
+      /** Android: which of them it has told you since, once. */
+      takeReminded?(): Promise<string[]>;
+      /** Desktop: a message outside the window (it's in the tray, minimised or behind something). A click opens that title. */
+      tell?(title: string, text: string, id: number): Promise<void>;
+      onOpenTitle?(cb: (id: number) => void): () => void;
       /** Android: what another app shared to Lumina, once. */
       takeShare?(): Promise<{ text?: string; image?: string; video?: string; error?: boolean }>;
       /** Android: something was shared while Lumina is open. Returns how to stop listening. */
@@ -131,6 +144,8 @@ declare global {
       videoPage(url: string): Promise<string>;
       /** Its comments, transcript (text) or pictures (base64). */
       videoGet(url: string, o?: { json?: string; bytes?: boolean }): Promise<string>;
+      /** YouTube's own player, out of sight: pictures of a shared video (lib/playerScript.ts). `take` gives JSON, null when it is gone. */
+      player?: { open(id: string, most: number): Promise<void>; take(): Promise<string | null>; close(): Promise<void> };
       update: {
         /** Which build to look for: 'windows' (installer), 'windows-portable', 'android', 'mac' or 'linux'. */
         target: string;

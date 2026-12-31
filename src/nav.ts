@@ -18,6 +18,8 @@ export type Route =
   | { name: 'sourceItem'; extId: string; itemId: string; title?: string; cover?: string }
   | { name: 'updates' }
   | { name: 'history' }
+  /** Your numbers: days, hours, genres, streaks, badges, and the way into every recap. */
+  | { name: 'stats' }
   | { name: 'extensions' }
   /** Every download, or the ones of one title (group = downloadGroup()). */
   | { name: 'downloads'; group?: string }
@@ -142,6 +144,11 @@ export interface BrowserProps {
 }
 let browser: (BrowserProps & { id: number }) | null = null;
 let browserId = 0;
+/** The recap on screen, over everything else: "2026" or "2026-12". */
+let recap: string | null = null;
+export const openRecap = (id: string) => ((recap = id), emit());
+export const closeRecap = () => ((recap = null), emit());
+export const useRecap = () => useSyncExternalStore(subscribe, () => recap);
 export function openBrowser(b: BrowserProps = {}) {
   browser = { ...b, id: ++browserId };
   emit();
@@ -176,10 +183,22 @@ export function closeReader() {
 export const isTitleOpen = (mediaId: number) =>
   [player, reader].some((p) => !!p && (p.kind === 'online' ? p.mediaId : p.task.mediaId) === mediaId);
 
+/** The end scene over the player or reader: Back goes one step in it before it closes anything. */
+let sceneBack: (() => void) | null = null;
+export const setSceneBack = (fn: typeof sceneBack) => void (sceneBack = fn);
+
 /** Android back button: close the player/reader, else go back. Returns false when there is nowhere to go. */
 export function handleBack(): boolean {
+  if (recap) {
+    closeRecap();
+    return true;
+  }
   if (browser) {
     closeBrowser();
+    return true;
+  }
+  if (sceneBack && (player || reader)) {
+    sceneBack();
     return true;
   }
   if (player) {

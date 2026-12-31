@@ -1,3 +1,5 @@
+import { Avatar } from '../components/Cover';
+import { streamOnDiscord } from '../lib/discord';
 import { LangPick } from '../components/LangPick';
 import { askForLogin, stayLoggedOut, useDevices } from '../lib/devices';
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
@@ -218,9 +220,24 @@ function Watching() {
         <SettingRow title="Play the next episode by itself">
           <Toggle checked={s.autoNext} onChange={(v) => updateSettings({ autoNext: v })} />
         </SettingRow>
+        <SettingRow title="Uncensored first" desc="Among servers that play equally well, the one marked uncensored or Blu-ray is used first.">
+          <Toggle checked={s.uncut !== false} onChange={(v) => updateSettings({ uncut: v })} />
+        </SettingRow>
+        {s.autoNext && (
+          <SettingRow title="Ask if you're still watching" desc="After four episodes in a row that started by themselves, and at least an hour and a half without a touch.">
+            <Toggle checked={s.stillThere !== false} onChange={(v) => updateSettings({ stillThere: v })} />
+          </SettingRow>
+        )}
         <SettingRow title="Hide spoilers" desc="Blurs the pictures and hides the names of episodes you haven't watched.">
           <Toggle checked={s.hideSpoilers} onChange={(v) => updateSettings({ hideSpoilers: v })} />
         </SettingRow>
+        {window.lumina.streamOnDiscord && (
+          <SettingRow title="Stream on Discord" desc="In a voice channel, choose Share Your Screen, then Applications, then Lumina. Keep Lumina open: Discord doesn't list a window that is minimised or closed to the tray.">
+            <button className="btn sm glass" onClick={() => void streamOnDiscord()}>
+              Open Discord
+            </button>
+          </SettingRow>
+        )}
         <More>
           <SettingRow title="Preview pictures on the seek bar">
             <Toggle checked={s.scrubPreview} onChange={(v) => updateSettings({ scrubPreview: v })} />
@@ -501,7 +518,7 @@ function Account() {
       <h2>AniList</h2>
       {auth ? (
         <div className="account">
-          {(s.profilePic || auth.user.avatar) && <img src={s.profilePic || auth.user.avatar} alt="" referrerPolicy="no-referrer" />}
+          {(s.profilePic || auth.user.avatar) && <Avatar src={s.profilePic || auth.user.avatar} />}
           <div>
             <div className="account-name">{auth.user.name}</div>
             <div className="muted">Lists, progress and scores stay in sync.</div>
@@ -516,7 +533,7 @@ function Account() {
         <div className="login-box">
           {lastUser ? (
             <button className="btn primary login-continue" disabled={busy} onClick={() => login('window')}>
-              {lastUser.avatar && <img src={lastUser.avatar} alt="" />}
+              {lastUser.avatar && <Avatar src={lastUser.avatar} />}
               {busy ? 'Waiting for AniList…' : `Continue as ${lastUser.name}`}
             </button>
           ) : (
@@ -1061,6 +1078,8 @@ function SettingRow({ title, desc, children }: { title: string; desc?: string; c
 
 const SAMPLE_LINES = ['I told you, this is the last train out.', 'Then we run.', "Don't look back, no matter what you hear.", ''];
 
+const SAMPLE_WHO = [{ name: 'Mio', color: '#ffd166' }, { name: 'Ren', color: '#7ad7ff' }];
+
 /** Subtitle look and motion, with a preview that plays sample lines. */
 function SubtitleSettings() {
   const s = useAppState((st) => st.settings);
@@ -1073,8 +1092,16 @@ function SubtitleSettings() {
     <section className="glass card-section">
       <h2>Subtitles</h2>
       <div className="sub-preview" aria-hidden>
-        <SubLines text={SAMPLE_LINES[i]} preview />
+        <SubLines rows={SAMPLE_LINES[i] ? [{ text: SAMPLE_LINES[i], by: SAMPLE_WHO[i % 2] }] : []} preview />
       </div>
+      <SettingRow title="Who is speaking" desc="Shown when the subtitles name the speaker. Many don’t, and Lumina never guesses.">
+        <Segmented<'name' | 'color' | 'off'>
+          size="sm"
+          value={s.subWho ?? 'name'}
+          onChange={(v) => updateSettings({ subWho: v })}
+          options={[{ value: 'name', label: 'Name' }, { value: 'color', label: 'Colour' }, { value: 'off', label: 'Off' }]}
+        />
+      </SettingRow>
       <SettingRow title="Subtitles for a Dub" desc="Spoken words are written down from the English voices, on this device. The source’s are often translated from the Japanese and say something else.">
         <Segmented<string>
           size="sm"
@@ -1210,6 +1237,9 @@ function ThemePicker() {
           <Toggle checked={s.bgMotion !== false} onChange={(v) => updateSettings({ bgMotion: v })} />
         </SettingRow>
       )}
+      <SettingRow title="Friendly touches" desc="A greeting on Home, memories, and a small celebration when you finish a show.">
+        <Toggle checked={s.friendly !== false} onChange={(v) => updateSettings({ friendly: v })} />
+      </SettingRow>
       <SettingRow title="Cover size" desc="In rows and lists, on this device.">
         <Segmented
           size="sm"
