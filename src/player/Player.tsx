@@ -39,13 +39,14 @@ import ScreenText from './ScreenText';
 import Signs from './Signs';
 import { checkClock, listenAhead, listenToHls, listenToVideo } from '../lib/subSound';
 import { Ears, namesIn, saidShare } from '../voice/listen';
+import { scout } from '../voice/scout';
 import { SubSync, type Line, type Shift } from '../lib/subSync';
 import { langCode, nameTracks } from '../lib/subtitles';
 import { baseLang, inEnglish, myLang } from '../lib/lang';
 import { mixId } from '../lib/mix';
 import { fromStream, readSubs, type SubCue, subsAt } from '../lib/subCues';
 import { logNote } from '../lib/diagnostics';
-import { downloadAhead } from '../lib/downloads';
+import { downloadAhead, onUnmeteredNetwork } from '../lib/downloads';
 import type { ExtStream } from '../types';
 import { AudioToggle, Spinner } from '../components/ui';
 import { IBack, ICC, IFrame, IFull, IMute, INext, IPause, IPlay, IPrev, ISkip, IUsers, IVolume } from '../components/icons';
@@ -1003,6 +1004,7 @@ export function Player(props: PlayerProps) {
         ? new Voices({
             ears,
             lines: () => linesNow.current(),
+            whole: () => !hearing.current() || !!ears?.covers(v.duration - 2),
             now: () => v.currentTime,
             on: () => alive && telling.current(),
             song: (t) => skipsRef.current.find((s) => s.type !== 'recap' && t >= s.start && t < s.end)?.end ?? 0,
@@ -1081,7 +1083,8 @@ export function Player(props: PlayerProps) {
           playlistLoadPolicy: retry(4, 15_000),
         });
         arriving.current = followPieces(hls);
-        stopListening = listenToHls(hls, sync, listen, ears);
+        const offs = [listenToHls(hls, sync, listen, ears), ears && voicesNow ? scout(hls, v, ears, () => alive && voicesNow.curious()) : () => {}];
+        stopListening = () => offs.forEach((off) => off());
         checkClock(hls, (by) => alive && setClock((clockRef.current = by)));
         // The first piece in a quality that's here in a moment; it climbs from the second on.
         if (remembered)
@@ -1175,7 +1178,7 @@ export function Player(props: PlayerProps) {
         hls.attachMedia(v);
       } else {
         v.src = src;
-        const offs = [listenToVideo(v, sync, listen), ears ? listenAhead(v, ears, () => hearing.current() || telling.current()) : () => {}];
+        const offs = [listenToVideo(v, sync, listen), ears ? listenAhead(v, ears, () => hearing.current() || telling.current(), () => window.lumina.platform !== 'android' && onUnmeteredNetwork() && !!voicesNow?.curious()) : () => {}];
         stopListening = () => offs.forEach((off) => off());
       }
       v.play().catch(() => {});

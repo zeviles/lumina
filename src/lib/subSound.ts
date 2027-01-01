@@ -141,13 +141,16 @@ export function listenToVideo(v: HTMLVideoElement, sync: SubSync, wanted: () => 
 
 /** How far ahead of the picture the silent copy below gets, in seconds. */
 const LEAD = 30;
-/** It plays this much faster. Taken up at as many more samples a second, that is the original sound again. */
+/** And while there are voices to be learnt. */
+const FAR = 150;
+/** It plays this much faster. Taken up at as many more samples a second, that is the original sound again. Not at three
+ * times: "Spoken words" then got 34 % of the words right instead of 75 %. */
 const FAST = 2;
 /**
  * "Spoken words" for a plain video file: its sound can't be taken out of the file, so a silent copy that nobody sees
  * plays a little ahead, and that one is listened to.
  */
-export function listenAhead(v: HTMLVideoElement, ears: Ears, on: () => boolean): () => void {
+export function listenAhead(v: HTMLVideoElement, ears: Ears, on: () => boolean, far: () => boolean = () => false): () => void {
   let copy: HTMLVideoElement | null = null;
   let ctx: AudioContext | null = null;
   let tap: ScriptProcessorNode | null = null;
@@ -194,6 +197,7 @@ export function listenAhead(v: HTMLVideoElement, ears: Ears, on: () => boolean):
       }
     };
   };
+  let back = 0;
   const step = setInterval(() => {
     if (!on() || !(v.currentSrc || v.src) || v.readyState < 2) {
       if (copy && !on()) drop();
@@ -204,10 +208,16 @@ export function listenAhead(v: HTMLVideoElement, ears: Ears, on: () => boolean):
     if (!copy) begin();
     const c = copy!;
     const lead = c.currentTime - v.currentTime;
+    const most = far() ? FAR : LEAD;
     // Somewhere else in the video now, or overtaken by the picture.
-    if (!c.seeking && (lead < -0.5 || lead > LEAD * 2)) c.currentTime = v.currentTime;
-    else if (lead > LEAD) c.pause();
-    else if (c.paused && !c.ended && lead < LEAD - 8) void c.play().catch(() => {});
+    // Or a jump back to where nothing was heard yet, while the copy waits far ahead.
+    const deaf = lead > 4 && !v.seeking && Date.now() - back > 10_000 && !ears.has(v.currentTime + 0.3, v.currentTime + 1);
+    if (!c.seeking && (lead < -0.5 || lead > FAR + 30 || deaf)) {
+      if (deaf) back = Date.now();
+      c.currentTime = v.currentTime;
+    }
+    else if (lead > most) c.pause();
+    else if (c.paused && !c.ended && lead < most - 8) void c.play().catch(() => {});
   }, 500);
   return () => {
     clearInterval(step);

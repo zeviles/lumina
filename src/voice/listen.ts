@@ -18,6 +18,8 @@ interface Packed {
 const SIDE = 0.8;
 /** Kept in memory at most, packed. */
 const ROOM = 48 * 1024 * 1024;
+/** Seconds of sound kept of a plain video file (it isn't packed: 240 take 15 MB). */
+const LIVE = 240;
 /** Listens no further ahead than this. */
 const AHEAD = 240;
 
@@ -130,7 +132,16 @@ export class Ears {
       both.set(pcm, last.pcm.length);
       last.pcm = both;
     } else this.live.push({ start, pcm });
-    if (this.live.length > 12) this.live.shift();
+    // What the picture has passed goes first, never what nobody has listened to yet.
+    const t = this.o.now();
+    const end = (l: { start: number; pcm: Float32Array }) => l.start + l.pcm.length / RATE;
+    this.live = this.live.filter((l) => end(l) > t - 60);
+    let room = this.live.reduce((n, l) => n + l.pcm.length, 0) - LIVE * RATE;
+    while (room > 0 && this.live.length > 1) {
+      const far = this.live.reduce((a, b) => (end(b) < t - 5 ? t - end(b) + 1000 : b.start - t) > (end(a) < t - 5 ? t - end(a) + 1000 : a.start - t) ? b : a);
+      this.live = this.live.filter((l) => l !== far);
+      room -= far.pcm.length;
+    }
   }
 
   /** Sound without a gap from `t` on: until when? */
@@ -174,10 +185,22 @@ export class Ears {
       }
       return { pcm, from: begin };
     }
-    const l = this.live.find((x) => x.start <= from + 0.35 && x.start + x.pcm.length / RATE > from + 0.25);
-    if (!l) return null;
-    const a = Math.max(0, Math.round((from - l.start) * RATE));
-    return { pcm: l.pcm.slice(a, Math.round((to - l.start) * RATE)), from: l.start + a / RATE };
+    // Joined across the seams: a scrap at the end of a piece takes the model as long as a whole stretch, and says nothing.
+    const near = this.live.filter((x) => x.start < to && x.start + x.pcm.length / RATE > from).sort((a, b) => a.start - b.start);
+    const first = near.find((x) => x.start <= from + 0.35 && x.start + x.pcm.length / RATE > from + 0.05);
+    if (!first) return null;
+    const begin = Math.max(from, first.start);
+    const pcm = new Float32Array(Math.max(0, Math.round((to - begin) * RATE)));
+    let end = 0;
+    for (const l of near.slice(near.indexOf(first))) {
+      const put = Math.round((l.start - begin) * RATE);
+      if (put > end + RATE * 0.35) break;
+      const part = l.pcm.subarray(Math.max(0, -put), Math.max(0, pcm.length - put));
+      if (!part.length) continue;
+      pcm.set(part, Math.max(0, put));
+      end = Math.max(end, Math.max(0, put) + part.length);
+    }
+    return end < RATE / 4 ? null : { pcm: pcm.slice(0, end), from: begin };
   }
 
   // ───── Words come out ─────
@@ -245,7 +268,7 @@ export class Ears {
     let end = this.until(at);
     if (end <= at) {
       // A hole in the stream's sound: on to where it goes on.
-      const next = this.packed.find((p) => p.start > at && p.start < at + 2);
+      const next = this.packed.find((p) => p.start > at && p.start < at + 2) ?? this.live.filter((l) => l.start > at && l.start < at + 30).sort((a, b) => a.start - b.start)[0];
       if (!next) return;
       this.mark(at, next.start);
       at = next.start;

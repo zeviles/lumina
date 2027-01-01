@@ -2620,7 +2620,7 @@ body:has(.player, .reader) .toasts { bottom: calc(var(--sab) + 112px); }
 .who-list button.on { box-shadow: inset 0 0 0 2px var(--primary); }
 .who-list img, .who-list i { width: 60px; height: 60px; border-radius: 99px; object-fit: cover; object-position: center 15%; display: grid; place-items: center; background: rgba(255,255,255,0.12); font-style: normal; font-size: 22px; }
 /* ───────── Translated text in the picture (player/ScreenText.tsx) ───────── */
-.screen-text span { position: absolute; box-sizing: border-box; display: grid; place-items: center; padding: 0.12em 0.3em; border-radius: 0.28em; font-weight: 700; line-height: 1.16; text-align: center; text-wrap: balance; overflow-wrap: break-word; animation: sub-in-fade 220ms ease-out both; }
-.screen-text span.even { border-radius: 0.1em; }
+.screen-text span { position: absolute; transform: translate(-50%, -50%); font-weight: 700; line-height: 1.16; text-align: center; --edge: rgb(0 0 0 / 0.85); -webkit-text-stroke: 0.16em var(--edge); paint-order: stroke fill; animation: sub-in-fade 220ms ease-out both; }
+.screen-text span.dark { --edge: rgb(255 255 255 / 0.9); }
 /* Messages never cover the subtitles. */
 body:has(.player) .toasts { top: calc(var(--sat) + 76px); bottom: auto; }

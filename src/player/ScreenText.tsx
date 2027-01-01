@@ -1,5 +1,5 @@
 // Foreign text in the picture that no subtitle file translates (signs, letters, phone screens): read on the device
-// (src/eyes), translated (lib/translate.ts) and put where it was, in the colours it had. It stays as long as the shot does.
+// (src/eyes), translated (lib/translate.ts) and written right beside it: only the words, no box. They stay as long as the shot does.
 import { type RefObject, useEffect, useRef, useState } from 'react';
 import { look, wake } from '../eyes/look';
 import type { Block } from '../eyes/read';
@@ -18,9 +18,6 @@ export interface Label {
   down: boolean;
   lines: number;
   ink: string;
-  paper: string;
-  /** The sign has one even colour: it is painted over whole. */
-  even: boolean;
 }
 interface Shot {
   from: number;
@@ -38,26 +35,67 @@ function signOf(d: Uint8ClampedArray): number[] {
 const alike = (a: number[], b: number[]) => a.length === b.length && a.reduce((n, x, i) => n + Math.abs(x - b[i]), 0) / a.length < 11;
 
 const light = (c: number[]) => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+// Black letters need the sign behind them; beside it, white ones read better.
 function labelOf(b: Block, text: string, W: number, H: number): Label {
-  const even = b.rough < 16;
-  // Letters that hardly stand out from their sign would be unreadable when smaller.
-  const ink = Math.abs(light(b.ink) - light(b.paper)) > 90 ? b.ink : light(b.paper) > 128 ? [20, 18, 26] : [255, 255, 255];
-  return { text, x: b.x / W, y: b.y / H, w: b.w / W, h: b.h / H, angle: b.angle, down: b.down, lines: b.parts, ink: `rgb(${ink.map(Math.round).join()})`, paper: `rgba(${b.paper.map(Math.round).join()},${even ? 1 : 0.88})`, even };
+  return { text, x: b.x / W, y: b.y / H, w: b.w / W, h: b.h / H, angle: b.angle, down: b.down, lines: b.parts, ink: `rgb(${(light(b.ink) < 128 && Math.max(...b.ink) - Math.min(...b.ink) < 60 ? [255, 255, 255] : b.ink).map(Math.round).join()})` };
 }
-/** Size of the letters, and the box they need, in pixels of the shown picture. */
-function fitted(l: Label, W: number, H: number) {
-  const [w, h] = [l.w * W, l.h * H];
-  const least = Math.max(11, H * 0.026);
-  const room = l.down ? Math.max(w * 1.9, W * 0.13) : w;
-  const words = l.text.split(' ');
-  const longest = Math.max(...words.map((x) => x.length));
-  let size = Math.min(H * 0.085, l.down ? w * 0.72 : (h / l.lines) * 0.78);
-  for (; size > least; size *= 0.93) {
-    const per = Math.max(1, Math.floor(room / (size * 0.56)));
-    if (longest <= per && Math.ceil((l.text.length * 1.08) / per) * size * 1.2 <= h * (l.down ? 1 : 1.12)) break;
-  }
-  size = Math.max(least, size);
-  return { size, width: Math.max(room, Math.min(W * 0.34, (longest + 1) * size * 0.6)) };
+
+interface Spot {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+const over = (a: Spot, b: Spot) => Math.max(0, (a.w + b.w) / 2 - Math.abs(a.x - b.x)) * Math.max(0, (a.h + b.h) / 2 - Math.abs(a.y - b.y));
+let ruler: OffscreenCanvasRenderingContext2D | null = null;
+/** How wide the words are at a letter size of 1. */
+function widths(text: string): { words: number[]; space: number } {
+  ruler ??= new OffscreenCanvas(1, 1).getContext('2d')!;
+  ruler.font = `700 100px ${getComputedStyle(document.body).fontFamily}`;
+  return { words: text.split(' ').map((w) => ruler!.measureText(w).width / 100), space: ruler.measureText(' ').width / 100 };
+}
+/** Where each translation goes, in pixels of the shown picture (the middle of it), and how large its letters are. */
+export function placed(labels: Label[], W: number, H: number): (Spot & { size: number })[] {
+  // The writing itself, tilted or not.
+  const signs = labels.map((l): Spot => {
+    const [w, h, c, n] = [l.w * W, l.h * H, Math.abs(Math.cos(l.angle)), Math.abs(Math.sin(l.angle))];
+    return { x: l.x * W, y: l.y * H, w: w * c + h * n, h: w * n + h * c };
+  });
+  const done: (Spot & { size: number })[] = [];
+  labels.forEach((l, i) => {
+    const s = signs[i];
+    // As large as the sign's own letters, within what reads well: a shop front doesn't shout, small print isn't lost.
+    const letters = l.down ? l.w * W : (l.h * H) / Math.max(1, l.lines);
+    let size = Math.min(H * 0.06, Math.max(H * 0.032, 12, letters * 0.62));
+    const { words, space } = widths(l.text);
+    const most = Math.min(W * 0.9, Math.max(s.w * 1.25, W * 0.26));
+    size = Math.min(size, (W * 0.9) / Math.max(...words));
+    let rows = 1;
+    let row = 0;
+    let wide = 0;
+    for (const w of words) {
+      if (row && (row + space + w) * size > most) (rows++, (row = 0));
+      row += (row ? space : 0) + w;
+      wide = Math.max(wide, row * size);
+    }
+    const [w, h, gap] = [wide + size * 0.3, rows * size * 1.16, size * 0.18];
+    const [below, above, right, left] = [
+      [s.x, s.y + (s.h + h) / 2 + gap],
+      [s.x, s.y - (s.h + h) / 2 - gap],
+      [s.x + (s.w + w) / 2 + gap * 2, s.y],
+      [s.x - (s.w + w) / 2 - gap * 2, s.y],
+    ];
+    let best: (Spot & { size: number }) | null = null;
+    let least = Infinity;
+    (l.down ? [right, left, below, above] : [below, above, right, left]).forEach(([x, y], k) => {
+      const at = { x: Math.min(W - w / 2 - 4, Math.max(w / 2 + 4, x)), y: Math.min(H - h / 2 - 4, Math.max(h / 2 + 4, y)), w, h, size };
+      // Off other writing and other translations first, then off the place of the subtitles, then the usual side.
+      const cost = (signs.reduce((n, o) => n + over(at, o), 0) * 2 + done.reduce((n, o) => n + over(at, o), 0) * 4) / (w * h) + (at.y + h / 2 > H * 0.84 ? 0.3 : 0) + k * 0.03;
+      if (cost < least) (least = cost), (best = at);
+    });
+    done.push(best!);
+  });
+  return done;
 }
 
 const SMALL = 48;
@@ -92,7 +130,7 @@ export default function ScreenText({ video, fit, mode, from, skip, remember, kee
     let began = 0; // where in the video this shot starts
     let last = 0;
     if (mode === 'always') void wake().catch(() => {});
-    const key = `screen:2:${remember}`;
+    const key = `screen:3:${remember}`;
     void idbGet<{ shots: Shot[] }>(key).then((o) => alive && o?.shots && (shots = [...o.shots, ...shots]));
     const small = new OffscreenCanvas(SMALL, 27).getContext('2d', { willReadFrequently: true })!;
     const thumb = () => {
@@ -183,26 +221,16 @@ export default function ScreenText({ video, fit, mode, from, skip, remember, kee
   return (
     <div className="signs screen-text" aria-live="off">
       <div className="signs-stage" style={{ width: box.w, height: box.h, transform: `translate(-50%, -50%) scale(${box.sx}, ${box.sy})` }}>
-        {labels.map((l, i) => {
-          const f = fitted(l, box.w, box.h);
-          const wide = Math.min(0.49, Math.max(f.width, l.w * box.w) / box.w / 2);
+        {placed(labels, box.w, box.h).map((p, i) => {
+          const dark = light(labels[i].ink.match(/\d+/g)!.map(Number)) < 128;
           return (
             <span
               key={i}
-              className={l.even ? 'even' : ''}
-              style={{
-                left: `${Math.min(1 - wide, Math.max(wide, l.x)) * 100}%`,
-                top: `${l.y * 100}%`,
-                transform: `translate(-50%, -50%) rotate(${l.angle}rad)`,
-                width: f.width,
-                minWidth: l.w * box.w * 1.05 + 4,
-                minHeight: l.h * box.h * 1.1 + 4,
-                fontSize: f.size,
-                color: l.ink,
-                background: l.paper,
-              }}
+              className={dark ? 'dark' : ''}
+              // A little room over what was measured, so no word slips onto another row.
+              style={{ left: p.x, top: p.y, width: p.w + 2, fontSize: p.size, color: labels[i].ink }}
             >
-              {l.text}
+              {labels[i].text}
             </span>
           );
         })}

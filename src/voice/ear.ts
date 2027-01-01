@@ -244,6 +244,8 @@ export interface SpokenLine {
   start: number;
   end: number;
   text: string;
+  /** The longest sentence in it, to the last word: the next person may come right after, or even in the same line. */
+  voice: [number, number];
 }
 /** Characters on screen at once: two rows. */
 const FULL = 78;
@@ -312,7 +314,13 @@ export function linesOf(words: Word[]): SpokenLine[] {
     const text = tidy(g.map((w) => (w.odd ? '…' : w.text)).join(' '));
     if (!/[\p{L}\p{N}]/u.test(text)) continue;
     const start = Math.max(0, g[0].start - 0.12);
-    out.push({ start, end: Math.max(g[g.length - 1].end + 0.55, start + 1, start + text.length * 0.045), text: twoRows(text[0].toUpperCase() + text.slice(1)) });
+    let voice: [number, number] = [g[0].start, g[0].end];
+    for (let from = 0, k = 0; k < g.length; k++) {
+      if (k < g.length - 1 && !/[.?!…]["']?$/.test(g[k].text)) continue;
+      if (g[k].end - g[from].start > voice[1] - voice[0]) voice = [g[from].start, g[k].end];
+      from = k + 1;
+    }
+    out.push({ voice, start, end: Math.max(g[g.length - 1].end + 0.55, start + 1, start + text.length * 0.045), text: twoRows(text[0].toUpperCase() + text.slice(1)) });
   }
   for (let i = 0; i + 1 < out.length; i++) out[i].end = Math.min(out[i].end, Math.max(out[i + 1].start, out[i].start + 0.3));
   return out;
