@@ -7,3 +7,10 @@ Files for "Spoken words" (subtitles written down from the English voices, `src/v
 - `model.bin`: that model itself ([8-bit ONNX version](https://huggingface.co/VocaHQ/sherpa-onnx-nemo-parakeet-tdt-ctc-110m-en-int8)),
   CC BY 4.0, changed by Lumina: its weights are rounded to 5 bits. Made by `scripts/pack-model.mjs`. Not in git.
 - `ort.wasm.bin`: gzipped onnxruntime-web (MIT), put here by `scripts/voice-assets.mjs` when building. Not in git.
+- `who.bin`: tells voices apart ("Who is speaking"): [WeSpeaker](https://github.com/wenet-e2e/wespeaker) voxceleb ResNet34-LM,
+  CC BY 4.0, changed by Lumina: packed smaller by `scripts/pack-float.mjs`.
+
+Files for "Foreign text in the picture" (`public/eyes/`, used by `src/eyes/`).
+
+- `find.bin`, `read.bin`, `letters.txt`: [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv5 mobile, text finding and
+  reading, Apache 2.0, changed by Lumina: packed smaller by `scripts/pack-float.mjs`. They read Japanese, Chinese and Latin letters.

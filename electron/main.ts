@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, net, Menu, powerMonitor, safeStorage, session, shell, Tray, utilityProcess, WebContentsView, type UtilityProcess } from 'electron';
+import { decodeText } from '../src/lib/textFile';
 import { PLAYER_FROM, PLAYER_TAKE, PLAYER_URL, playerStart, playerUrl } from '../src/lib/playerScript';
 import { browsingHost, setupSiteBrowser } from './siteBrowser';
 import { downloadUpdate } from './updateDownload';
@@ -2554,7 +2555,12 @@ async function runDownload(task: DownloadTask, req: DownloadRequest) {
       for (const [i, sub] of (used.subtitles ?? stream.subtitles ?? []).entries()) {
         try {
           // Some subtitle hosts refuse the video server's headers (its Referer): then once without them.
-          const get = (h: Record<string, string>) => readText(sub.url, h, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]));
+          const get = async (h: Record<string, string>) => {
+            if (sub.url.startsWith('file:')) return decodeText(await fsp.readFile(fileURLToPath(sub.url)));
+            const r = await cfFetch(sub.url, h, { signal: AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)]) });
+            if (!r.ok) throw new Error(`HTTP ${r.status} for ${sub.url}`);
+            return decodeText(await r.arrayBuffer(), r.headers.get('content-type'));
+          };
           let text = await get(used.headers ?? {}).catch((e) => (ac.signal.aborted || !Object.keys(used.headers ?? {}).length ? Promise.reject(e) : get({})));
           if (isPlaylist(text)) text = await readSubPlaylist(text, sub.url, (u) => readText(u, used.headers ?? {}, AbortSignal.any([ac.signal, AbortSignal.timeout(STALL_MS)])));
           text = subToVtt(text);

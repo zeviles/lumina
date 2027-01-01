@@ -387,7 +387,12 @@ final class Downloader {
     private String fetchText(String url, Map<String, String> headers) throws Exception {
         HttpURLConnection c = MediaServer.open(url, headers, null);
         if (c.getResponseCode() >= 400) throw new IOException("HTTP " + c.getResponseCode() + " for " + url);
-        return MediaServer.readAll(c.getInputStream());
+        try (java.io.InputStream in = c.getInputStream()) {
+            java.io.ByteArrayOutputStream all = new java.io.ByteArrayOutputStream();
+            byte[] part = new byte[16384];
+            for (int n; (n = in.read(part)) > 0; ) all.write(part, 0, n);
+            return TextFile.decode(all.toByteArray());
+        }
     }
 
     /** A playlist and the address it really came from: after a redirect its parts are relative to that one. */

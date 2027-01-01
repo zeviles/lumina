@@ -1,7 +1,8 @@
 // Who says a line. Many subtitle files know it: ASS files name the actor of each line, WebVTT has <v Name>, captions
 // for the hard of hearing write "EREN:" or "[Eren]" in front. A track without names borrows them from another track of
-// the same video that has them, by the moment a line is spoken. Nothing is guessed: no name in any file, no name shown.
-import { fetchCast } from './people';
+// the same video that has them, by the moment a line is spoken. When no file says it, src/voice/voices.ts recognises
+// the voices.
+import { fetchCast, type Person } from './people';
 import type { SubCue } from './subCues';
 
 export interface Speaker {
@@ -11,8 +12,11 @@ export interface Speaker {
   full?: string;
   color: string;
   face?: string;
+  /** Recognised by the voice (src/voice/voices.ts): which voice, and whether there is some doubt. */
+  teller?: number;
+  maybe?: boolean;
 }
-const COLORS = ['#ffd166', '#7ad7ff', '#ff9ec4', '#9cf0a8', '#c9b1ff', '#ffb38a', '#7ff0dc', '#f4a3ff', '#e6f07a', '#ff9b9b', '#a5c4ff', '#ffe0b0'];
+export const COLORS = ['#ffd166', '#7ad7ff', '#ff9ec4', '#9cf0a8', '#c9b1ff', '#ffb38a', '#7ff0dc', '#f4a3ff', '#e6f07a', '#ff9b9b', '#a5c4ff', '#ffe0b0'];
 const key = (t: string) => t.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
 /** What stands in a file's actor column without being anybody. */
@@ -70,13 +74,25 @@ export function lendNames<T extends { cues?: SubCue[] }>(tracks: T[]): T[] {
   });
 }
 
+/** Everybody in the show, as AniList lists them. */
+export async function wholeCast(mediaId: number): Promise<Person[]> {
+  const pages = [await fetchCast(mediaId)];
+  if (pages[0].characters.pageInfo.hasNextPage) pages.push(await fetchCast(mediaId, 2).catch(() => pages[0]));
+  return [...new Map(pages.flatMap((p) => p.characters.edges).map((e) => [e.node.id, e.node])).values()];
+}
+export const faceOf = (p: Person) => (p.image?.large && !/default\.(?:jpg|png)/.test(p.image.large) ? p.image.large : undefined);
+/** What others call somebody: every part of the name, and nicknames of one word. */
+export function callsOf(p: Person): string[] {
+  const parts = p.name.full.split(/[\s.]+/);
+  const more = (p.name.alternative ?? []).filter((a): a is string => !!a && !/\s/.test(a.trim()) && /^\p{Lu}[\p{L}'’-]+$/u.test(a.trim()));
+  return [...new Set([...parts, ...more].map((w) => w.replace(/[^\p{L}\p{N}'’-]/gu, '')))].filter((w) => w.length > 2 || (w.length === 2 && parts.length === 1)).filter((w) => !/^(?:the|von|van|del?|of|and|san|kun|chan|sama|sensei|senpai|narrator|mother|father|girl|boy|man|woman|captain|king|queen|doctor|teacher)$/i.test(w));
+}
+
 /** Everyone a file names, with a colour each (who speaks most first) and the character AniList has for them. */
 export async function meetSpeakers(cues: SubCue[], mediaId: number): Promise<Map<string, Speaker>> {
   const out = plainSpeakers(cues);
   if (mediaId <= 0 || !out.size) return out;
-  const pages = [await fetchCast(mediaId)];
-  if (pages[0].characters.pageInfo.hasNextPage) pages.push(await fetchCast(mediaId, 2).catch(() => pages[0]));
-  const cast = [...new Map(pages.flatMap((p) => p.characters.edges).map((e) => [e.node.id, e.node])).values()];
+  const cast = await wholeCast(mediaId);
   for (const [k, s] of out) {
     const who = key(s.name);
     const words = (n: string) => key(n).split(' ');
@@ -84,8 +100,7 @@ export async function meetSpeakers(cues: SubCue[], mediaId: number): Promise<Map
     // A first or last name alone, when only one of them has it.
     const part = whole.length ? whole : cast.filter((c) => who.split(' ').every((w) => w.length > 1 && words(c.name.full).includes(w)));
     if (part.length !== 1) continue;
-    const face = part[0].image?.large;
-    out.set(k, { ...s, full: part[0].name.full, face: face && !/default\.(?:jpg|png)/.test(face) ? face : undefined });
+    out.set(k, { ...s, full: part[0].name.full, face: faceOf(part[0]) });
   }
   return out;
 }

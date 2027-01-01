@@ -24,6 +24,7 @@ import { detectLang } from './subtitles';
 import { fitsLang } from './lang';
 import { join, mixOf, unmix } from './mix';
 import { idbGet, idbSet } from './idb';
+import { decodeText } from './textFile';
 import { readSubs, type SubFile } from './subCues';
 import { isDubTitle as isDub, labelStreams, matchesAudio, qualityNum } from './audio';
 
@@ -1292,12 +1293,12 @@ export async function loadSubtitleTrack(url: string, headers?: Record<string, st
     for (let i = 0; i < 3; i++) {
       if (i) await new Promise((r) => setTimeout(r, 1500 * i));
       const res = await fetch(await playableUrl(u, headers));
-      if (res.ok) return res.text();
+      if (res.ok) return decodeText(await res.arrayBuffer(), res.headers.get('content-type'));
       status = res.status;
       // Some subtitle hosts refuse the video server's headers (its Referer): once without them.
       if (/^https?:/.test(u) && Object.keys(headers ?? {}).length) {
         const bare = await fetch(await playableUrl(u));
-        if (bare.ok) return bare.text();
+        if (bare.ok) return decodeText(await bare.arrayBuffer(), bare.headers.get('content-type'));
       }
       if (status !== 429 && status < 500) break;
     }

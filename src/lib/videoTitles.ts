@@ -17,7 +17,7 @@ import { titleIndex } from './titleIndex';
 import { byThemes, themesIn } from './videoPlot';
 import { byCharacters, bySurname, castOf, familiar, namedIn, ranked, readyCast, songIn, type Cast } from './videoCast';
 import { mainTitle, namesOf, showName } from './titleMatch';
-import { scenesAgree, standsOut, worthMention, type Comment, type Faces, type Scene } from './videoClues';
+import { asksName, scenesAgree, standsOut, worthMention, type Comment, type Faces, type Scene } from './videoClues';
 
 export interface VideoText {
   /** What the maker wrote: the title or caption, and anything shared along with the link. */
@@ -945,7 +945,7 @@ export async function findTitles(page: VideoText, c: Clues = NO_CLUES, last = tr
   const told = [page.caption, c.spoken, page.extra.split('\n').filter((l) => !ELSEWHERE.test(l) && !OF_CHANNEL.test(l)).join(' ').slice(0, 600)].join('\n');
   const themes = got.list ? [] : themesIn(told);
   const plot = (await byThemes(themes, kind).catch(() => [])).filter((p) => !had.has(p.media.id)).map((p): FoundTitle => ({ media: p.media, sure: false, guess: true, why: [`Fits what is said about it: ${p.fits.join(', ').toLowerCase()}`] }));
-  return { ...got, found: [...got.found, ...near, ...(plot.length ? plot : ofItsKind(page, kind, had))] };
+  return { ...got, found: [...got.found, ...near, ...(plot.length ? plot : got.found.length || near.length ? [] : ofItsKind(page, kind, had))] };
 }
 
 /** A name that is both an anime and a manga is asked about, unless something says which. */
@@ -953,7 +953,7 @@ async function namedTitles(page: VideoText, c: Clues, last: boolean): Promise<Fo
   // "0:11 #10 Murim Loan Shark King": a place in a list, not a hashtag.
   // "0:21 Number 10 … 4:23 Number 6": places of a countdown, not the anime No. 6.
   const PLACE = /^[\s\d:().–-]*(?:number|no\.?|#)\s*\d+\s*$/i;
-  const rows = page.extra.split('\n').filter((l) => !OF_CHANNEL.test(l));
+  const rows = withoutChannel(page.extra.split('\n'));
   const about = (rows.filter((l) => PLACE.test(l)).length >= 3 ? rows.filter((l) => !PLACE.test(l)) : rows).join('\n');
   const v = { ...page, extra: about.replace(/(^|\s)#(\d{1,2})[.):]?[ \t]+(?=\S)/g, '$1$2. ') };
   const manga = SAYS_MANGA.test(v.caption);
@@ -970,7 +970,9 @@ async function namedTitles(page: VideoText, c: Clues, last: boolean): Promise<Fo
     // It talks about manga: an anime without one, that hardly anyone knows, is a name that only happens to be the same.
     if (first === 'manga') b.found = b.found.filter((f) => isManga(f.media) || (f.media.popularity ?? 0) >= WELL_KNOWN);
     if (b.one && !b.found.some((f) => f.media.id === b.one!.id)) b.one = null;
-    const guesses = [...(a.guesses ?? []), ...(b.guesses ?? [])];
+    const both = [...(a.guesses ?? []), ...(b.guesses ?? [])];
+    const real = both.filter((g) => !g.why.every((w) => w.startsWith('A well-known')));
+    const guesses = a.found.length || b.found.length || real.length ? real : both;
     if (b.found.some((f) => f.sure) || !a.found.length) return { ...b, guesses, found: [...b.found, ...a.found.filter((f) => !b.found.some((g) => g.media.id === f.media.id))].slice(0, 14), one: a.found.length ? null : b.one, list: a.list };
     return { ...a, guesses };
   }
@@ -1015,6 +1017,17 @@ const CHAPTER = /\b(?:ch|chap|chapter|ep|epi|episode)\b[\s.#:-]*\d+(?:\.\d+)?\b[
 const TO_VIEWERS = /\b(?:like|comment|subscribe|share|save|follow|drop)\b.*\b(?:videos?|below|for (?:more|weekly|daily)|if you|your|this|channel)\b|^\P{L}*(?:time ?stamps?|chapters?|more recommendations?|tags)\P{L}*$/iu;
 /** "We edit Blue Lock, Dragon Ball, One-Punch Man and more": about the channel, not about this video. */
 const OF_CHANNEL = /\b(?:we|i)\s+(?:edit|post|upload|cover|make|create|animate|draw)\b|\b(?:this|my|our) (?:channel|page)\b|\bwelcome to\b/i;
+/** "What you'll find here: • Canon facts (One Piece, Black Clover …)": the channel again, in the lines that follow. */
+const CHANNEL_LIST = /\bwhat (?:you(?:['’]ll| will| can)?|to) (?:find|see|expect|get)\b|\bon (?:this|my|our) (?:channel|page)\b.*:\s*$|^\W*about (?:the|this|my|our) (?:channel|page)\b/i;
+const withoutChannel = (lines: string[]) => {
+  let inside = false;
+  return lines.filter((l) => {
+    if (CHANNEL_LIST.test(l)) return !(inside = true);
+    if (inside && /^\s*(?:[•▪●◦✔✅★☆➤►▶·*–—-]|\p{Extended_Pictographic})/u.test(l)) return false;
+    if (l.trim()) inside = false;
+    return !OF_CHANNEL.test(l);
+  });
+};
 /** "Name a character who…", "Who is your favourite?": what is named below is what people like. */
 const ASKS = /\?|^\W*(?:name|choose|pick|comment|guess|tell me)\b|\bwho(?:'s| is| can| would)\b|\byour (?:fav\p{L}*|top|first|best)\b/iu;
 /** "Dororo (24 episodes)", "Ergo Proxy (23 ep sodes)", "CHARLOTTE 13 EPISODES | DUB": the name in front of how long it is. */
@@ -1086,6 +1099,8 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
     if (h.compared) likened1.add(h.id);
     note(h, 'caption');
   }
+  // Written out in the caption's own words, not only as a hashtag.
+  const inWords1 = new Set(inText(v.caption.replace(TAG, ' \n '), names).filter((h) => !h.compared && !h.longer && !h.everyday).map((h) => h.id));
   // "the Death Note MANGA ending": everyday words, but what comes before the kind of thing is its name.
   for (const m of v.caption.matchAll(/((?:\p{Lu}[\p{L}\p{N}'’:!-]*\s+){2,6})(?=(?:manga|manhwa|anime|ending|movie|MANGA|MANHWA|ANIME|ENDING|MOVIE|Manga|Manhwa|Anime|Ending|Movie)\b)/gu)) {
     const w = m[1].trim().replace(/(?:\s+(?:manga|manhwa|anime|ending|movie))+$/i, '').split(/\s+/);
@@ -1130,7 +1145,14 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
   const favourites = (x: Comment) => !x.maker && OWN_LIST.test(x.text) && (x.text.trim().split('\n').length >= 3 || new Set(inText(x.text, names).filter((h) => !h.everyday).map((h) => h.id)).size >= 2);
   /** Every known name in the comments, by its letters. */
   const talkedOf = new Map<string, number>();
+  const wanted = c.comments.some((x) => asksName(x.text));
   for (const x of c.comments) {
+    // "#hyouka" and nothing else, below a video where people ask for the name.
+    const onlyTag = wanted && !x.maker && !x.text.replace(TAG, '').match(/[\p{L}\p{N}]/u) ? [...new Set(tagsIn(x.text))].filter((t) => names.has(t) && !ordinary(t)) : [];
+    if (onlyTag.length === 1 && tagsIn(x.text).length <= 2) {
+      of(names.get(onlyTag[0])!.id).answers.add(x.by);
+      continue;
+    }
     // "Anime name: Keijo" on a line of its own, whatever is asked or said on the next one.
     // ("Title: Hero without a class, it's on Disney plus")
     // ("📌 Name:Duchess in ruin")
@@ -1473,8 +1495,10 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
   for (const m of [...byTag, ...named(split), ...named(left)]) {
     const keys = [...new Set(namesOf(m).flatMap((n) => [squash(bare(n)), squash(showName(mainTitle(n)))]).flatMap((k) => (k.startsWith('the') ? [k, k.slice(3)] : [k])))].filter((k) => left.includes(k));
     // One plain word is never enough; several ("#lovestory") only for a show people know, by its whole name.
-    const everyday = keys.length > 0 && keys.every((k) => ordinary(k) || k.length < 5 || (plain.has(k) && ((m.popularity ?? 0) < WELL_KNOWN || !isCalled(m, k))));
+    // ("#warrior" isn't "Gordian Warrior": AniList also answers with what only has the word in it.)
+    const everyday = keys.every((k) => ordinary(k) || k.length < 5 || (plain.has(k) && ((m.popularity ?? 0) < WELL_KNOWN || !isCalled(m, k))));
     of(m.id)[everyday ? 'everyday' : 'caption'] = true;
+    tagged.add(m.id);
   }
   // A piece of a sentence that happens to be a title: only good together with something else.
   for (const p of pieces) for (const m of exactly(p, kind)) if (known(m)) of(m.id)[(p === pieces[0] && /\s/.test(p) && OFFICIAL.test(v.caption) && ![...cases.values()].some((x) => x.caption)) || (p.split(/\s+/).length >= 4 && (m.popularity ?? 0) >= WELL_KNOWN) ? 'caption' : 'everyday'] = true;
@@ -1715,11 +1739,16 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
     // (A hashtag alone has to be of a show people know: "#giantrobot". And "inspired by" isn't "from".)
     const alone3 = [...shows.values()].every((o) => o.x === x || (!o.x.answers.size && !o.x.caption && !o.x.screen && !o.x.spoken && !o.x.maker));
     const solo = !list && !wall && x.listed && !x.compared && !x.everyday && written === 1 && alone3 && (m.popularity ?? 0) >= (nameKeysOf(m).some((k) => tagless.includes(k)) ? 1500 : 20_000) && !/\bfan[- ]?made\b(?!\s+(?:[a-z]+\s+)?(?:edits?|videos?|content|tributes?|amvs?|channel|compilation|shorts?)\b)|\binspired by|\boriginal\s?(?:anime|animation|story|character|mecha|series)|#\s?ai\s?(?:art|anime|animation|generated|video)|\bAI[- ]?(?:generated|art\b|video|animation|anime)/i.test(`${v.caption}\n${v.extra}`);
+    // "Sad boy #クレヨンしんちゃん" under a scene of Hyouka: people add hashtags to be found, so one alone says nothing for certain.
+    const words1 = squash(v.caption.replace(TAG, ' '));
+    const written2 = nameKeysOf(m).some((k) => words1.includes(k) || tagless.includes(k));
+    const named2 = [...cases].some(([id, y]) => inWords1.has(id) && (id === m.id || (y.caption && namesOf(m).some((n) => names.get(squash(bare(n)))?.id === id))));
+    const byTagOnly = !written2 && !named2 && !x.labelled && (tagged.has(m.id) || namesOf(m).some((n) => tagged.has(names.get(squash(bare(n)))?.id ?? 0)) || x.listed);
     const kinds = [caption, both || (x.labelled && !wall) || solo, x.maker || agree, x.spoken, x.screen, scenes, below, cast, song].filter(Boolean).length;
-    const maybe = cast2 > 0 || !!x.fits || [...x.faint].some((t) => t.startsWith('Most of')) || (list && [...x.faint].some((t) => t.startsWith('Part of')) && !x.compared) || (list && x.everyday && tagged.has(m.id) && (m.popularity ?? 0) >= 20_000) || x.listed || x.passing || x.answers.size > 0 || seen || x.talk.size >= 3 || (x.compared && !x.everyday);
+    const maybe = cast2 > 0 || !!x.fits || [...x.faint].some((t) => t.startsWith('Most of')) || (list && [...x.faint].some((t) => t.startsWith('Part of')) && !x.compared) || (list && x.everyday && tagged.has(m.id) && (m.popularity ?? 0) >= 20_000) || x.listed || x.passing || x.answers.size > 0 || seen || x.talk.size >= 3 || (x.compared && !x.everyday) || (byTagOnly && kinds > 0);
     const episodes = [...new Set(x.scenes.map((s) => s.episode).filter(Boolean))];
     const why = [
-      x.caption ? 'Named in the caption' : caption && !x.spoken && !x.screen && 'Its name is mentioned',
+      x.caption ? (byTagOnly ? 'Named in a hashtag' : 'Named in the caption') : caption && !x.spoken && !x.screen && 'Its name is mentioned',
       cast2 > 0 && `${[...new Set(x.who.map((w) => w.name))].slice(0, 3).join(', ')} ${cast2 > 1 ? 'are' : 'is'} from it`,
       !cast2 && known2 && something && `${(more!.cast.length >= 2 ? more!.cast : more!.talked).slice(0, 3).join(', ')} are from it`,
       song && `Its song plays in it: ${more!.song}`,
@@ -1740,9 +1769,27 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
     // "His Heart" in a speech bubble is also what a manga of 2000 was once called.
     const chance = !list && kinds === 1 && x.screen && !x.listed && !x.answers.size && (m.popularity ?? 0) < 1500 && ![m.title.english, m.title.romaji].some((t) => t && lines2.some((l) => l.includes(squash(showName(mainTitle(t))))));
     // "If you like X": the video is about the others.
-    const sure = kinds > 0 && !chance && !(joke && !x.caption && !x.maker && !x.spoken && !x.screen && !scenes && x.answers.size < 2) && !(list && x.compared && (!x.caption || likened1.has(m.id))) && !(game && !x.caption);
-    return { media: m, seen, sure, why, w: w + (more ? more.cast.length + Number(!!more.studio) + more.talked.length * 0.5 : 0), kinds, maybe, x, best, agree };
+    const seenIt = x.scenes.length > 0 || x.answers.size > 0 || (more?.cast.length ?? 0) > 0;
+    const tagAlone = byTagOnly && kinds === 1 && !x.maker && !x.spoken && !x.screen && !seenIt;
+    const sure = kinds > 0 && !tagAlone && !chance && !(joke && !x.caption && !x.maker && !x.spoken && !x.screen && !scenes && x.answers.size < 2) && !(list && x.compared && (!x.caption || likened1.has(m.id))) && !(game && !x.caption);
+    return { media: m, seen, sure, why, w: w + (more ? more.cast.length + Number(!!more.studio) + more.talked.length * 0.5 : 0), kinds, maybe, x, best, agree, tagAlone, scenes };
   });
+  // The pictures themselves say another show, twice: a name that stands on one leg isn't it. Two were looked at and none was
+  // like the hashtag: only a guess.
+  const pictured = judged.filter((j) => j.scenes);
+  const sameStory = (a: Media, b: Media) => {
+    const k = (m: Media) => squash(showName(mainTitle(m.title.romaji ?? m.title.english ?? '')));
+    return k(a).startsWith(k(b)) || k(b).startsWith(k(a));
+  };
+  for (const j of judged) {
+    if (j.x.scenes.length || j.x.maker || j.x.spoken || j.x.screen || j.x.answers.size > 1) continue;
+    const other = !list && j.kinds <= 1 && pictured.some((p) => p !== j && !sameStory(p.media, j.media));
+    if (other || (j.tagAlone && c.scenes.length >= 2)) {
+      j.sure = j.maybe = false;
+      j.x.faint.add(other ? 'The pictures are from something else' : "Only a hashtag says so, and the pictures don't look like it");
+      j.why = [];
+    }
+  }
   // "Kick & Slide" isn't also "Slide": a name that stands nowhere but inside another one that was found.
   const nameKeys = (m: Media) => [...new Set(namesOf(m).flatMap((n) => [squash(bare(n)), squash(showName(mainTitle(n)))]))].filter((k) => k.length >= 4);
   const written1 = squash(`${v.caption}\n${v.extra}`);
@@ -1774,7 +1821,14 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
     const own = [j.media.title.english, j.media.title.romaji].filter((t): t is string => !!t).map(squash);
     return !list && j.x.screen && !j.x.caption && !j.x.labelled && !j.x.answers.size && !j.x.who.length && !j.x.scenes.length && own.length > 0 && own.every((k) => ordinary(k)) && v.caption.toLowerCase().split(/[^\p{L}\p{N}]+/u).some((w) => own.includes(w));
   };
-  for (const j of all) if (headOnly(j) || small(j) || loose(j)) (j.sure = false), (j.maybe = true);
+  // "Ufotable All-Out" on screen is a saying, not "All Out!!": one or two everyday words of a show few people know need more,
+  // all the more where the description writes down the list and leaves it out.
+  const saying = (j: (typeof all)[number]) => {
+    if (j.kinds > 1 || !j.x.screen || j.x.listed || j.x.labelled || j.x.answers.size || j.x.scenes.length || (j.media.popularity ?? 0) >= (written >= 3 ? 100_000 : 20_000)) return false;
+    const own = [j.media.title.english, j.media.title.romaji].filter((t): t is string => !!t).map((t) => mainTitle(t).toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+    return own.some((w) => w.length > 0 && w.length <= 2 && w.every((x) => isWord(x)) && lines2.some((l) => l.includes(w.join(''))));
+  };
+  for (const j of all) if (headOnly(j) || small(j) || loose(j) || saying(j)) (j.sure = false), (j.maybe = true);
   // The songs of a show stand below a video of its openings.
   const tune = (j: (typeof all)[number]) => j.media.format === 'MUSIC' && !j.x.caption && !j.x.maker && all.some((o) => o.sure && o.media.format !== 'MUSIC');
   const sure = all.filter((j) => j.sure && !clip(j) && !tune(j)).filter((j) => !/^(?:OVA|SPECIAL|MUSIC)$/.test(j.media.format ?? '') || !all.some((o) => o !== j && !/^(?:OVA|SPECIAL|MUSIC)$/.test(o.media.format ?? '') && plainName(o.media) === plainName(j.media)));
@@ -1794,6 +1848,9 @@ async function judge(v: VideoText, c: Clues, kind: MediaKind, last: boolean): Pr
   const wordy = (m: Media) => mainTitle(m.title.english ?? m.title.romaji ?? '').trim().split(/\s+/).length >= 2 && !/^your name/i.test(m.title.english ?? '');
   const guesses = judged.filter((j) => !j.sure && !shared(j) && !maybe.includes(j) && !j.x.compared && ((j.x.everyday && (tagged.has(j.media.id) || wordy(j.media)) && (j.media.popularity ?? 0) >= (tagged.has(j.media.id) ? 3000 : 20_000)) || j.x.talk.size || j.x.faint.size)).sort((a, b) => b.w - a.w).filter((j) => !once.has(rootOf(j.media)) && once.add(rootOf(j.media))).slice(0, 6)
     .map((j): FoundTitle => ({ media: j.media, sure: false, guess: true, why: [...new Set([...j.why, ...(j.x.talk.size && !j.why.length ? ['Mentioned in the comments'] : []), ...[...j.x.faint].slice(0, 2), ...(j.x.everyday && !j.why.length ? ['Words from its name are in it'] : [])])].slice(0, 3) }));
+  // "A well-known drama anime" is for when there is nothing else at all to go by.
+  const filler = (g: FoundTitle) => g.why.every((w) => w.startsWith('A well-known'));
+  if (sure.length || maybe.length || guesses.some((g) => !filler(g))) guesses.splice(0, guesses.length, ...guesses.filter((g) => !filler(g)));
   // Something speaks for another show: ask.
   const against = (id: number) => judged.some((j) => j.media.id !== id && (j.agree || j.seen || j.x.maker));
   const top = sure[0];

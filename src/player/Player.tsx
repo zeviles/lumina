@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useMemo } from 'react';
 import { slowLine, videoOn } from '../lib/images';
 import { warnIncognito } from '../lib/incognito';
 import { shelveDone, shelveSpot } from '../lib/shelf';
@@ -25,10 +25,17 @@ import { askDevices } from '../lib/devices';
 import { cx, formatTime } from '../lib/util';
 import { CUT_NAMES, streamCut } from '../lib/uncut';
 import { SubLines, type SubRow } from './SubLines';
+import { Voices, type Line as VoiceLine, type Teller } from '../voice/voices';
+import { callsOf, COLORS, faceOf, wholeCast } from '../lib/speakers';
+import type { Person } from '../lib/people';
+import WhoPicker from './WhoPicker';
+import { decodeText } from '../lib/textFile';
+import { forgetLost } from '../lib/lost';
 import { lendNames, meetSpeakers, namesHold, plainSpeakers, speakerKey, type Speaker } from '../lib/speakers';
 import { SourceImg } from '../components/Cover';
 import { nightSound, type NightSound } from './nightSound';
 import { canSharpen, SHARP_MAX, sharpen } from './sharp';
+import ScreenText from './ScreenText';
 import Signs from './Signs';
 import { checkClock, listenAhead, listenToHls, listenToVideo } from '../lib/subSound';
 import { Ears, namesIn, saidShare } from '../voice/listen';
@@ -915,6 +922,7 @@ export function Player(props: PlayerProps) {
     let hls: Hls | null = null;
     let stopStallWatch = () => {};
     let stopListening = () => {};
+    let closeVoices = () => {};
     let alive = true;
     setLoading(true);
     setPhase('connecting');
@@ -977,7 +985,7 @@ export function Player(props: PlayerProps) {
       const sync = (syncer.current = new SubSync());
       setDeaf('');
       checked.current = false;
-      const ears = (earsRef.current = dubbed
+      const ears = (earsRef.current = dubbed || (getState().settings.subWho ?? 'name') !== 'off'
         ? new Ears({
             now: () => v.currentTime,
             length: () => (v.duration > 0 && v.duration < 1e6 ? v.duration : 0),
@@ -991,6 +999,17 @@ export function Player(props: PlayerProps) {
             },
           })
         : null);
+      const voicesNow = (voicesRef.current = ears
+        ? new Voices({
+            ears,
+            lines: () => linesNow.current(),
+            now: () => v.currentTime,
+            on: () => alive && telling.current(),
+            song: (t) => skipsRef.current.find((s) => s.type !== 'recap' && t >= s.start && t < s.end)?.end ?? 0,
+            changed: () => alive && setHeard((n) => n + 1),
+          })
+        : null);
+      closeVoices = () => voicesNow?.close();
       const listen = () => (getState().settings.subAutoSync ? syncWanted.current : false);
       // Subtitles arrive while the video is already starting (a slow subtitle host no longer delays playback).
       subsReady.then(
@@ -1156,7 +1175,7 @@ export function Player(props: PlayerProps) {
         hls.attachMedia(v);
       } else {
         v.src = src;
-        const offs = [listenToVideo(v, sync, listen), ears ? listenAhead(v, ears, () => hearing.current()) : () => {}];
+        const offs = [listenToVideo(v, sync, listen), ears ? listenAhead(v, ears, () => hearing.current() || telling.current()) : () => {}];
         stopListening = () => offs.forEach((off) => off());
       }
       v.play().catch(() => {});
@@ -1170,6 +1189,8 @@ export function Player(props: PlayerProps) {
       alive = false;
       savePosition();
       stopListening();
+      closeVoices();
+      voicesRef.current = null;
       earsRef.current?.close();
       earsRef.current = null;
       stopStallWatch();
@@ -1230,13 +1251,17 @@ export function Player(props: PlayerProps) {
 
   // ───── Spoken words (src/voice) ─────
   const earsRef = useRef<Ears | null>(null);
+  const voicesRef = useRef<Voices | null>(null);
+  const telling = useRef<() => boolean>(() => false);
+  const linesNow = useRef<() => VoiceLine[]>(() => []);
+  const streamedRef = useRef<SubCue[]>([]);
   const skipsRef = useRef<SkipRange[]>([]);
   skipsRef.current = skips;
   /** The source's own subtitles were compared with what is said. */
   const checked = useRef(false);
   const hearing = useRef<() => boolean>(() => false);
   // Also for a while with the source's captions on: do they really say what the voices say?
-  hearing.current = () => voices && (voiceOn || (activeSub >= 0 && !subChosen.current && !checked.current));
+  hearing.current = () => dubbed && voices && (voiceOn || (activeSub >= 0 && !subChosen.current && !checked.current));
   const compare = useRef(() => {});
   compare.current = () => {
     const ears = earsRef.current;
@@ -1285,14 +1310,72 @@ export function Player(props: PlayerProps) {
       alive = false;
     };
   }, [subs, fileSub, mediaId]);
-  const spoken = (text: string, cues?: SubCue[]): SubRow[] => (!text ? [] : speakers.size && cues?.length && cues.map((c) => c.text).join('\n') === text ? cues.map((c) => ({ text: c.text, by: c.who ? speakers.get(speakerKey(c.who)) : undefined })) : [{ text }]);
+  const spoken = (text: string, cues?: SubCue[]): SubRow[] => (!text ? [] : cues?.length && cues.map((c) => c.text).join('\n') === text ? cues.map((c) => ({ text: c.text, by: (c.who ? speakers.get(speakerKey(c.who)) : undefined) ?? byVoice(c) })) : [{ text }]);
   /** Paused: everyone who spoke in the last minute and a half, the latest first. */
-  const scene = (() => {
+  const fileScene = (() => {
     const cues = subs[fileSub]?.cues;
     if (playing || !speakers.size || subWho === 'off' || !cues) return [];
     const t = ((videoRef.current?.currentTime ?? 0) - cueAt.lag) / cueAt.scale;
     return [...new Set(cues.filter((c) => c.who && c.start <= t && c.end > t - 90).reverse().map((c) => speakerKey(c.who!)))].slice(0, 6).flatMap((k) => speakers.get(k) ?? []);
   })();
+  // ───── Whose voice is it? (src/voice/voices.ts) Only when no file says who speaks. ─────
+  const [, setHeard] = useState(0);
+  const [cast, setCast] = useState<Person[]>([]);
+  const [whoAsked, setWhoAsked] = useState<Speaker | null>(null);
+  const tellFile = !voiceOn && activeSub >= 0 && activeSub < subs.length ? subs[activeSub]?.cues : undefined;
+  const wantWho = subWho !== 'off' && activeSub >= 0 && !(tellFile && speakers.size) && !finished;
+  telling.current = () => wantWho && (voiceOn || !!tellFile || streamedRef.current.length > 0) && !(activeSub >= subs.length && !voiceOn && speakers.size > 0);
+  const moved = useMemo(() => tellFile?.filter((c) => !c.sign).map((c) => ({ start: c.start * cueAt.scale + cueAt.lag, end: c.end * cueAt.scale + cueAt.lag, text: c.text, who: c.who })), [tellFile, cueAt.scale, cueAt.lag]);
+  linesNow.current = () => (voiceOn ? (earsRef.current?.lines.filter((l) => earsRef.current!.covers(l.end + 0.6)) ?? []) : (moved ?? streamedRef.current.filter((c) => !c.sign).map((c) => ({ start: c.start * cueAt.scale + cueAt.lag, end: c.end * cueAt.scale + cueAt.lag, text: c.text, who: c.who }))));
+  useEffect(() => {
+    if (!wantWho || mediaId <= 0) return;
+    let alive = true;
+    void wholeCast(mediaId).then((c) => alive && setCast(c)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [wantWho, mediaId]);
+  /** How this show's lines call somebody: "Luffy", not "Monkey". */
+  const shortNames = useMemo(() => {
+    const text = (moved ?? []).map((l) => l.text).join('\n');
+    return new Map(cast.map((p) => {
+      const calls = callsOf(p);
+      const n = (w: string) => text.split(new RegExp(`(?<!\\p{L})${w.replace(/[^\p{L}\p{N}'’-]/gu, '')}(?!\\p{L})`, 'u')).length;
+      return [p.name.full, calls.length ? calls.reduce((a, b) => (n(b) > n(a) ? b : a)) : p.name.full] as const;
+    }));
+  }, [cast, moved]);
+  useEffect(() => {
+    voicesRef.current?.setRoles(cast.map((p) => ({ name: p.name.full, calls: callsOf(p), sex: p.gender })));
+  }, [cast, sourceKey, duration]);
+  useEffect(() => {
+    if (duration > 0) void voicesRef.current?.remember(`${mediaId > 0 ? mediaId : watchKey}|${dubbed ? 'dub' : 'sub'}`, String(epNumber), !getState().settings.incognito);
+  }, [duration, sourceKey, mediaId, dubbed, epNumber]);
+  useEffect(() => forgetLost(), []);
+  const tellerOf = (t?: Teller): Speaker | undefined => {
+    if (!t) return undefined;
+    const p = t.role && cast.find((c) => c.name.full === t.role!.name);
+    const color = COLORS[t.id % COLORS.length];
+    return p ? { name: shortNames.get(p.name.full) ?? p.name.full, full: p.name.full, face: faceOf(p), color, teller: t.id, maybe: t.maybe } : { name: `Voice ${t.id + 1}`, color, teller: t.id };
+  };
+  const byVoice = (c: SubCue) => (wantWho ? tellerOf(voicesRef.current?.at(voiceOn ? c : { ...c, start: c.start * cueAt.scale + cueAt.lag })) : undefined);
+  const scene: Speaker[] = (() => {
+    if (fileScene.length || playing || !wantWho || !voicesRef.current) return fileScene;
+    const t = videoRef.current?.currentTime ?? 0;
+    const met = new Map<number, Speaker>();
+    for (const l of linesNow.current().filter((l) => l.start <= t && l.end > t - 90).reverse()) {
+      const by = tellerOf(voicesRef.current.at(l));
+      if (by && !met.has(by.teller!)) met.set(by.teller!, by);
+    }
+    return [...met.values()].slice(0, 6);
+  })();
+  // Text in the picture that the file leaves out (ScreenText.tsx). A file with signs of its own knows better.
+  const readSigns = useAppState((s) => s.settings.readSigns) ?? (window.lumina.platform === 'android' ? 'paused' : 'always');
+  const fileSigns = (subs[fileSub]?.cues?.filter((c) => c.sign).length ?? 0) >= 4 || (!!subs[fileSub]?.ass && signs === 'place');
+  const [origin, setOrigin] = useState('');
+  useEffect(() => {
+    if (mediaId > 0) void savedMedia(mediaId, title).then((m) => setOrigin(m?.countryOfOrigin ?? '')).catch(() => {});
+  }, [mediaId, title]);
+  const subLang = voiceOn ? 'en' : allSubs[activeSub]?.lang;
   const inPlace = activeSub >= 0 && signs === 'place' ? subs[fileSub]?.ass : undefined;
   useEffect(() => {
     const v = videoRef.current;
@@ -1304,7 +1387,7 @@ export function Player(props: PlayerProps) {
     let lastAt = -1;
     let frame = 0;
     // Lines inside the stream arrive bit by bit.
-    let streamed: SubCue[] = [];
+    let streamed: SubCue[] = (streamedRef.current = []);
     let had = -1;
     let named = 0;
     const file = subs[fileSub]?.cues;
@@ -1320,6 +1403,7 @@ export function Player(props: PlayerProps) {
           if (t.mode === 'disabled' || (t.kind !== 'subtitles' && t.kind !== 'captions') || !t.cues || t.cues.length === had) continue;
           had = t.cues.length;
           streamed = lendNames([{ cues: fromStream(Array.from(t.cues, (c) => ({ start: c.startTime, end: c.endTime, text: (c as VTTCue).text }))) }])[0].cues ?? [];
+          streamedRef.current = streamed;
           const all = namesHold(streamed) ? plainSpeakers(streamed) : new Map<string, Speaker>();
           if (all.size !== named) setSpeakers(all), (named = all.size);
         }
@@ -1329,9 +1413,10 @@ export function Player(props: PlayerProps) {
       const heardAt = v.currentTime - voiceLag;
       // The first seconds after a start or a jump aren't written down yet: the source's line till then.
       if (voiceOn && earsRef.current?.covers(heardAt)) {
-        now.text = earsRef.current.at(heardAt);
+        const line = earsRef.current.at(heardAt);
+        now.text = line?.text ?? '';
         now.top = '';
-        now.who = undefined;
+        now.who = line ? [line] : undefined;
       }
       if (inPlace || signs === 'off') now.signs = '';
       if (now.who?.map((c) => c.who).join() !== last.who?.map((c) => c.who).join() || now.text !== last.text || now.top !== last.top || now.signs !== last.signs) setShown((last = now));
@@ -1342,7 +1427,7 @@ export function Player(props: PlayerProps) {
 
   const loadSubFile = async (f: File) => {
     try {
-      const vtt = await f.text();
+      const vtt = decodeText(await f.arrayBuffer());
       const read = await readSubs(vtt);
       if (!read.cues.length && !read.ass) throw new Error('no subtitle lines in it');
       const label = f.name.replace(/\.[^.]+$/, '');
@@ -2625,20 +2710,38 @@ export function Player(props: PlayerProps) {
         </div>
       )}
 
+      {readSigns !== 'off' && activeSub >= 0 && !fileSigns && !error && !finished && duration > 0 && (
+        <ScreenText key={`${sourceKey}|${epNumber}`} video={videoRef} fit={fit} mode={readSigns} from={origin === 'CN' ? 'zh-CN' : 'ja'} skip={(t) => skipsRef.current.some((s) => s.type !== 'recap' && t >= s.start && t < s.end)} remember={`${watchKey}|${Math.round(duration)}`} keep={!incognito} />
+      )}
       {inPlace && <Signs key={fileSub} ass={inPlace} video={videoRef} fit={fit} clock={cueAt} />}
-      {activeSub >= 0 && shown.signs && <div className={cx('signs-small', showControls && 'lift')}>{shown.signs}</div>}
-      {activeSub >= 0 && <SubLines rows={spoken(shown.top, shown.topWho)} top lift={showControls || !playing} />}
-      {activeSub >= 0 && <SubLines rows={spoken(shown.text, shown.who)} lift={showControls || !playing} />}
+      {activeSub >= 0 && (
+        <div className={cx('subs-high', (showControls || !playing) && 'lift')}>
+          <SubLines rows={spoken(shown.top, shown.topWho)} lang={subLang} top />
+          {shown.signs && <div className="signs-small">{shown.signs}</div>}
+        </div>
+      )}
+      {activeSub >= 0 && <SubLines rows={spoken(shown.text, shown.who)} lang={subLang} lift={showControls || !playing} />}
       {scene.length > 0 && showControls && !finished && !still && menu === 'none' && !loading && (
         <div className="scene-cast" aria-label="In this scene">
           <span>In this scene</span>
-          {scene.map((x) => (
-            <div key={x.name}>
-              {x.face ? <SourceImg src={x.face} wide={48} none={null} /> : <i style={{ background: x.color }}>{x.name.slice(0, 1)}</i>}
-              <b style={{ color: x.color }}>{x.full ?? x.name}</b>
-            </div>
-          ))}
+          {scene.map((x) => {
+            const inside = (
+              <>
+                {x.face ? <SourceImg src={x.face} wide={48} none={null} /> : <i style={{ background: x.color }}>{x.teller !== undefined && !x.full ? '?' : x.name.slice(0, 1)}</i>}
+                <b style={{ color: x.color }}>{x.full ?? x.name}{x.maybe && '?'}</b>
+              </>
+            );
+            return x.teller === undefined ? <div key={x.name}>{inside}</div> : (
+              <button key={x.teller} title="Who is this?" onClick={(e) => (e.stopPropagation(), setWhoAsked(x))}>
+                {inside}
+                <small>{x.full ? 'Change' : 'Who is this?'}</small>
+              </button>
+            );
+          })}
         </div>
+      )}
+      {whoAsked && !playing && (
+        <WhoPicker voice={whoAsked} cast={cast} close={() => setWhoAsked(null)} pick={(name) => (voicesRef.current?.pick(whoAsked.teller!, name), setWhoAsked(null), toast(`${name} it is, in every episode from now on.`, 'success'))} />
       )}
       {gesture && (
         <div className="gesture-hud glass strong">
@@ -2851,14 +2954,12 @@ export function Player(props: PlayerProps) {
                     Auto-sync: {!autoSubs ? 'Off' : shift ? 'lined up' : 'listening…'}
                   </button>
                 )}
-                {activeSub >= 0 &&
-                  (speakers.size ? (
+                {activeSub >= 0 && (
                     <button className={cx(subWho !== 'off' && 'on')} onClick={() => updateSettings({ subWho: subWho === 'name' ? 'color' : subWho === 'color' ? 'off' : 'name' })}>
                       Who is speaking: {subWho === 'name' ? 'Name' : subWho === 'color' ? 'Colour' : 'Off'}
                     </button>
-                  ) : (
-                    <div className="sub-note">These subtitles don’t say who is speaking.</div>
-                  ))}
+                )}
+                {wantWho && <div className="sub-note">Recognised by the voices, on this device. Pause to say who somebody is.</div>}
                 <div className="menu-row">
                   <span>Size</span>
                   <button onClick={() => updateSettings({ subScale: Math.max(0.6, Math.round((subScale - 0.1) * 10) / 10) })}>−</button>

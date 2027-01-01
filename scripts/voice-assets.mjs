@@ -2,6 +2,7 @@
 // to it. The app unpacks them itself. Named .bin because Android's packager treats .gz files specially.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
+import { packFloats } from './pack-float.mjs';
 import { packModel } from './pack-model.mjs';
 
 const from = new URL('../node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm', import.meta.url);
@@ -12,3 +13,4 @@ if (!old || old.mtimeMs < fs.statSync(from).ctimeMs) {
   fs.writeFileSync(to, zlib.gzipSync(fs.readFileSync(from), { level: 9 }));
 }
 await packModel();
+await packFloats();

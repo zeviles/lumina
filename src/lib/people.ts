@@ -3,8 +3,9 @@ import { CARD_FIELDS, gql, type Media } from './anilist';
 
 export interface Person {
   id: number;
-  name: { full: string; native?: string | null };
+  name: { full: string; native?: string | null; alternative?: (string | null)[] | null };
   image?: { large?: string | null } | null;
+  gender?: string | null;
 }
 export interface Voice extends Person {
   languageV2?: string | null;
@@ -27,7 +28,7 @@ const VOICES = 'voiceActors(sort: [RELEVANCE, ID]) { id languageV2 name { full n
 
 export async function fetchCast(id: number, page = 1): Promise<CastPage> {
   const q = `query ($id: Int, $page: Int) { Media(id: $id) {
-    characters(page: $page, perPage: 24, sort: [ROLE, RELEVANCE, ID]) { pageInfo { hasNextPage } edges { role node { ${PERSON} } ${VOICES} } }
+    characters(page: $page, perPage: 24, sort: [ROLE, RELEVANCE, ID]) { pageInfo { hasNextPage } edges { role node { id name { full native alternative } image { large } gender } ${VOICES} } }
     staff(page: $page, perPage: 24, sort: [RELEVANCE, ID]) { pageInfo { hasNextPage } edges { role node { ${PERSON} } } }
   } }`;
   return (await gql<{ Media: CastPage }>(q, { id, page })).Media;

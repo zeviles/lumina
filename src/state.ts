@@ -133,6 +133,8 @@ export interface Settings {
   dubSubsV2?: boolean;
   /** Translated signs and menus: where they are in the picture, small at the top, or not at all. */
   signs?: 'place' | 'small' | 'off';
+  /** Read and translate foreign text in the picture when no file does. Unset: always on a PC, when paused on a phone. */
+  readSigns?: 'always' | 'paused' | 'off';
   /** How subtitle lines come in (ease-out) and leave (ease-in). */
   subAnim?: import('./lib/subStyle').SubAnim;
   subFont?: import('./lib/subStyle').SubFont;

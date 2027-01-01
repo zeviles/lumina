@@ -416,7 +416,7 @@ async function study(v: ShareView, link: string, html: string, page: VideoText):
   if (!settled) await weigh();
   const scenesNow = async (need: number) => {
     const s = await small;
-    return compareScenes(v, film.length ? film : [...s.all, ...(await board)], need, [page.caption, ...clues.screen.slice(0, 40)].join('\n'), from + slow(27_000), () => settled || got.kinds > 0);
+    return compareScenes(v, film.length ? film : [...s.all, ...(await board)], need, [page.caption, ...clues.screen.slice(0, 40)].join('\n'), from + slow(27_000), () => settled || (need > 2 && got.kinds > 0));
   };
   // Nothing at all to go by so far: the scenes are compared while the logos are read.
   const early1 = !settled && film.length >= 8 && !got.found.length ? scenesNow(5).catch(() => null) : null;

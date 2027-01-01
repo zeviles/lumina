@@ -1094,7 +1094,7 @@ function SubtitleSettings() {
       <div className="sub-preview" aria-hidden>
         <SubLines rows={SAMPLE_LINES[i] ? [{ text: SAMPLE_LINES[i], by: SAMPLE_WHO[i % 2] }] : []} preview />
       </div>
-      <SettingRow title="Who is speaking" desc="Shown when the subtitles name the speaker. Many don’t, and Lumina never guesses.">
+      <SettingRow title="Who is speaking" desc="From the subtitle file, or by recognising the voices on this device. A question mark means Lumina isn’t sure; pause the video to say who it is.">
         <Segmented<'name' | 'color' | 'off'>
           size="sm"
           value={s.subWho ?? 'name'}
@@ -1121,6 +1121,18 @@ function SubtitleSettings() {
           options={[
             { value: 'place', label: 'In place' },
             { value: 'small', label: 'Small' },
+            { value: 'off', label: 'Off' },
+          ]}
+        />
+      </SettingRow>
+      <SettingRow title="Foreign text in the picture" desc="Japanese and Chinese signs, letters and messages that the subtitles leave out, translated where they stand. Read on this device; the words go to the free translator MyMemory, which keeps them.">
+        <Segmented<string>
+          size="sm"
+          value={s.readSigns ?? (window.lumina.platform === 'android' ? 'paused' : 'always')}
+          onChange={(v) => updateSettings({ readSigns: v as 'always' | 'paused' | 'off' })}
+          options={[
+            { value: 'always', label: 'Always' },
+            { value: 'paused', label: 'When paused' },
             { value: 'off', label: 'Off' },
           ]}
         />

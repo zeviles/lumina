@@ -193,7 +193,7 @@ function untangle(list: SubCue[], known: boolean): SubCue[] {
     out.push(n);
   }
   const cues = out.filter((c) => c.end - c.start >= 0.12);
-  if (known) return cues;
+  if (known) return settle(cues);
   const longest = cues.reduce((m, c) => Math.max(m, Math.min(60, c.end - c.start)), 0);
   cues.forEach((c, i) => {
     let over = 0;
@@ -212,6 +212,32 @@ function untangle(list: SubCue[], known: boolean): SubCue[] {
     const written = looksLikeSign(c.text);
     if ((over && written) || rows > 4 || (twins >= 3 && over >= 3) || (over && spoken && c.end - c.start > 9)) c.sign = true;
   });
+  return settle(cues);
+}
+
+/**
+ * Lines that follow each other, made to follow cleanly: many files let one line run a moment into the next, or leave a
+ * gap of a few frames, and then two lines flash up together or the text blinks. People who really talk at once keep
+ * their time. Captions that roll ("a", then "a b") show the newer one alone.
+ */
+function settle(cues: SubCue[]): SubCue[] {
+  for (const top of [false, true]) {
+    const lane = cues.filter((c) => !c.sign && !!c.top === top);
+    lane.forEach((a, i) => {
+      const said = flat(a.text).toLowerCase();
+      for (let k = i + 1; k < lane.length; k++) {
+        const b = lane[k];
+        const over = a.end - b.start;
+        if (over < -0.16) break;
+        if (b.start - a.start < 0.3 || b.end <= a.end) continue;
+        const rolls = said.length > 3 && flat(b.text).toLowerCase().startsWith(said);
+        if (rolls || over <= Math.min(0.4, (b.end - b.start) * 0.35)) {
+          a.end = b.start;
+          break;
+        }
+      }
+    });
+  }
   return cues;
 }
 
@@ -255,14 +281,22 @@ export function subsAt(cues: SubCue[], t: number): { text: string; top: string; 
     if (c.start > t) break;
     if (c.end > t) (c.sign ? signs : c.top ? top : bottom).push(c);
   }
-  const rows = (l: SubCue[], max: number) => l.slice(-max).map((c) => c.text).join('\n');
+  /** More than five rows of text would cover the picture: the newest lines count. */
+  const fit = (l: SubCue[], max: number) => {
+    let n = Math.min(max, l.length);
+    while (n > 1 && l.slice(-n).reduce((s, c) => s + c.text.split('\n').length, 0) > 5) n--;
+    return n ? l.slice(-n) : [];
+  };
+  const low = fit(bottom, 3);
+  const high = fit(top, 2);
+  const rows = (l: SubCue[]) => l.map((c) => c.text).join('\n');
   const short = signs.map((c) => flat(c.text)).filter((x) => x.length > 1 && x.length < 90);
   return {
     // More than three people at once can't be read either: the newest lines count.
-    text: rows(bottom, 3),
-    top: rows(top, 2),
-    who: bottom.slice(-3),
-    topWho: top.slice(-2),
+    text: rows(low),
+    top: rows(high),
+    who: low,
+    topWho: high,
     signs: short.length > SIGN_ROWS ? `${short.slice(0, SIGN_ROWS).join('\n')} …` : short.join('\n'),
   };
 }

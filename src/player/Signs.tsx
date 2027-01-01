@@ -2,7 +2,8 @@
 // It gets a stand-in for the video: a box exactly as big as the picture, with the video's clock corrected by the
 // subtitle delay. So it fits however the picture is cropped or stretched.
 import ASS from 'assjs';
-import { type RefObject, useEffect, useMemo, useRef, useState } from 'react';
+import { type RefObject, useEffect, useMemo, useRef } from 'react';
+import { usePicture } from './picture';
 
 export interface Clock {
   scale: number;
@@ -32,31 +33,8 @@ export default function Signs({ ass, video, fit, clock }: Props) {
   const stage = useRef<HTMLDivElement>(null);
   const at = useRef(clock);
   at.current = clock;
-  const [box, setBox] = useState<{ w: number; h: number; sx: number; sy: number } | null>(null);
+  const box = usePicture(video, fit);
 
-  // The picture inside the player: black bars don't count.
-  useEffect(() => {
-    const v = video.current;
-    if (!v) return;
-    const measure = () => {
-      const [cw, ch, vw, vh] = [v.clientWidth, v.clientHeight, v.videoWidth, v.videoHeight];
-      if (!cw || !ch || !vw || !vh) return;
-      const s = Math.min(cw / vw, ch / vh);
-      const [w, h] = [vw * s, vh * s];
-      const grow = Math.max(cw / w, ch / h);
-      setBox({ w, h, sx: fit === 'fill' ? cw / w : fit === 'cover' ? grow : 1, sy: fit === 'fill' ? ch / h : fit === 'cover' ? grow : 1 });
-    };
-    measure();
-    const o = new ResizeObserver(measure);
-    o.observe(v);
-    v.addEventListener('loadedmetadata', measure);
-    v.addEventListener('resize', measure);
-    return () => {
-      o.disconnect();
-      v.removeEventListener('loadedmetadata', measure);
-      v.removeEventListener('resize', measure);
-    };
-  }, [video, fit]);
 
   const fonts = useMemo(() => fontRules(ass), [ass]);
   const ready = !!box;

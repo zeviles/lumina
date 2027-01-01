@@ -9,3 +9,6 @@ public/voice/ort.wasm.bin
 
 build/voice/
 public/voice/model.bin
+build/eyes/
+public/voice/who.bin
+public/eyes/*.bin

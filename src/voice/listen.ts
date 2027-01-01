@@ -141,7 +141,11 @@ export class Ears {
     for (const l of this.live) if (l.start <= end + 0.3 && l.start + l.pcm.length / RATE > end) end = l.start + l.pcm.length / RATE;
     return end;
   }
-  private async sound(from: number, to: number): Promise<{ pcm: Float32Array; from: number } | null> {
+  /** Is the sound from here to there loaded? */
+  has(from: number, to: number): boolean {
+    return this.until(from) >= to - 0.05;
+  }
+  async sound(from: number, to: number): Promise<{ pcm: Float32Array; from: number } | null> {
     const parts = this.packed.filter((p) => p.end > from + 0.05 && p.start < to - 0.05);
     if (parts.length) {
       // Pieces in the same format are unpacked together, as one file: one by one, every seam would crackle. After a
@@ -314,9 +318,8 @@ export class Ears {
     void idbSet(`voice:2:${this.keep}`, { at: Date.now(), words: this.words.map((w) => [w.text, r(w.start), r(w.end), r(w.sure), ...(w.odd ? [1] : [])]), done: this.done });
   }
   /** The line at this moment. */
-  at(t: number): string {
-    for (const l of this.lines) if (l.start <= t && l.end > t) return l.text;
-    return '';
+  at(t: number): SpokenLine | undefined {
+    return this.lines.find((l) => l.start <= t && l.end > t);
   }
   close() {
     this.closed = true;
